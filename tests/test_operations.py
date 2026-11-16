@@ -30,18 +30,27 @@ REQUIRED_ENV: dict[str, str] = {
 }
 
 
+def operation_env_names() -> set[str]:
+    """Все имена env операций (`<OP>_<FIELD>`) — их чистит `load`.
+
+    Общее тестовое окружение (tests/conftest) ставит имена операций — здесь
+    нужен ЧИСТЫЙ стол: тест сам решает, что задано (LSBN-S-21: цепочка
+    «операция -> умолчание», значение операции не достаётся у слота).
+    """
+    names: set[str] = set()
+    for operation in OPERATIONS:
+        names.add(f"{operation.upper()}_PAUSE_AFTER")
+        names.add(f"{operation.upper()}_PAUSE_SEC")
+        names.add(f"{operation.upper()}_ENABLED")
+        for field in OPERATION_FIELDS:
+            names.add(f"{operation.upper()}_{field.upper()}")
+    return names
+
+
 def load(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> Settings:
     """Собрать Settings из обязательного окружения + переопределений."""
     for name in (
-        "MERGE_MODEL",
-        "MERGE_BASE_URL",
-        "MERGE_TIMEOUT_SEC",
-        "TITLE_MODEL",
-        "CLASSIFY_MODEL",
-        "STRUCTURE_JUDGE_MODEL",
-        "EMBED_MODEL",
-        "DESCRIBE_NUM_PREDICT",
-        "SUMMARIZE_THINK",
+        *operation_env_names(),
         "MERG_MODEL",
         "DECISION_ENABLED",
         "DECISION_BASE_URL",

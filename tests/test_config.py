@@ -335,6 +335,14 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     get_settings.cache_clear()
     for name in {**REQUIRED_ENV, **GROUP_ENV}:
         monkeypatch.delenv(name, raising=False)
+    # The env of the OPERATIONS (release 3.10.0, LSBN-S-21): the general test
+    # environment sets them — this module tests the parser alone, so the
+    # operation names must be clean too (otherwise their values are read as
+    # the settings of the operations instead of the defaults).
+    from tests.conftest import TEST_ENV
+
+    for name in set(TEST_ENV) - set(REQUIRED_ENV) - set(GROUP_ENV):
+        monkeypatch.delenv(name, raising=False)
     # Общая фикстура tests/conftest ставит DB_PATH и BACKUP_DIR во tmp; этот
     # модуль тестирует сам env-парсер — ему надо «никаких DB_PATH/BACKUP_DIR»
     # (умолчания §8).

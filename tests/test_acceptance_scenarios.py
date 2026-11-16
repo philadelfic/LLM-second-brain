@@ -413,11 +413,18 @@ def test_the_probe_note_of_the_scenarios_escapes_the_short_note_rule() -> None:
 # --- 6. the contour is not switched on -----------------------------------------
 
 
-def test_the_mode_flag_stays_legacy_on_the_contour() -> None:
-    """`SLOT_MODEL` stays `legacy` — the flag is not flipped by this step."""
-    from app.config import Settings
+def test_the_mode_flag_is_not_a_setting_anymore() -> None:
+    """The mode of the slot layer is a constant — there is no `slot_model` setting.
 
-    assert Settings.model_fields["slot_model"].default == "legacy"
+    The flag is not a setting of the contour any more (LSBN-S-21): the mode is
+    the constant `operation`. The compose file still carries the old flag —
+    the contour refuses to start with it until the compose is rewritten (П8).
+    """
+    from app.config import Settings
+    from app.services.operations import slot_model
+
+    assert "slot_model" not in Settings.model_fields
+    assert slot_model(Settings()) == "operation"
 
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert 'SLOT_MODEL: "legacy"' in compose

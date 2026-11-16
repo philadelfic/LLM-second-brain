@@ -37,6 +37,7 @@ from app.services.llm_client import (
     LLMClient,
     SlotSpec,
 )
+from app.services.operations import OPERATIONS, OPERATION_FIELDS
 
 # The env of the OPERATIONS: the mode of the slot layer is one (3.10.0), so
 # the operations own their addresses. An operation without an address is not a
@@ -49,8 +50,24 @@ OPERATION_ENV: dict[str, str] = {
 }
 
 
+def operation_env_names() -> set[str]:
+    """Имена env операций, кроме `JUDGE_*` (они — имя операции `judge`).
+
+    Общее тестовое окружение ставит адреса ВСЕХ операций — здесь нужен
+    контур из трёх (summarize/embed/judge): операция без адреса не входит
+    в контур и не проверяется на старте.
+    """
+    names: set[str] = set()
+    for operation in OPERATIONS:
+        for field in OPERATION_FIELDS:
+            names.add(f"{operation.upper()}_{field.upper()}")
+    return {name for name in names if not name.startswith("JUDGE_")}
+
+
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
     """Settings с переопределёнными env (по умолчанию — тестовое окружение)."""
+    for name in operation_env_names():
+        monkeypatch.delenv(name, raising=False)
     for name, value in {**OPERATION_ENV, **env}.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -114,6 +131,50 @@ def _started_records(caplog) -> list:
         for record in caplog.records
         if getattr(record, "event", None) == "provider_check_started"
     ]
+
+
+# --- снятый флаг режима: громкий отказ старта (LSBN-S-21) --------------------
+
+
+def test_the_removed_mode_flag_refuses_the_start(monkeypatch, capsys) -> None:
+    """`SLOT_MODEL=legacy` — отказ старта с объяснением (LSBN-S-21).
+
+    Режима слота больше нет: контур со старым флагом не должен молча
+    стартовать в другом режиме — он должен сказать, почему не стартует.
+    """
+    monkeypatch.setenv("SLOT_MODEL", "legacy")
+    with pytest.raises(SystemExit) as excinfo:
+        create_app()
+    assert excinfo.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "SLOT_MODEL=legacy" in stderr
+    assert "3.10.0" in stderr
+    assert "legacy" in stderr
+
+
+@pytest.mark.parametrize("value", ["legacy", "LEGACY", "operation-mode", "1"])
+def test_any_other_value_of_the_flag_refuses_the_start(
+    monkeypatch, capsys, value: str
+) -> None:
+    """Любое значение флага, кроме `operation`, — отказ старта."""
+    monkeypatch.setenv("SLOT_MODEL", value)
+    with pytest.raises(SystemExit) as excinfo:
+        create_app()
+    assert excinfo.value.code == 2
+    assert "not supported" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", [None, "", "operation"])
+def test_the_accepted_values_of_the_flag_do_not_refuse(
+    monkeypatch, value: str | None
+) -> None:
+    """Пустое значение и `operation` — старт проходит (старый compose не падает)."""
+    if value is None:
+        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    else:
+        monkeypatch.setenv("SLOT_MODEL", value)
+    app = create_app(make_settings(monkeypatch))
+    assert app is not None
 
 
 # --- хелпер проверки: исходы решения №5 --------------------------------------
