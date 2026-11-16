@@ -14,7 +14,7 @@ from app.config import ConfigError, Settings, get_settings
 from app.services.llm_client import LLMClient, SlotSpec
 from app.services.operations import (
     OPERATION_FIELDS,
-    OPERATIONS,
+    OPERATION_NAMES,
     settings_env_names,
     unknown_operation_warnings,
 )
@@ -35,7 +35,7 @@ def operation_env_names() -> set[str]:
     «операция -> умолчание», значение операции не достаётся у слота).
     """
     names: set[str] = set()
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         names.add(f"{operation.upper()}_PAUSE_AFTER")
         names.add(f"{operation.upper()}_PAUSE_SEC")
         names.add(f"{operation.upper()}_ENABLED")
@@ -68,19 +68,20 @@ def load(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> Settings:
 # --- реестр -----------------------------------------------------------------
 
 
-def test_registry_maps_operations_to_slot_groups() -> None:
-    """Реестр: операции → слот-группы (решение №1/№2 брифа)."""
-    assert OPERATIONS == {
-        "summarize": "summary",
-        "title": "summary",
-        "merge": "summary",
-        "split": "summary",
-        "classify": "summary",
-        "describe": "summary",
-        "judge": "judge",
-        "structure_judge": "judge",
-        "embed": "embedding",
-    }
+def test_the_registry_lists_the_operations_of_the_pipeline() -> None:
+    """Реестр: список операций контура (без `decision` — у резервного слота
+    свой клиент и своя запись в /health)."""
+    assert OPERATION_NAMES == (
+        "summarize",
+        "title",
+        "merge",
+        "split",
+        "classify",
+        "describe",
+        "judge",
+        "structure_judge",
+        "embed",
+    )
 
 
 def test_operation_fields_cover_the_brief_list() -> None:
@@ -365,7 +366,7 @@ def test_operations_health_block_hides_addresses(monkeypatch) -> None:
 
     settings = load(monkeypatch, MERGE_MODEL="merge-only-model")
     block = operations_health(settings)
-    assert set(block) == set(OPERATIONS)
+    assert set(block) == set(OPERATION_NAMES)
     assert block["merge"]["model"] == "merge-only-model"
     assert block["merge"]["provider"] == "ollama"
     assert block["merge"]["source"] == "op"

@@ -169,16 +169,10 @@ def test_fingerprint_composition(tmp_path, monkeypatch) -> None:
     assert list(_parts(slot_config_fingerprint(settings))) == list(
         OPERATION_FINGERPRINT_FIELDS
     )
-    # Полный состав 3.9.0 — надмножество: групповые поля в нём ещё есть.
-    assert set(FINGERPRINT_FIELDS) - set(OPERATION_FINGERPRINT_FIELDS) == {
-        "summary_model",
-        "summary_provider",
-        "summary_model_type",
-        "summary_think",
-        "summary_num_predict",
-        "summary_context_tokens",
-        "summary_timeout_sec",
-    }
+    # LSBN-S-21 (3.10.0): групповые поля ушли из состава вместе со слоем
+    # слотов — состав один, и он совпадает с полным списком.
+    assert set(FINGERPRINT_FIELDS) - set(OPERATION_FINGERPRINT_FIELDS) == set()
+    assert not [name for name in FINGERPRINT_FIELDS if name.startswith("summary_")]
 
 
 def test_fingerprint_changes_with_budget_and_context(tmp_path, monkeypatch) -> None:

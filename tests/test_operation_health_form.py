@@ -1,25 +1,24 @@
 """`/health.slots` and `/health.queues` by OPERATIONS (release 3.9.0, LSBN-S-15).
 
-In the `operation` mode the key of `/health.slots` is the OPERATION (the ten of
-the registry), the four legacy slot keys STAY as the DEPRECATED aggregates (the
-worst operation of the group); `/health.queues` keeps the old job keys and adds
-the keys of the operations; the fields `slot_mode` and `slot_migration_pending`
-are visible.
+The key of `/health.slots` is the OPERATION (the ten of the registry);
+/`/health.queues` keeps the old job keys and adds the keys of the operations;
+the fields `slot_mode` and `slot_migration_pending` are visible.
 
 Release 3.10.0 (LSBN-S-21): the mode of the slot layer is ONE (`operation`) —
-the `legacy` form of `/health` does not exist any more, and `slot_mode` always
-answers `operation`.
+the `legacy` form of `/health` does not exist any more, `slot_mode` always
+answers `operation`, and the DEPRECATED aggregates of the old slot groups are
+GONE with the groups themselves: `/health.slots` carries the operation keys
+ONLY (a change of the contract of health — the external monitors that read
+`/health.slots.embedding`/`summary`/`judge` stop seeing those keys).
 
-The criteria of the step (the design, B6):
+The criteria of the step:
   1. the key of `/health.slots` is the operation — an entry for every operation
-     of the registry (ten);
-  2. the old keys stay and are marked `deprecated` — each of them is the worst
-     operation of its group;
-  3. `/health.queues` — the old job keys stay, the operation keys are added, the
+     of the registry (ten) and NOTHING else;
+  2. `/health.queues` — the old job keys stay, the operation keys are added, the
      counters of a key are the counters of its operation;
-  4. `slot_mode` and `slot_migration_pending`;
-  5. the consumers (the healthcheck and the MCP slot hint) work;
-  6. no secrets in the answer.
+  3. `slot_mode` and `slot_migration_pending`;
+  4. the consumers (the healthcheck and the MCP slot hint) work;
+  5. no secrets in the answer.
 
 A unit without a network: the models are unreachable (the test environment),
 the health assembly calls no models anyway.
@@ -49,7 +48,6 @@ from app.services.worker import (
     BackgroundWorker,
     ensure_worker_jobs_schema,
     migrate_slots,
-    slot_group_operations,
 )
 from app.storage.db import init_db, session
 from app.transport.mcp import SlotHintMiddleware
@@ -57,7 +55,7 @@ from app.transport.mcp import SlotHintMiddleware
 #: The dimension of the test embedder (the fakes).
 DIM = 8
 
-#: The legacy slot keys of `/health.slots` (the deprecated aggregates).
+#: The legacy slot keys of `/health.slots` — GONE with the groups (LSBN-S-21).
 LEGACY_SLOT_KEYS = ("embedding", "summary", "judge", "decision")
 
 #: The legacy job keys of `/health.queues` (the consumers of the old form).
@@ -176,34 +174,32 @@ def test_every_operation_of_the_registry_has_an_entry(operation_client) -> None:
     assert len(OPERATION_REGISTRY) == 10
 
 
-# --- criterion 2: the legacy keys stay as the deprecated aggregates -----------
+# --- criterion 2: the deprecated aggregates are gone -------------------------
 
 
-def test_the_legacy_keys_stay_and_are_marked_deprecated(operation_client) -> None:
-    """The four legacy slot keys are there, marked, and are their group's worst."""
-    worker = operation_client.app.state.worker
-    entries = worker.slots_health()  # the internal form (with the breaker's state)
+def test_the_legacy_keys_are_gone_from_the_slots_block(operation_client) -> None:
+    """The old slot keys are NOT in `/health.slots` any more.
+
+    LSBN-S-21 (3.10.0): the deprecated aggregates went with the slot groups —
+    the block carries the operation keys only. It is a change of the contract of
+    health: an external monitor that reads `/health.slots.embedding`/
+    `summary`/`judge` stops seeing these keys.
+    """
     slots = operation_client.get("/health").json()["slots"]
-    groups = slot_group_operations()
-    assert set(groups) == set(LEGACY_SLOT_KEYS)
-    for group, members in groups.items():
-        stat = slots[group]
-        assert stat["deprecated"] is True
-        assert stat["operations"] == list(members)
-        worst = _worst([name for name in members if name in entries], entries)
-        for field in SLOT_FIELDS:
-            assert stat[field] == entries[worst][field], (group, field)
+    for group in LEGACY_SLOT_KEYS:
+        if group in ("judge", "decision"):
+            continue  # the names of the operations of their own
+        assert group not in slots, group
 
 
-def test_the_aggregate_is_the_worst_operation_of_its_group(operation_client) -> None:
-    """A failure of the `merge` operation: the `summary` aggregate is IT."""
+def test_the_failure_of_one_operation_stays_in_its_own_entry(operation_client) -> None:
+    """A failure of the `merge` operation: its own entry, the neighbours are
+    untouched."""
     worker = operation_client.app.state.worker
     worker._breakers["merge"].note_failure(SlotOutcome.AUTH)
     slots = operation_client.get("/health").json()["slots"]
     assert slots["merge"]["last_outcome"] == "auth"
-    # The aggregate of the summary group — the worst member of the group.
-    assert slots["summary"]["last_outcome"] == "auth"
-    # The neighbours of the group are untouched.
+    # The neighbours of the operation are untouched.
     assert slots["summarize"]["last_outcome"] is None
     assert slots["title"]["last_outcome"] is None
     assert slots["judge"]["last_outcome"] is None
@@ -328,11 +324,11 @@ def test_the_counter_is_visible(operation_client) -> None:
 
 
 def test_the_healthcheck_works(operation_client) -> None:
-    """The healthcheck (the docker one) — 200 and the old keys."""
+    """The healthcheck (the docker one) — 200 and the operation keys."""
     response = operation_client.get("/health")
     assert response.status_code == 200
     slots = response.json()["slots"]
-    for key in LEGACY_SLOT_KEYS:
+    for key in OPERATION_REGISTRY:
         assert key in slots, key
 
 

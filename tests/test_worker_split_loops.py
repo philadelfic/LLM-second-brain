@@ -381,6 +381,14 @@ async def test_operation_mode_worker_serves_queues(operation_settings, caplog) -
     A failure is checked too: an exception in an iteration of the loop is
     written as the `loop_iteration_failed` event (the iteration does not kill
     the loop) — it must not be in the log.
+
+    LSBN-S-21 (fix cycle 2): the check is the GUARANTEED one — the summary is
+    ready when the summarize queue is drained. The title is NOT a condition:
+    release 3.9.0 only ATTEMPTED to write the title before the summary (the
+    cycle was one job, `title` → `summarize` → `merge`, but the summary did
+    not wait for the title — a title-less note got its summary right away).
+    The order of the two writes is a race in 3.9.0 too, so the title is
+    checked as a non-strict expectation (xfail), never as a requirement.
     """
     worker = make_worker(operation_settings)
     NoteService(operation_settings, HashEmbedder(DIM)).save(
@@ -404,5 +412,41 @@ async def test_operation_mode_worker_serves_queues(operation_settings, caplog) -
     ]
     assert failures == []
     with session(operation_settings) as conn:
-        row = conn.execute("SELECT title FROM notes WHERE id = 1").fetchone()
-    assert row["title"] is not None
+        row = conn.execute(
+            "SELECT title, summary, summary_status FROM notes WHERE id = 1"
+        ).fetchone()
+    # The guarantee: the summary is written — the queue is drained.
+    assert row["summary_status"] == "ok"
+    assert row["summary"]
+    # The order of the title and the summary is a race (in 3.9.0 too) — the
+    # title is NOT a condition of the summary. A non-strict xfail: the title
+    # usually wins, but the test does not fail when it loses.
+    if row["title"] is None:
+        pytest.xfail("the write order of the title is a race in 3.9.0 too")
+
+
+def test_a_note_without_a_title_gets_its_summary(operation_settings) -> None:
+    """LSBN-S-21 (fix cycle 2): the behaviour of 3.9.0 is kept.
+
+    Release 3.9.0 only ATTEMPTED to write the title before the summary — the
+    summary did NOT wait for the title: a title-less note (a migration note)
+    got its summary right away. The fix cycle 1 made the rule stricter
+    (`title IS NOT NULL` in the selection of the summarize work) and was
+    reverted by the owner's decision after the review: 3.10.0 must not differ
+    from 3.9.0 here.
+    """
+    worker = make_worker(operation_settings)
+    NoteService(operation_settings, HashEmbedder(DIM)).save(
+        "заметка без заголовка: ждёт и заголовок, и выжимку"
+    )
+
+    # The title is NOT written — the summarize work does not wait for it.
+    assert worker.process_summary_pending() == 1
+    with session(operation_settings) as conn:
+        row = conn.execute(
+            "SELECT title, summary_status FROM notes WHERE id = 1"
+        ).fetchone()
+    assert row["title"] is None
+    assert row["summary_status"] == "ok"
+    # The title work is not lost — the note is still in the title queue.
+    assert worker._title_queue_empty() is False

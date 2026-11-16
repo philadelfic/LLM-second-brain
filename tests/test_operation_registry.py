@@ -32,9 +32,6 @@ from app.services.worker import BackgroundWorker
 from app.storage.db import init_db
 
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://127.0.0.1:1",
-    "SUMMARY_BASE_URL": "http://127.0.0.1:1",
-    "SUMMARY_MODEL": "slot-summary-model",
     "JUDGE_BASE_URL": "http://127.0.0.1:1",
     "JUDGE_MODEL": "slot-judge-model",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -81,13 +78,12 @@ def test_registry_covers_ten_operations() -> None:
     )
 
 
-def test_every_operation_has_a_contract_and_a_legacy_slot() -> None:
-    """Each operation declares a contract of the closed set (B7) and the slot
-    group it lives in today."""
+def test_every_operation_has_a_contract_and_its_fields() -> None:
+    """Each operation declares a contract of the closed set (B7) and its own
+    flat env fields."""
     for name, spec in OPERATION_REGISTRY.items():
         assert spec.name == name
         assert spec.contract in CONTRACTS, name
-        assert spec.legacy_slot, name
         assert spec.fields, name
 
 
@@ -116,22 +112,10 @@ def test_contracts_are_the_closed_set_of_the_design() -> None:
     }
 
 
-def test_legacy_slot_of_every_operation() -> None:
-    """The slot group of every operation (the `legacy` mode)."""
-    assert {
-        name: spec.legacy_slot for name, spec in OPERATION_REGISTRY.items()
-    } == {
-        "summarize": "summary",
-        "title": "summary",
-        "merge": "summary",
-        "split": "summary",
-        "classify": "summary",
-        "describe": "summary",
-        "judge": "judge",
-        "structure_judge": "judge",
-        "embed": "embedding",
-        "decision": "decision",
-    }
+def test_the_registry_has_no_slot_group_left() -> None:
+    """The slot groups are gone (LSBN-S-21): the spec carries no group."""
+    for name, spec in OPERATION_REGISTRY.items():
+        assert not hasattr(spec, "legacy_slot"), name
 
 
 # --- criterion 3: the `operation` mode cuts the slot layer out ---------------

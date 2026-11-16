@@ -220,7 +220,7 @@ class TitleFailingSummarizer(ProbingSummarizer):
         raise SummaryError("the model returned not-a-title")
 
 
-def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
+def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The test settings: own database, the slot model, a one-failure pause."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
@@ -231,10 +231,8 @@ def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
     # The decision slot: there, but unable to decide, and the fallback is
     # off — the state the decision rule is about (no39-05).
     monkeypatch.setenv("DECISION_FALLBACK", "false")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -243,15 +241,9 @@ def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 def make_worker(
@@ -323,21 +315,19 @@ def test_slots_health_in_operation_mode_does_not_raise(operation_settings) -> No
     assert set(OPERATION_REGISTRY) <= set(health)
 
 
-def test_slots_health_in_operation_mode_has_the_deprecated_aggregates(
-    operation_settings,
-) -> None:
-    """The legacy slot keys are there — as the DEPRECATED aggregates.
+def test_slots_health_has_no_deprecated_aggregates(operation_settings) -> None:
+    """The legacy slot keys are GONE — the block carries the operations only.
 
-    Release 3.9.0 (LSBN-S-15; the design, B6): the old keys stay on a minor
-    (the consumers of the old form must not break) — each of them is the worst
-    operation of its group, marked `deprecated`.
+    LSBN-S-21 (3.10.0): the deprecated aggregates left with the slot groups
+    themselves (a change of the contract of health — the external monitors
+    that read `/health.slots.embedding`/`summary`/`judge` stop seeing them).
     """
     worker = make_worker(operation_settings)
     health = worker.slots_health()
-    for group in ("embedding", "summary", "judge", "decision"):
-        assert health[group]["deprecated"] is True
-        assert health[group]["operations"]
-        assert health[group]["slot"] == group
+    for group in ("embedding", "summary"):
+        assert group not in health
+    for name in health:
+        assert "deprecated" not in health[name]
 
 
 def test_slots_health_entries_carry_the_breaker_state(operation_settings) -> None:

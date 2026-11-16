@@ -48,17 +48,6 @@ LLM_PROVIDERS = frozenset({"ollama", "openai"})
 # and is rejected with a hint on summary/judge.
 LLM_MODEL_TYPES = frozenset({"reasoning", "generation"})
 
-# The env names of the `judge` operation that are required in EVERY contour
-# (LSBN-S-19, the decision of the pilot in the fix cycle 2): `JUDGE_*` is the
-# env name of the `judge` operation (the prefix is an operation name, not a
-# group name), and a contour that forgot them would come up with a silently
-# dead dedup judge. The risk of a quiet loss of the dedup outweighs the
-# uniformity of the rule.
-ALWAYS_SLOT_FIELDS: tuple[str, ...] = (
-    "judge_base_url",
-    "judge_model",
-)
-
 # Maximum words in a note title (Phase 11 brief): a code constant, NOT an
 # env. Words = len(title.split()).
 TITLE_MAX_WORDS = 5

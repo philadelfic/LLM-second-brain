@@ -66,7 +66,6 @@ from app.services.namespaces import (
     NamespaceService,
     count_sentences,
 )
-from app.services.operations import operation_mode
 from app.services.prompts import PromptRegistry
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
 from app.storage.db import DEFAULT_NAMESPACE, session, transaction
@@ -414,9 +413,7 @@ class StructureJudgeService:
                 twin pairs at 20 tok/s, starving summarization on the shared slot;
                 a thoughtless verdict — 10–50 tokens).
         """
-        if operation_mode(self._settings):
-            return self._settings.structure_judge_think
-        return self._settings.namespace_judge_think
+        return self._settings.structure_judge_think
 
     @staticmethod
     def _parse(content: str) -> Verdict:

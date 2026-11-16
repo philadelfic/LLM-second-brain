@@ -267,11 +267,12 @@ class SlotSpec:
     # SLOT_REASONING_NUM_PREDICT and overridden by the flat operation env.
     reasoning_num_predict: int = 0
     min_timeout_sec: int = 300
-    # LSBN-F-34: the source of this spec's MODEL (`op` | `slot` | `default`) -
-    # the flat operation env, the slot env, or the default. Filled by for_operation;
-    # the slot factories leave "slot" (their model is the slot env). Goes into
-    # ChatMeta (the journal) and /health.operations; the address/key are not duplicated here.
-    model_source: str = "slot"
+    # LSBN-F-34: the source of this spec's MODEL (`op` | `default`) - the flat
+    # operation env or the code default. Filled by `for_operation` (the source
+    # of every field); the specs that are not built from an operation env carry
+    # "default". Goes into ChatMeta (the journal) and /health.operations; the
+    # address/key are not duplicated here.
+    model_source: str = "default"
 
     @classmethod
     def for_operation(

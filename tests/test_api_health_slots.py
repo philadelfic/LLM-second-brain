@@ -14,8 +14,8 @@ from fastapi.testclient import TestClient
 from app.services.llm_client import ChatMeta, ChatResult
 from app.services.slot_outcome import SlotOutcome
 
-# The keys of `/health.slots` in the one mode (LSBN-S-21): the OPERATIONS and
-# the deprecated aggregates of the old slot groups (LSBN-S-15).
+# The keys of `/health.slots` in the one mode (LSBN-S-21): the OPERATIONS only
+# — the deprecated aggregates of the old slot groups are gone with the groups.
 SLOTS = (
     "summarize",
     "title",
@@ -27,16 +27,7 @@ SLOTS = (
     "structure_judge",
     "embed",
     "decision",
-    "embedding",
-    "summary",
 )
-#: The deprecated aggregates of the old slot groups (the extra fields).
-DEPRECATED = {
-    "embedding": ["embed"],
-    "summary": ["summarize", "title", "merge", "split", "classify", "describe"],
-    "judge": ["judge", "structure_judge"],
-    "decision": ["decision"],
-}
 
 
 def make_meta(**over: object) -> ChatMeta:
@@ -80,11 +71,7 @@ def test_slots_block(client: TestClient) -> None:
             "last_answer_budget",
             "last_reasoning_budget",
             "last_sent_budget",
-        } | (
-            {"deprecated", "operations"}
-            if name in DEPRECATED
-            else ({"nested_calls"} if name == "split" else set())
-        )
+        } | ({"nested_calls"} if name == "split" else set())
         assert stat["paused_until"] is None  # no breaker
         assert stat["attention"] == 0
 
@@ -120,7 +107,8 @@ def test_last_call_diagnostics(client: TestClient, monkeypatch) -> None:
     assert services.judge.judge("новый текст", "кандидат").verdict is True
 
     slots = client.get("/health").json()["slots"]
-    for name in ("summary", "judge"):
+    # LSBN-S-21: ключ слота — имя операции.
+    for name in ("summarize", "judge"):
         stat = slots[name]
         assert stat["last_finish_reason"] == "length"
         assert stat["last_budget"] == 4321

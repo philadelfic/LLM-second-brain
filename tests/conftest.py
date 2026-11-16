@@ -32,8 +32,7 @@ TEST_ENV: dict[str, str] = {
     # The env of the OPERATIONS (release 3.10.0, LSBN-S-21): the mode of the
     # slot layer is ONE (`operation`) — the operations own their env and their
     # addresses, the group does not act. The values repeat the group ones (the
-    # group env stays in the environment as a leftover — the startup warns
-    # about it).
+    # group env stays in the environment as a leftover and reaches nothing).
     "SUMMARIZE_BASE_URL": "http://127.0.0.1:1",
     "SUMMARIZE_MODEL": "test-summary-model",
     "TITLE_BASE_URL": "http://127.0.0.1:1",
