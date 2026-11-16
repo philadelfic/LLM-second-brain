@@ -5,6 +5,12 @@ Required variables (`EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`, `SUMMARY_MODEL`,
 missing or empty value is a fatal startup error (NFR-2). Everything else
 defaults to the REQUIREMENTS §8 table.
 
+LSBN-S-19 (3.10.0): the slot-GROUP variables (`EMBEDDING_BASE_URL`,
+`SUMMARY_BASE_URL`, `SUMMARY_MODEL`, `JUDGE_BASE_URL`, `JUDGE_MODEL`) are
+required in the `legacy` mode only — in the `operation` mode (`SLOT_MODEL=operation`)
+the slot layer is out of the chain, so a contour that stands entirely on the
+`<OP>_*` names starts without them. `MCP_AUTH_TOKEN` is required in every mode.
+
 Phase 5 (NFR-6): every constraint is validated at startup — a bad value
 (out of range, wrong separators, garbage) kills the service with a readable
 message instead of springing runtime surprises: a wrong limit is a
@@ -15,9 +21,15 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Allowed log levels (NFR-4: LOG_LEVEL); the name flows into std logging.
@@ -32,6 +44,25 @@ LLM_PROVIDERS = frozenset({"ollama", "openai"})
 # `decision` belongs to the separate decision slot (its own DECISION_* config)
 # and is rejected with a hint on summary/judge.
 LLM_MODEL_TYPES = frozenset({"reasoning", "generation"})
+
+# The mode of the slot layer (release 3.9.0, LSBN-S-5): `legacy` — the slot
+# groups stay in the chain ("operation -> slot -> default"); `operation` —
+# every operation owns its env ("operation -> default"), the slot layer is out
+# of the chain. The same value as `app.services.operations.SLOT_MODEL_OPERATION`
+# (the services module keeps its runtime imports free of the config).
+SLOT_MODEL_OPERATION = "operation"
+
+# The slot-GROUP fields that the `legacy` mode requires (REQUIREMENTS §8).
+# LSBN-S-19 (3.10.0): in the `operation` mode they are NOT required — the
+# slot layer is out of the chain there, so a contour that stands entirely on
+# the `<OP>_*` names has to start without them.
+GROUP_SLOT_FIELDS: tuple[str, ...] = (
+    "embedding_base_url",
+    "summary_base_url",
+    "summary_model",
+    "judge_base_url",
+    "judge_model",
+)
 
 # Maximum words in a note title (Phase 11 brief): a code constant, NOT an
 # env. Words = len(title.split()).
@@ -65,7 +96,32 @@ class Settings(BaseSettings):
         frozen=True,  # settings are immutable after startup
     )
 
+    # --- the slot model (release 3.9.0, LSBN-S-5) ------------------------
+    # SLOT_MODEL — the mode of the slot layer:
+    #   legacy    — the historical model: the slot GROUPS (summary/judge/
+    #               embedding) own the breakers, the env chain is
+    #               "operation -> slot -> default" (the 3.4.0 registry);
+    #   operation — the new model: every OPERATION owns its breaker and its
+    #               env; the slot layer does not take part in the chain
+    #               ("operation -> default").
+    # The default stays `legacy`: the flag is switched on per operation in
+    # the later stages of the release (the design, B2).
+    #
+    # LSBN-S-19 (3.10.0): the field is declared FIRST — the group fields
+    # below read the mode from the validation context (the validator of a
+    # field sees the fields validated before it).
+    slot_model: Literal["legacy", "operation"] = "legacy"
+
     # --- required (REQUIREMENTS §8: "required", no defaults) ---
+    # The slot-GROUP fields: required in the `legacy` mode (they are the
+    # chain's middle layer there), NOT required in the `operation` mode
+    # (LSBN-S-19) — the layer is out of the chain there, so a contour that
+    # stands entirely on the `<OP>_*` names starts without them (they fall
+    # back to "" and do not act). The check itself lives in
+    # `_group_fields_by_mode` (a before-validator: the missing value) and in
+    # `_required_not_empty` (the empty value) — the `legacy` behaviour is
+    # unchanged (a missing value — pydantic's "Field required", an empty one
+    # — "обязательная переменная пуста").
     embedding_base_url: str = Field(...)  # embedding slot API address (Phase 11)
     summary_base_url: str = Field(...)  # summary slot API address (Phase 11)
     summary_model: str = Field(...)  # generative summarization model
@@ -148,18 +204,6 @@ class Settings(BaseSettings):
     # thinking" and the WARN threshold "the timeout is small for long thinking".
     slot_reasoning_min_output_tokens: int = 4096
     slot_min_timeout_sec: int = 300
-
-    # --- the slot model (release 3.9.0, LSBN-S-5) ------------------------
-    # SLOT_MODEL — the mode of the slot layer:
-    #   legacy    — the historical model: the slot GROUPS (summary/judge/
-    #               embedding) own the breakers, the env chain is
-    #               "operation -> slot -> default" (the 3.4.0 registry);
-    #   operation — the new model: every OPERATION owns its breaker and its
-    #               env; the slot layer does not take part in the chain
-    #               ("operation -> default").
-    # The default stays `legacy`: the flag is switched on per operation in
-    # the later stages of the release (the design, B2).
-    slot_model: Literal["legacy", "operation"] = "legacy"
 
     # --- operations over slots (LSBN-F-34, 3.4.0; canon 4.2.8) --------
     # Flat `<OPERATION>_<FIELD>` env (no OP_ prefix) overrides the
@@ -697,14 +741,57 @@ class Settings(BaseSettings):
     logs_verified_max_chars: int = 200
     logs_search_excerpt_chars: int = 300
 
+    @model_validator(mode="before")
+    @classmethod
+    def _group_fields_by_mode(cls, data: Any) -> Any:
+        """The slot-GROUP fields: required in the `legacy` mode only.
+
+        LSBN-S-19 (3.10.0): in the `operation` mode the slot layer is out of
+        the chain, so the group fields are not needed — a contour that stands
+        entirely on the `<OP>_*` names must start without them. The missing
+        value is filled with "" (the field does not act there); the `legacy`
+        mode is untouched: the value stays missing and pydantic raises its
+        own "Field required" error (exactly as before).
+
+        The mode is read from the raw input: the env name `SLOT_MODEL` is
+        merged into the settings sources before the validation, so it is
+        already in `data` (the default `legacy` is the absent case).
+        """
+        if not isinstance(data, dict):
+            return data
+        if data.get("slot_model") != SLOT_MODEL_OPERATION:
+            return data
+        missing = {field: "" for field in GROUP_SLOT_FIELDS if field not in data}
+        if not missing:
+            return data
+        return {**data, **missing}
+
     @field_validator(
         "embedding_base_url",
         "summary_base_url",
         "summary_model",
         "judge_base_url",
         "judge_model",
-        "mcp_auth_token",
     )
+    @classmethod
+    def _required_not_empty_in_legacy(
+        cls, value: str, info: ValidationInfo
+    ) -> str:
+        """Required variables: an empty/whitespace string counts as absent.
+
+        LSBN-S-19 (3.10.0): the group fields are required in the `legacy`
+        mode only — in the `operation` mode they do not act (the layer is out
+        of the chain), so an empty value is legal there. The mode is read
+        from the validation context: `slot_model` is declared before these
+        fields (see the class body).
+        """
+        if info.data.get("slot_model") == SLOT_MODEL_OPERATION:
+            return value
+        if not value or not value.strip():
+            raise ValueError("обязательная переменная пуста — задай значение")
+        return value
+
+    @field_validator("mcp_auth_token")
     @classmethod
     def _required_not_empty(cls, value: str) -> str:
         """Required variables: an empty/whitespace string counts as absent."""
@@ -836,9 +923,26 @@ class Settings(BaseSettings):
             errors.append("  - mcp_path: путь должен начинаться с «/»")
 
         # --- external API slots: http(s) only ---
-        for field in ("embedding_base_url", "summary_base_url", "judge_base_url"):
-            url = getattr(self, field)
-            if not url.strip().startswith(("http://", "https://")):
+        # LSBN-S-19 (3.10.0): the check follows the mode — the `legacy` mode
+        # checks the three group addresses (they are required there, so the
+        # check is unchanged); the `operation` mode checks the addresses that
+        # are SET (the group layer is out of the chain there, so the addresses
+        # are the per-operation ones — `<OP>_BASE_URL`).
+        if self.slot_model == SLOT_MODEL_OPERATION:
+            url_fields = [
+                name
+                for name in type(self).model_fields
+                if name.endswith("_base_url")
+            ]
+        else:
+            url_fields = ["embedding_base_url", "summary_base_url", "judge_base_url"]
+        for field in url_fields:
+            url = (getattr(self, field) or "").strip()
+            if not url:
+                # Not set: in the `operation` mode the group addresses are
+                # empty by design (they do not act there).
+                continue
+            if not url.startswith(("http://", "https://")):
                 errors.append(f"  - {field}: ожидается URL с http:// или https://")
 
         # --- output/input limits (NFR-6) ---
