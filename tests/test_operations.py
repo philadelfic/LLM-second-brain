@@ -21,9 +21,6 @@ from app.services.operations import (
 
 
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://localhost:11434",
-    "SUMMARY_BASE_URL": "http://localhost:11434",
-    "SUMMARY_MODEL": "slot-summary-model",
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "slot-judge-model",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -134,7 +131,7 @@ def test_partial_override_takes_the_defaults_elsewhere(monkeypatch) -> None:
     умолчания операции (слой слотов вне цепочки, LSBN-S-21)."""
     settings = load(
         monkeypatch, MERGE_MODEL="merge-only-model", SUMMARY_TIMEOUT_SEC="850"
-    )
+    )  # SUMMARY_* — остаток группы, не читается
     spec, sources = SlotSpec.for_operation("merge", settings)
     assert spec.model == "merge-only-model"
     assert sources["model"] == "op"
@@ -277,9 +274,14 @@ def test_unknown_operation_env_warns_not_fatal(monkeypatch) -> None:
 
 
 def test_unknown_operation_env_is_ignored_by_settings(monkeypatch) -> None:
-    """Неизвестное имя не ломает парсинг Settings (extra=ignore)."""
+    """Неизвестное имя не ломает парсинг Settings (extra=ignore).
+
+    LSBN-S-21: имя группы (`SUMMARY_MODEL`) в конфигурации больше нет —
+    оно не читается, как и любое неизвестное имя.
+    """
     settings = load(monkeypatch, MERG_MODEL="typo")
-    assert settings.summary_model == "slot-summary-model"
+    assert "summary_model" not in type(settings).model_fields
+    assert SlotSpec.for_operation("summarize", settings)[0].model == ""
 
 
 def test_settings_timeouts_are_settings_not_operations(monkeypatch) -> None:

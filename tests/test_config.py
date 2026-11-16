@@ -1,8 +1,12 @@
 """Тесты env-парсера — все переменные REQUIREMENTS §8.
 
-Проверяем: полноту покрытия таблицы §8, обязательность шести переменных
+Проверяем: полноту покрытия таблицы §8, обязательность переменных
 (отсутствие и пустое значение — фатально), значения по умолчанию,
 приведение типов (int/float/bool) и отказ на мусорных значениях.
+
+LSBN-S-21 (3.10.0): переменных слота-ГРУППЫ в конфигурации больше нет
+(`EMBEDDING_*`, `SUMMARY_*`, `NAMESPACE_JUDGE_THINK` вырезаны) — они не
+читаются вовсе, поэтому контур стоит на именах операций `<OP>_*`.
 """
 
 from __future__ import annotations
@@ -13,35 +17,42 @@ from app.config import ConfigError, Settings, get_settings, load_settings
 
 # Обязательные переменные (REQUIREMENTS §8 — «обязательна», без умолчания).
 # Релиз 3.10.0 (LSBN-S-21): режима слота нет — он один (`operation`), и в нём
-# слой групп вне цепочки: переменные ГРУППЫ не обязательны (контур стоит на
-# именах операций `<OP>_*`). Обязательными остаются `JUDGE_*` (имя env
-# операции `judge`) и `MCP_AUTH_TOKEN`.
+# слой групп вне цепочки: переменные ГРУППЫ вырезаны из конфигурации.
+# Обязательными остаются `JUDGE_*` (имя env операции `judge`) и
+# `MCP_AUTH_TOKEN`.
 REQUIRED_ENV: dict[str, str] = {
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "lfm2.5:latest",
     "MCP_AUTH_TOKEN": "test-secret-token",
 }
 
-# Переменные слота-ГРУППЫ: в единственном режиме они не действуют и не
-# обязательны (LSBN-S-21) — контур стартует без них.
+# Переменные слота-ГРУППЫ, вырезанные из конфигурации (LSBN-S-21): они не
+# обязательны и не читаются — значение просто игнорируется.
 GROUP_ENV: dict[str, str] = {
     "EMBEDDING_BASE_URL": "http://localhost:11434",
+    "EMBEDDING_MODEL": "qwen3-embedding:8b",
+    "EMBEDDING_PROVIDER": "ollama",
+    "EMBEDDING_API_KEY": "emb-key",
     "SUMMARY_BASE_URL": "http://localhost:11434",
     "SUMMARY_MODEL": "lfm2.5:latest",
+    "SUMMARY_PROVIDER": "ollama",
+    "SUMMARY_API_KEY": "sum-key",
+    "SUMMARY_THINK": "true",
+    "SUMMARY_MODEL_TYPE": "generation",
+    "SUMMARY_NUM_PREDICT": "128",
+    "SUMMARY_TIMEOUT_SEC": "900",
+    "SUMMARY_CONTEXT_TOKENS": "0",
+    "SUMMARY_NO_OUTPUT_LIMITS": "false",
+    "NAMESPACE_JUDGE_THINK": "true",
 }
 
 # Все необязательные переменные §8: имя env → (имя поля, умолчание).
 # Полнота этого словаря проверяется отдельным тестом против Settings.
 OPTIONAL_ENV: dict[str, tuple[str, object]] = {
-    "EMBEDDING_MODEL": ("embedding_model", "qwen3-embedding:8b"),
     "EMBEDDING_DIM": ("embedding_dim", 4096),
     # Фаза 11: провайдеры per-slot (ollama — дефолт | openai).
-    "EMBEDDING_PROVIDER": ("embedding_provider", "ollama"),
-    "SUMMARY_PROVIDER": ("summary_provider", "ollama"),
     "JUDGE_PROVIDER": ("judge_provider", "ollama"),
     # Фаза 11: API-ключи per-slot (опциональны, default "").
-    "EMBEDDING_API_KEY": ("embedding_api_key", ""),
-    "SUMMARY_API_KEY": ("summary_api_key", ""),
     "JUDGE_API_KEY": ("judge_api_key", ""),
     # Фаза 11: каталог редактируемых промптов (опционален).
     "PROMPTS_DIR": ("prompts_dir", None),
@@ -58,14 +69,7 @@ OPTIONAL_ENV: dict[str, tuple[str, object]] = {
     "SUMMARY_SHORT_TEXT_CHARS": ("summary_short_text_chars", 400),
     "SNIPPET_CHARS": ("snippet_chars", 120),
     "MAX_GET_BATCH": ("max_get_batch", 20),
-    "SUMMARY_THINK": ("summary_think", True),
-    # №49 (3.2.0): тип модели, 0 = «сколько влезет» (авто-бюджет), контексты 0 — неизвестен.
-    "SUMMARY_MODEL_TYPE": ("summary_model_type", "generation"),
-    "SUMMARY_NUM_PREDICT": ("summary_num_predict", 0),
     "MERGE_NUM_PREDICT": ("merge_num_predict", 0),
-    "SUMMARY_TIMEOUT_SEC": ("summary_timeout_sec", 900),
-    "SUMMARY_CONTEXT_TOKENS": ("summary_context_tokens", 0),
-    "SUMMARY_NO_OUTPUT_LIMITS": ("summary_no_output_limits", False),
     "SLOT_PROMPT_RESERVE_TOKENS": ("slot_prompt_reserve_tokens", 512),
     "SLOT_MAX_OUTPUT_TOKENS": ("slot_max_output_tokens", 32768),
     "SLOT_REASONING_MIN_OUTPUT_TOKENS": ("slot_reasoning_min_output_tokens", 4096),
@@ -185,9 +189,6 @@ OPTIONAL_ENV: dict[str, tuple[str, object]] = {
     "NAMESPACE_AUTO_MAX_PER_DAY": ("namespace_auto_max_per_day", 3),
     "NAMESPACE_MAX_LEAVES_PER_DOMAIN": ("namespace_max_leaves_per_domain", 12),
     "NAMESPACE_GROOM_MIN_NOTES": ("namespace_groom_min_notes", 2),
-    # Фаза 10.1: флаг think судьи структуры отделён от дедуп-судьи (A/B Шага 7);
-    # умолчание None = наследует JUDGE_THINK.
-    "NAMESPACE_JUDGE_THINK": ("namespace_judge_think", None),
     # №28 (3.2.0): подсказка узла при save без namespace (MEMORY_NODE_HINT_*).
     "MEMORY_NODE_HINT_ENABLED": ("memory_node_hint_enabled", True),
     "MEMORY_NODE_HINT_MIN_SCORE": ("memory_node_hint_min_score", 2.0),
@@ -352,48 +353,22 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestCompleteness:
     def test_settings_covers_full_requirements_table(self) -> None:
-        """В Settings — ровно 256 полей: 6 обязательных + 248 с умолчаниями
-        (25 §8 + 3 связей заметок lsb-0010 + 6 чанковых Фазы 7 + 2 фонового дедупа
-        + 3 судьи Фазы 8 + 8 неймспейсов Фазы 10 + 7 новых Фазы 11: 3 провайдера
-        + 3 ключа + prompts_dir; NAMESPACE_JUDGE_THINK — умолчание None; + 21
-        субстрата областей релиза 3.0.0: лимиты/пороги skills/terms/user;
-        + 3 джобы расчёта связей lsb-0010-03 + 3 джобы обхода default lsb-0011-01
-        + 4 истории версий №41 релиза 3.2.0: HISTORY_*; + 3 флага областей №40
-        релиза 3.2.0: AREA_*_ENABLED; + 5 настроек слота №39 релиза 3.2.0:
-        SLOT_* — пауза/стук/хинт, предел попыток пары и стартовый сброс;
-        + 6 настроек джобы предупреждений №12 релиза 3.2.0: JOB_WARNINGS_*
-        и WARNINGS_* + 2 потолка страницы предупреждений: WARNINGS_MAX_LIMIT_*
-        + 5 настроек джобы нормализации терминов №32 релиза 3.2.0: JOB_TERMS_*
-        + 12 настроек decision-слота: 10 от LSBN-F-12 релиза 3.2.0
-        DECISION_* и 2 от LSBN-F-37 (DECISION_CHOICE_THRESHOLD,
-        DECISION_NOTE_CHARS);
-        + 4 настройки подсказки узла №28 релиза 3.2.0: MEMORY_NODE_HINT_*
-        + 5 настроек подсказки «похожее» №30 релиза 3.2.0: MEMORY_SIMILAR_*
-        + 1 лимит пометки заметки №24 релиза 3.2.0: COMMENT_MAX_CHARS
-        + 7 настроек области логов LSBN-F-10 релиза 3.2.0: AREA_LOGS_ENABLED
-        и LOGS_*
-        + 6 настроек хинта о свежем релизе №45 релиза 3.2.0: UPDATE_*
-        + 3 настройки бэкапа №14 релиза 3.2.0: BACKUP_VERIFY_EVERY
-        и BACKUP_SHIP_CMD/BACKUP_SHIP_TIMEOUT_SEC
-        + 71 плоское поле операций LSBN-F-34 релиза 3.4.0:
-        SUMMARIZE_/TITLE_/MERGE_/SPLIT_/CLASSIFY_/DESCRIBE_/
-        STRUCTURE_JUDGE_/EMBED_* (MERGE_NUM_PREDICT уже был)
-        + 1 операторский тормоз фонового дедупа LSBN-D-14 релиза 3.6.2:
-        DEDUP_ENABLED
-        + 1 порог короткой выжимки LSBN-T-37 релиза 3.6.3:
-        SUMMARY_SHORT_TEXT_CHARS
-        + 1 сегмент верификации нарезки релиза 3.7.0:
-        SPLIT_VERIFY_SEGMENT_CHARS
-        + 1 граница остановки LSBN-D-16 релиза 3.7.0:
-        SHUTDOWN_TIMEOUT_SEC);
-        + 29 настроек релиза 3.9.0 (LSBN-S-5): пороги операций
-        <OP>_PAUSE_AFTER/<OP>_PAUSE_SEC/<OP>_ENABLED (выключатель decision —
-        историческое DECISION_ENABLED, оно уже в таблице); флаг режима слоя
-        SLOT_MODEL убран в релизе 3.10.0 (LSBN-S-21)."""
+        """В Settings — ровно полный набор §8: обязательные переменные и
+        переменные с умолчаниями.
+
+        LSBN-S-21 (3.10.0): переменных слота-ГРУППЫ в наборе нет — они
+        вырезаны из конфигурации (`EMBEDDING_*`, `SUMMARY_*`,
+        `NAMESPACE_JUDGE_THINK`); контур стоит на именах операций `<OP>_*`.
+        """
         expected = {field for field, _ in OPTIONAL_ENV.values()}
         expected |= {name.lower() for name in REQUIRED_ENV}
-        expected |= {name.lower() for name in GROUP_ENV}
         assert set(Settings.model_fields) == expected
+
+    def test_no_group_field_is_left_in_the_settings(self) -> None:
+        """Сторож: ни одного env-поля слота-ГРУППЫ в конфигурации (LSBN-S-21)."""
+        fields = set(Settings.model_fields)
+        for name in GROUP_ENV:
+            assert name.lower() not in fields
 
     def test_unknown_env_vars_are_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(monkeypatch, UNRELATED_VARIABLE="42")
@@ -447,9 +422,6 @@ class TestDefaults:
 
     def test_required_values_passed_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(monkeypatch)
-        assert settings.embedding_base_url == "http://localhost:11434"
-        assert settings.summary_base_url == "http://localhost:11434"
-        assert settings.summary_model == "lfm2.5:latest"
         assert settings.judge_base_url == "http://localhost:11434"
         assert settings.judge_model == "lfm2.5:latest"
         assert settings.mcp_auth_token == "test-secret-token"
@@ -474,12 +446,12 @@ class TestOverrides:
 
     def test_bool_coercion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         for value in ("false", "0", "off"):
-            assert load_env(monkeypatch, SUMMARY_THINK=value).summary_think is False
+            assert load_env(monkeypatch, SUMMARIZE_THINK=value).summarize_think is False
             assert load_env(
                 monkeypatch, JUDGE_THINK=value
             ).judge_think is False
         for value in ("true", "1", "on"):
-            assert load_env(monkeypatch, SUMMARY_THINK=value).summary_think is True
+            assert load_env(monkeypatch, SUMMARIZE_THINK=value).summarize_think is True
             assert load_env(
                 monkeypatch, JUDGE_THINK=value, JUDGE_NUM_PREDICT="4096"
             ).judge_think is True
@@ -495,13 +467,20 @@ class TestOverrides:
 
     def test_invalid_bool_is_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(ConfigError):
-            load_env(monkeypatch, SUMMARY_THINK="maybe")
+            load_env(monkeypatch, SUMMARIZE_THINK="maybe")
 
 
 class TestProvidersAndKeys:
-    """Фаза 11: провайдеры per-slot ∈ {ollama, openai}, ключи опциональны."""
+    """Провайдер ∈ {ollama, openai}, ключи опциональны.
 
-    @pytest.mark.parametrize("env_name", ["EMBEDDING_PROVIDER", "SUMMARY_PROVIDER", "JUDGE_PROVIDER"])
+    LSBN-S-21 (3.10.0): у провайдера группы больше нет — провайдер операции
+    задаётся её env (`<OP>_PROVIDER`), у операции `judge` — `JUDGE_PROVIDER`.
+    """
+
+    @pytest.mark.parametrize(
+        "env_name",
+        ["JUDGE_PROVIDER", "SUMMARIZE_PROVIDER", "EMBED_PROVIDER"],
+    )
     def test_provider_outside_ollama_openai_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch, env_name: str
     ) -> None:
@@ -510,38 +489,38 @@ class TestProvidersAndKeys:
 
     def test_provider_defaults_to_ollama(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(monkeypatch)
-        assert settings.embedding_provider == "ollama"
-        assert settings.summary_provider == "ollama"
         assert settings.judge_provider == "ollama"
+        # у операции провайдер не задан — это «не задано» (None), а не дефолт:
+        # значение операции берётся из её env.
+        assert settings.summarize_provider is None
 
     def test_provider_openai_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(
             monkeypatch,
-            EMBEDDING_PROVIDER="openai",
-            SUMMARY_PROVIDER="openai",
             JUDGE_PROVIDER="openai",
+            SUMMARIZE_PROVIDER="openai",
+            EMBED_PROVIDER="openai",
         )
-        assert settings.embedding_provider == "openai"
-        assert settings.summary_provider == "openai"
         assert settings.judge_provider == "openai"
+        assert settings.summarize_provider == "openai"
+        assert settings.embed_provider == "openai"
 
     def test_api_keys_optional_empty_ok(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Ключи необязательны: пустые/отсутствующие — валидная конфигурация."""
         settings = load_env(monkeypatch)
-        assert settings.embedding_api_key == ""
-        assert settings.summary_api_key == ""
         assert settings.judge_api_key == ""
+        assert settings.summarize_api_key is None
 
     def test_api_keys_passed_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(
             monkeypatch,
-            EMBEDDING_API_KEY="emb-key",
-            SUMMARY_API_KEY="sum-key",
             JUDGE_API_KEY="judge-key",
+            SUMMARIZE_API_KEY="sum-key",
+            EMBED_API_KEY="emb-key",
         )
-        assert settings.embedding_api_key == "emb-key"
-        assert settings.summary_api_key == "sum-key"
         assert settings.judge_api_key == "judge-key"
+        assert settings.summarize_api_key == "sum-key"
+        assert settings.embed_api_key == "emb-key"
 
     def test_prompts_dir_default_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert load_env(monkeypatch).prompts_dir is None
@@ -553,8 +532,7 @@ class TestProvidersAndKeys:
 
         Релиз 3.10.0 (LSBN-S-21): проверяются адреса ОПЕРАЦИЙ (`<OP>_BASE_URL`)
         и адрес операции `judge` (`JUDGE_BASE_URL`); адреса слота-ГРУППЫ не
-        действуют и не проверяются (остаток значения не действует — старт
-        не роняется).
+        читаются вовсе (остаток значения не действует — старт не роняется).
         """
         with pytest.raises(ConfigError, match="embed_base_url"):
             load_env(monkeypatch, EMBED_BASE_URL="localhost:11434")
@@ -563,16 +541,18 @@ class TestProvidersAndKeys:
         with pytest.raises(ConfigError, match="judge_base_url"):
             load_env(monkeypatch, JUDGE_BASE_URL="localhost:11434")
 
-    def test_the_group_addresses_do_not_kill_the_start(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Остаток адреса группы не действует — старт не роняется (3.10.0)."""
+    def test_the_group_names_are_not_read(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Остаток имён группы не действует: старт не роняется, а значения
+        не попадают в конфигурацию (LSBN-S-21)."""
         settings = load_env(
             monkeypatch,
             EMBEDDING_BASE_URL="localhost:11434",
             SUMMARY_BASE_URL="localhost:11434",
+            SUMMARY_MODEL="legacy-model",
         )
-        assert settings.embedding_base_url == "localhost:11434"
+        for field in ("embedding_base_url", "summary_base_url", "summary_model"):
+            assert field not in type(settings).model_fields
+            assert not hasattr(settings, field)
 
     def test_title_max_words_constant(self) -> None:
         """TITLE_MAX_WORDS = 5 — зашитая модульная константа (решение №9)."""
