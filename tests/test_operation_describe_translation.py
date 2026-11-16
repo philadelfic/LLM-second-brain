@@ -100,8 +100,6 @@ class OutcomeDescriber:
 def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mode: str,
 ):
     """The test settings: own database, the slot model, a one-failure pause."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
@@ -122,10 +120,8 @@ def _settings(
     # The decision slot has its own env (the reserve slot — the F-12 mechanics).
     monkeypatch.setenv("DECISION_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("DECISION_MODEL", "decision-test")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -134,15 +130,9 @@ def _settings(
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 def _worker(

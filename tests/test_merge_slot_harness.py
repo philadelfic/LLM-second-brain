@@ -220,7 +220,8 @@ def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) ->
     assert attention[0]["job_id"] == job_id
     assert attention[0]["outcome"] == EXPECTED_OUTCOME[mode]
     assert attention[0]["attempts"] == SLOT_MAX_ATTEMPTS
-    health = worker.slots_health()["summary"]
+    # LSBN-S-21: запись операции слияния — под её именем (`merge`).
+    health = worker.slots_health()["merge"]
     assert health["attention"] == 1
     # LSBN-S-21: очередь операции слияния — своя (`merge`); пара в attention
     # (ожидает человека), а не в pending.

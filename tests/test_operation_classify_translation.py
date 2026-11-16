@@ -92,7 +92,6 @@ def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    mode: str,
     decision_fallback: str | None = None,
 ):
     """The test settings: own database, the slot model, a one-failure pause."""
@@ -114,10 +113,8 @@ def _settings(
     monkeypatch.setenv("DECISION_MODEL", "decision-test")
     if decision_fallback is not None:
         monkeypatch.setenv("DECISION_FALLBACK", decision_fallback)
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -125,22 +122,16 @@ def _settings(
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 @pytest.fixture
 def blocked_decision_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode with the decision slot down and the fallback off."""
     return _settings(
-        tmp_path, monkeypatch, mode="operation", decision_fallback="false"
+        tmp_path, monkeypatch, decision_fallback="false"
     )
 
 
@@ -390,7 +381,7 @@ def test_the_probe_goes_to_the_decision_service(
 ) -> None:
     """The decision path: the knock goes to the decision slot."""
     settings = _settings(
-        tmp_path, monkeypatch, mode="operation", decision_fallback="false"
+        tmp_path, monkeypatch, decision_fallback="false"
     )
     requests: list[httpx.Request] = []
 
@@ -485,12 +476,14 @@ def test_the_attention_counters_carry_the_operations_only(operation_settings) ->
     assert counts["classify"] == 1  # the known pair
 
 
-def test_the_legacy_attention_counts_the_slot_groups(legacy_settings) -> None:
-    """The `legacy` mode: the counters are the slot groups, as before."""
-    worker = _worker(legacy_settings)
+def test_the_attention_counts_the_operation_of_the_pair(operation_settings) -> None:
+    """The counters are the operations — the old group values are read too."""
+    worker = _worker(operation_settings)
     _attention_row(worker, NODES_JOB, NODES_RECLASS_KIND)
 
-    assert worker._attention_by_slot() == {"nodes": 1}
+    # The row carries the OLD value of the slot ('nodes') — the reader knows
+    # its owner (the `classify` operation) and counts it there.
+    assert worker._attention_by_operation() == {"classify": 1}
 
 
 def test_the_attention_event_names_a_real_job(operation_settings, caplog) -> None:

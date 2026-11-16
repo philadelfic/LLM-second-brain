@@ -133,7 +133,20 @@ class TestSecretMask:
         "DESCRIBE_API_KEY",
         "STRUCTURE_JUDGE_API_KEY",
         "EMBED_API_KEY",
+        "DECISION_API_KEY",
     )
+
+    def test_the_mask_covers_every_key_of_the_registry(self) -> None:
+        """The mask is built from the registry — a new operation is covered."""
+        from app.services.operations import OPERATION_REGISTRY
+        from app.services.worker import _OPERATION_API_KEY_FIELDS
+
+        assert set(_OPERATION_API_KEY_FIELDS) == {
+            f"{name}_api_key" for name in OPERATION_REGISTRY
+        }
+        assert set(self.OPERATION_KEY_ENVS) <= {
+            name.upper() for name in _OPERATION_API_KEY_FIELDS
+        }
 
     @pytest.mark.parametrize("env_name", OPERATION_KEY_ENVS)
     def test_the_key_of_an_operation_is_masked(

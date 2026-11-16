@@ -144,7 +144,8 @@ def test_storm_on_a_split_source_is_not_reproduced(dim8, caplog) -> None:
     assert _events(caplog, "slot_paused") == []
     assert _events(caplog, "dedup_judge_failed") == []
     assert _events(caplog, "dedup_merge_failed") == []
-    health = worker.slots_health()["summary"]
+    # LSBN-S-21: запись операции слияния — под её именем (`merge`).
+    health = worker.slots_health()["merge"]
     assert health["paused_until"] is None
     assert health["attention"] == 0
     assert health["ok"] is None  # merge-путь ни разу не трогал слот

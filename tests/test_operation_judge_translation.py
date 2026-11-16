@@ -116,7 +116,6 @@ def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    mode: str,
     decision_fallback: str | None = None,
 ):
     """The test settings: own database, the slot model, a one-failure pause."""
@@ -135,10 +134,8 @@ def _settings(
     monkeypatch.setenv("STRUCTURE_JUDGE_BASE_URL", "http://127.0.0.1:1")
     if decision_fallback is not None:
         monkeypatch.setenv("DECISION_FALLBACK", decision_fallback)
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -147,22 +144,16 @@ def _settings(
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 @pytest.fixture
 def blocked_decision_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode with the decision slot down and the fallback off."""
     return _settings(
-        tmp_path, monkeypatch, mode="operation", decision_fallback="false"
+        tmp_path, monkeypatch, decision_fallback="false"
     )
 
 
