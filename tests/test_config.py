@@ -12,13 +12,22 @@ import pytest
 from app.config import ConfigError, Settings, get_settings, load_settings
 
 # Обязательные переменные (REQUIREMENTS §8 — «обязательна», без умолчания).
+# Релиз 3.10.0 (LSBN-S-21): режима слота нет — он один (`operation`), и в нём
+# слой групп вне цепочки: переменные ГРУППЫ не обязательны (контур стоит на
+# именах операций `<OP>_*`). Обязательными остаются `JUDGE_*` (имя env
+# операции `judge`) и `MCP_AUTH_TOKEN`.
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://localhost:11434",
-    "SUMMARY_BASE_URL": "http://localhost:11434",
-    "SUMMARY_MODEL": "lfm2.5:latest",
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "lfm2.5:latest",
     "MCP_AUTH_TOKEN": "test-secret-token",
+}
+
+# Переменные слота-ГРУППЫ: в единственном режиме они не действуют и не
+# обязательны (LSBN-S-21) — контур стартует без них.
+GROUP_ENV: dict[str, str] = {
+    "EMBEDDING_BASE_URL": "http://localhost:11434",
+    "SUMMARY_BASE_URL": "http://localhost:11434",
+    "SUMMARY_MODEL": "lfm2.5:latest",
 }
 
 # Все необязательные переменные §8: имя env → (имя поля, умолчание).
@@ -254,8 +263,6 @@ OPTIONAL_ENV: dict[str, tuple[str, object]] = {
     # поле; остальные операции генерирует цикл ниже).
     "SLOT_REASONING_NUM_PREDICT": ("slot_reasoning_num_predict", 0),
     "JUDGE_REASONING_NUM_PREDICT": ("judge_reasoning_num_predict", None),
-    # Релиз 3.9.0, LSBN-S-5: флаг режима слоя (`legacy` | `operation`).
-    "SLOT_MODEL": ("slot_model", "legacy"),
 }
 
 for _prefix in (
@@ -315,6 +322,7 @@ for _operation in (
 def load_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> Settings:
     """Задать окружение (обязательные + переопределения) и распарсить его."""
     env = {name.lower(): value for name, value in REQUIRED_ENV.items()}
+    env.update({name.lower(): value for name, value in GROUP_ENV.items()})
     env.update({name.lower(): value for name, value in overrides.items()})
     for name, value in env.items():
         monkeypatch.setenv(name.upper(), value)
@@ -325,7 +333,7 @@ def load_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> Settings:
 def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Чистое окружение для каждого теста: без кэша и обязательных переменных."""
     get_settings.cache_clear()
-    for name in REQUIRED_ENV:
+    for name in {**REQUIRED_ENV, **GROUP_ENV}:
         monkeypatch.delenv(name, raising=False)
     # Общая фикстура tests/conftest ставит DB_PATH и BACKUP_DIR во tmp; этот
     # модуль тестирует сам env-парсер — ему надо «никаких DB_PATH/BACKUP_DIR»
@@ -370,12 +378,13 @@ class TestCompleteness:
         SPLIT_VERIFY_SEGMENT_CHARS
         + 1 граница остановки LSBN-D-16 релиза 3.7.0:
         SHUTDOWN_TIMEOUT_SEC);
-        + 30 настроек релиза 3.9.0 (LSBN-S-5): флаг режима слоя SLOT_MODEL
-        и пороги операций <OP>_PAUSE_AFTER/<OP>_PAUSE_SEC/<OP>_ENABLED
-        (выключатель decision — историческое DECISION_ENABLED, оно уже в
-        таблице)."""
+        + 29 настроек релиза 3.9.0 (LSBN-S-5): пороги операций
+        <OP>_PAUSE_AFTER/<OP>_PAUSE_SEC/<OP>_ENABLED (выключатель decision —
+        историческое DECISION_ENABLED, оно уже в таблице); флаг режима слоя
+        SLOT_MODEL убран в релизе 3.10.0 (LSBN-S-21)."""
         expected = {field for field, _ in OPTIONAL_ENV.values()}
         expected |= {name.lower() for name in REQUIRED_ENV}
+        expected |= {name.lower() for name in GROUP_ENV}
         assert set(Settings.model_fields) == expected
 
     def test_unknown_env_vars_are_ignored(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -532,13 +541,30 @@ class TestProvidersAndKeys:
         assert settings.prompts_dir == "/app/prompts"
 
     def test_base_url_must_be_http(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Три BASE_URL — только http(s) (Фаза 11, контракт)."""
-        with pytest.raises(ConfigError, match="embedding_base_url"):
-            load_env(monkeypatch, EMBEDDING_BASE_URL="localhost:11434")
-        with pytest.raises(ConfigError, match="summary_base_url"):
-            load_env(monkeypatch, SUMMARY_BASE_URL="localhost:11434")
+        """BASE_URL — только http(s) (Фаза 11, контракт).
+
+        Релиз 3.10.0 (LSBN-S-21): проверяются адреса ОПЕРАЦИЙ (`<OP>_BASE_URL`)
+        и адрес операции `judge` (`JUDGE_BASE_URL`); адреса слота-ГРУППЫ не
+        действуют и не проверяются (остаток значения не действует — старт
+        не роняется).
+        """
+        with pytest.raises(ConfigError, match="embed_base_url"):
+            load_env(monkeypatch, EMBED_BASE_URL="localhost:11434")
+        with pytest.raises(ConfigError, match="summarize_base_url"):
+            load_env(monkeypatch, SUMMARIZE_BASE_URL="localhost:11434")
         with pytest.raises(ConfigError, match="judge_base_url"):
             load_env(monkeypatch, JUDGE_BASE_URL="localhost:11434")
+
+    def test_the_group_addresses_do_not_kill_the_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Остаток адреса группы не действует — старт не роняется (3.10.0)."""
+        settings = load_env(
+            monkeypatch,
+            EMBEDDING_BASE_URL="localhost:11434",
+            SUMMARY_BASE_URL="localhost:11434",
+        )
+        assert settings.embedding_base_url == "localhost:11434"
 
     def test_title_max_words_constant(self) -> None:
         """TITLE_MAX_WORDS = 5 — зашитая модульная константа (решение №9)."""
