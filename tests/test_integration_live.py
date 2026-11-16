@@ -2,8 +2,9 @@
 
 Маркер `integration` (pyproject). Сервер векторизации берётся из env
 `LIVE_EMBEDDING_URL` (дефолт — рабочий адрес REQUIREMENTS §4); модель и
-размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings),
-размерность проверок — `LIVE_EMBEDDING_DIM`; суммаризатор — из
+размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings; в режиме
+`operation` — `EMBED_MODEL`, LSBN-S-19), размерность проверок —
+`LIVE_EMBEDDING_DIM`; суммаризатор — из
 `LIVE_SUMMARY_URL`/`LIVE_SUMMARY_MODEL` (дефолт localhost, lfm2.5:latest).
 Запускать удобнее раннером `scripts/run_live_tests.sh` — он выставляет env
 под модели контура. При недоступности — SKIP, а не падение (ARCH §7). Проверяется: форматы живых векторов, качество на русских
@@ -43,6 +44,7 @@ from app.services.summary import SummaryError, SummaryService
 from app.services.worker import BackgroundWorker
 from app.storage import chunks, vectors
 from app.storage.db import init_db, session, transaction
+from scripts.slot_mode import current_slot_model, effective_embed
 
 # Дефолт из REQUIREMENTS §4 (операторский адрес); перебить env при другом.
 # Раннер живого яруса (scripts/run_live_tests.sh) выставляет env под модели
@@ -68,6 +70,43 @@ def _reachable(url: str, timeout: float = 2.0) -> bool:
         return False
 
 
+# The fields of the legacy slot GROUPS and their names in the `operation` mode:
+# the env of the group does not act there — the env of the OPERATION does
+# (`embed` / `summarize`, LSBN-S-19). The judge keeps its name in every mode
+# (`JUDGE_*` is the env of the `judge` operation).
+_OPERATION_FIELD_NAMES = {
+    "embedding_base_url": "embed_base_url",
+    "embedding_model": "embed_model",
+    "summary_base_url": "summarize_base_url",
+    "summary_model": "summarize_model",
+    "summary_model_type": "summarize_model_type",
+    "summary_think": "summarize_think",
+    "summary_num_predict": "summarize_num_predict",
+    "summary_timeout_sec": "summarize_timeout_sec",
+    "summary_context_tokens": "summarize_context_tokens",
+}
+
+
+def _acting_fields(**legacy_values) -> dict:
+    """The same fields under the names that ACT in the mode of the run."""
+    if current_slot_model() != "operation":
+        return dict(legacy_values)
+    return {
+        _OPERATION_FIELD_NAMES.get(name, name): value
+        for name, value in legacy_values.items()
+    }
+
+
+def _live_settings(**legacy_values) -> Settings:
+    """The settings of the live tier — the names that ACT in the mode of the run.
+
+    The keys are the legacy names of the fields (the way the live tier has
+    always spelled them); in the `operation` mode they are translated into the
+    names of the operations.
+    """
+    return Settings(**_acting_fields(**legacy_values))
+
+
 @pytest.fixture(scope="session")
 def live(tmp_path_factory) -> SimpleNamespace:
     """Живой набор сервисов на доступной Ollama; иначе — SKIP."""
@@ -75,7 +114,7 @@ def live(tmp_path_factory) -> SimpleNamespace:
     if not _reachable(url):
         pytest.skip(f"живая Ollama недоступна: {url}")
     db_path = tmp_path_factory.mktemp("live") / "notes.db"
-    settings = Settings(
+    settings = _live_settings(
         embedding_base_url=url,
         summary_base_url=url,  # в Фазе 3 суммаризация не вызывается
         summary_model="unused-in-phase-3",
@@ -182,7 +221,7 @@ def test_offline_save_then_worker_repairs(live) -> None:
     """Запись мгновенная (Фаза 8): заметка сразу с vector_status=pending;
     живой воркер доводит до ok."""
     offline_settings = live.settings.model_copy(
-        update={"embedding_base_url": "http://127.0.0.1:1"}
+        update=_acting_fields(embedding_base_url="http://127.0.0.1:1")
     )
     notes_broken = NoteService(offline_settings, FailingEmbedder())
     saved = notes_broken.save(
@@ -234,7 +273,7 @@ def live_summary(tmp_path_factory) -> SimpleNamespace:
     model = _live_summary_model()
     if not _reachable(url):
         pytest.skip(f"живая Ollama суммаризации недоступна: {url}")
-    settings = Settings(
+    settings = _live_settings(
         embedding_base_url=os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT),
         summary_base_url=url,
         summary_model=model,
@@ -438,7 +477,7 @@ def test_live_summary_timeout_fails_fast(tmp_path_factory) -> None:
         # После чистки истории (пул 13/фаза 2) дефолтный URL — localhost:
         # без живого слота тест скипается, как остальные live-тесты.
         pytest.skip(f"живая Ollama суммаризации недоступна: {url}")
-    short = Settings(
+    short = _live_settings(
         embedding_base_url=os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT),
         summary_base_url=url,
         summary_model=_live_summary_model(),
@@ -535,7 +574,7 @@ def live_chunks(tmp_path_factory) -> SimpleNamespace:
     url = os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT)
     if not _reachable(url):
         pytest.skip(f"живая Ollama недоступна: {url}")
-    settings = Settings(
+    settings = _live_settings(
         embedding_base_url=url,
         summary_base_url=url,
         summary_model="unused-in-phase-7",
@@ -575,10 +614,13 @@ def _embed_full_slow(settings: Settings, text: str) -> list[float]:
     кодируются минуты — полный вектор в notes_vec может остаться pending.
     Для замера это не важно: тот же текст → тот же вектор (модель
     детерминирована), есть httpx-вызов напрямую, ollama /api/embed.
+    Модель и адрес — ЭФФЕКТИВНЫЕ значения операции `embed` (LSBN-S-19): в
+    режиме `operation` это `EMBED_*`, в режиме `legacy` — группа эмбеддинга.
     """
+    model, base_url = effective_embed(settings)
     response = httpx.post(
-        str(settings.embedding_base_url).rstrip("/") + "/api/embed",
-        json={"model": settings.embedding_model, "input": text},
+        str(base_url).rstrip("/") + "/api/embed",
+        json={"model": model, "input": text},
         timeout=httpx.Timeout(2.0, read=300.0),
     )
     response.raise_for_status()
