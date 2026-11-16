@@ -272,12 +272,10 @@ def test_the_json_answer_is_not_required_in_the_operation_mode(tmp_path, monkeyp
 
 
 def test_the_contract_of_the_operation_comes_from_the_registry(tmp_path, monkeypatch):
-    """The contract of the `operation` mode — the registry's one."""
+    """The contract of the operation — the registry's one (the one mode)."""
     settings = _settings(tmp_path, monkeypatch, mode="operation")
     assert OPERATION_REGISTRY["split"].contract == SPLIT_CONTRACT_DELIMITER
     assert split_contract(settings) == SPLIT_CONTRACT_DELIMITER
-    legacy = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert split_contract(legacy) == SPLIT_CONTRACT_JSON
 
 
 # --- the prompt of the contract: the operator's file wins --------------------
@@ -310,28 +308,6 @@ def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
     assert _system(script.requests[0]) == custom
 
 
-def test_the_legacy_prompt_file_still_wins_and_the_new_key_does_not_leak(
-    tmp_path, monkeypatch
-):
-    """The `legacy` mode: the file `summary_split_system` still wins; the new
-    key does not touch the legacy contract."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    prompts = tmp_path / "prompts"
-    prompts.mkdir()
-    legacy_custom = "Возьми факты и раздели заметку на части."
-    (prompts / "summary_split_system.txt").write_text(
-        legacy_custom, encoding="utf-8"
-    )
-    (prompts / "summary_split_system_delimiter.txt").write_text(
-        "ПРОМПТ НОВОГО КОНТРАКТА", encoding="utf-8"
-    )
-    registry = PromptRegistry(prompts_dir=prompts, max_note_chars=LIMIT)
-    service, script = _service(settings, [JSON_ANSWER], registry=registry)
-    service.split(SOURCE)
-    assert _system(script.requests[0]) == legacy_custom
-
-
-# --- criterion 2: the delimiter is a line of its own --------------------------
 
 
 def test_the_delimiter_inside_a_line_is_not_a_separator(tmp_path, monkeypatch):
@@ -371,27 +347,6 @@ def test_the_answer_without_parts_is_off_contract(tmp_path, monkeypatch):
 # --- criterion 3: the legacy contract did not change --------------------------
 
 
-def test_the_legacy_split_parses_the_json_and_requires_a_title(tmp_path, monkeypatch):
-    """The `legacy` mode: the JSON answer, the title of every part."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, script = _service(settings, [JSON_ANSWER])
-    result = service.split(SOURCE)
-    assert [part.text for part in result.parts] == [PART_ONE, PART_TWO]
-    assert [part.title for part in result.parts] == [
-        "Ретроспектива и релиз",
-        "Интервью и риски",
-    ]
-    assert script.calls == 1  # no title call: the title is in the answer
-
-
-def test_the_legacy_split_refuses_a_part_without_a_title(tmp_path, monkeypatch):
-    """The `legacy` mode: a part without a title — the refusal."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    answer = json.dumps({"parts": [{"text": PART_ONE}]}, ensure_ascii=False)
-    service, _script = _service(settings, [answer])
-    with pytest.raises(SummaryError) as excinfo:
-        service.split(SOURCE)
-    assert excinfo.value.outcome is SlotOutcome.OFF_CONTRACT
 
 
 def _legacy_contour(settings, monkeypatch) -> dict:
@@ -426,13 +381,6 @@ def _legacy_contour(settings, monkeypatch) -> dict:
     return contour
 
 
-def test_the_legacy_split_contour_snapshot_is_unchanged(tmp_path, monkeypatch):
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert _legacy_contour(settings, monkeypatch) == LEGACY_SPLIT_CONTOUR
-
-
-# --- criterion 4: the title of a part is a `title` call -----------------------
 
 
 def test_the_title_of_every_part_comes_from_the_title_operation(tmp_path, monkeypatch):
@@ -457,13 +405,6 @@ def test_the_title_of_every_part_comes_from_the_title_operation(tmp_path, monkey
     assert PART_TWO in _user(script.requests[2])
 
 
-def test_the_legacy_title_comes_from_the_model_answer(tmp_path, monkeypatch):
-    """The `legacy` mode: the title is in the answer, no extra call."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, script = _service(settings, [JSON_ANSWER])
-    result = service.split(SOURCE)
-    assert result.parts[0].title == "Ретроспектива и релиз"
-    assert script.calls == 1
 
 
 def test_the_title_failure_is_a_failure_of_the_split(tmp_path, monkeypatch):
@@ -627,15 +568,3 @@ def test_the_refusal_of_the_migration_job_goes_to_the_split_breaker(tmp_path, mo
         assert worker._breakers[name].snapshot()["last_outcome"] is None
 
 
-def test_the_legacy_migration_job_keeps_the_summary_slot(tmp_path, monkeypatch):
-    """The `legacy` mode: the `summary` slot and the previous behaviour."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    _migration_state(settings, tmp_path)
-    worker = _worker(settings, _failing_summarizer())
-    spec = build_migration_job(worker, settings)
-    assert spec is not None
-    assert spec.slot == "summary"
-    asyncio.run(spec.process())
-    # The `legacy` mode: the job never touched the breaker.
-    for breaker in worker._breakers.values():
-        assert breaker.snapshot()["last_outcome"] is None

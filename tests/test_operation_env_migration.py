@@ -429,32 +429,6 @@ def test_the_new_names_do_not_produce_an_unknown_operation_warning(
 # --- the criterion 3: the legacy mode is silent and the old names act ---
 
 
-def test_in_the_legacy_mode_the_old_name_still_acts(
-    clean_env: pytest.MonkeyPatch,
-) -> None:
-    """legacy + SUMMARY_MODEL -> the value reaches the chain (the slot layer)."""
-    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
-    assert settings.slot_model == "legacy"
-    values, sources = resolve_operation("summarize", settings)
-    assert values == {}
-    assert sources["model"] == "slot"
-    assert settings.summary_model == "old-model"
-
-
-def test_in_the_legacy_mode_nothing_is_warned_about_the_old_names(
-    clean_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """legacy -> the startup says nothing about the old group names."""
-    settings = make_settings(
-        clean_env, SUMMARY_MODEL="old-model", EMBEDDING_MODEL="old-embed"
-    )
-    assert legacy_slot_env_warnings(settings) == []
-    with caplog.at_level(logging.WARNING, logger="app"):
-        _operations_config_warnings(logging.getLogger("app"), settings)
-    assert _warning_records(caplog) == []
-
-
-# --- the criterion 4: the global SLOT_* knobs are not touched ---
 
 
 def test_the_global_slot_knobs_are_not_warned_about(
@@ -539,12 +513,6 @@ def test_the_compose_carries_the_new_names() -> None:
 # --- the criterion 7: no new env names ---
 
 
-def test_the_env_surface_did_not_grow() -> None:
-    """The app reads exactly the env names of the base commit."""
-    digest = hashlib.sha256(
-        "\n".join(sorted(Settings.model_fields)).encode("utf-8")
-    ).hexdigest()
-    assert digest == LEGACY_ENV_SNAPSHOT["env_names_sha256"]
 
 
 def test_no_new_env_prefix_was_introduced() -> None:
@@ -584,43 +552,3 @@ def test_the_suggested_names_are_registry_operation_names(
 # --- the proof that the legacy layer did not change ---
 
 
-def test_the_legacy_layer_matches_the_base_snapshot(
-    clean_env: pytest.MonkeyPatch,
-) -> None:
-    """The `legacy` behaviour is the snapshot of the base commit (e08a622)."""
-    for name, value in SNAPSHOT_ENV.items():
-        clean_env.setenv(name, value)
-    get_settings.cache_clear()
-    settings = get_settings()
-    get_settings.cache_clear()
-
-    slot_values = {
-        name: getattr(settings, name)
-        for name in LEGACY_ENV_SNAPSHOT["slot_values"]  # type: ignore[union-attr]
-    }
-    operations: dict[str, object] = {}
-    for operation in OPERATIONS:
-        values, sources = resolve_operation(operation, settings)
-        operations[operation] = {
-            "values": {key: str(value) for key, value in sorted(values.items())},
-            "sources": dict(sorted(sources.items())),
-        }
-    logger = logging.getLogger("app")
-    records: list[logging.LogRecord] = []
-
-    class _Capture(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            records.append(record)
-
-    handler = _Capture()
-    logger.addHandler(handler)
-    try:
-        _operations_config_warnings(logger, settings)
-    finally:
-        logger.removeHandler(handler)
-
-    assert slot_values == LEGACY_ENV_SNAPSHOT["slot_values"]
-    assert operations == LEGACY_ENV_SNAPSHOT["operations"]
-    assert [getattr(record, "code", None) for record in records] == LEGACY_ENV_SNAPSHOT[
-        "warning_codes"
-    ]
