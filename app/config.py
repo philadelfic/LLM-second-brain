@@ -64,6 +64,13 @@ GROUP_SLOT_FIELDS: tuple[str, ...] = (
     "judge_model",
 )
 
+# The group ADDRESSES that do not act in the `operation` mode (LSBN-S-19): the
+# slot layer is out of the chain there, so a leftover legacy value must not
+# kill the start (it is not the value that acts). `judge_base_url` is not
+# here: `JUDGE_*` is the env name of the `judge` operation — that address
+# acts in every mode.
+INERT_GROUP_URL_FIELDS: tuple[str, ...] = ("embedding_base_url", "summary_base_url")
+
 # Maximum words in a note title (Phase 11 brief): a code constant, NOT an
 # env. Words = len(title.split()).
 TITLE_MAX_WORDS = 5
@@ -925,14 +932,19 @@ class Settings(BaseSettings):
         # --- external API slots: http(s) only ---
         # LSBN-S-19 (3.10.0): the check follows the mode — the `legacy` mode
         # checks the three group addresses (they are required there, so the
-        # check is unchanged); the `operation` mode checks the addresses that
-        # are SET (the group layer is out of the chain there, so the addresses
-        # are the per-operation ones — `<OP>_BASE_URL`).
+        # check is unchanged); the `operation` mode checks the addresses of
+        # the OPERATIONS (`<OP>_BASE_URL`) that are set. The group addresses
+        # that do not act there (`EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`)
+        # are NOT checked: a leftover legacy value must not kill the start of
+        # a contour that stands on the operation names. `JUDGE_BASE_URL` IS
+        # checked: `JUDGE_*` is the env name of the `judge` operation, so
+        # that address acts in every mode.
         if self.slot_model == SLOT_MODEL_OPERATION:
             url_fields = [
                 name
                 for name in type(self).model_fields
                 if name.endswith("_base_url")
+                and name not in INERT_GROUP_URL_FIELDS
             ]
         else:
             url_fields = ["embedding_base_url", "summary_base_url", "judge_base_url"]
