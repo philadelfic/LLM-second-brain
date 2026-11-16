@@ -314,6 +314,13 @@ docker run --rm --user root --network lsb-test_default \
 # УДАЛЯЕТ прежний контейнер, поэтому 15 минут иногда не покрывают нужные события
 # (живой прогон 10.10.2026: ветка 401 прочла 164 строки и не нашла `slot_resumed`).
 # 2 часа с запасом покрывают один приёмочный прогон целиком.
+# Пауза слота контура (SLOT_PAUSE_SEC): основа backoff'а слота и, значит, окна
+# ожидания восстановления сценария 3 (LSBN-D-23). Передаём её раннеру, чтобы
+# окно считалось от паузы контура, а не от константы инструментария.
+# Значение по умолчанию — 30 с (как на тест-контуре).
+SLOT_PAUSE_SEC="$(docker exec lsb-test printenv SLOT_PAUSE_SEC 2>/dev/null || echo 30)"
+printf 'slot pause of the contour: %s s\n' "$SLOT_PAUSE_SEC" >&2
+
 docker run --rm --user root --network lsb-test_default \
   -v "${HOST_ROOT}/test:/w" \
   -v "${HOST_ROOT}/dev/release:/w/release" \
@@ -330,5 +337,6 @@ docker run --rm --user root --network lsb-test_default \
   -e LSB_CONTAINER="lsb-test" \
   -e LSB_HOST_ROOT="${HOST_ROOT}/test" \
   -e E2E_WAIT_SEC="${LSB_E2E_WAIT_SEC:-120}" \
+  -e LSB_SLOT_PAUSE_SEC="${SLOT_PAUSE_SEC}" \
   llm-second-brain:test python scripts/e2e_release32.py \
   --base-url http://lsb-test:8080 "$@"
