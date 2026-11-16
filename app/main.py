@@ -111,26 +111,15 @@ def _startup_slots(
 
     The service carries `last_attempt_ok` (/health): the check result
     initializes it before the first real call. Test DI builds without slot
-    clients (llm_* = None, services replaced by fakes) are skipped: for fakes
+    clients (services replaced by fakes) are skipped: for fakes
     the startup check is a stubbed ok (brief §3).
 
-    LSBN-S-19 (3.10.0): the `operation` mode walks the OPERATIONS (their own
-    clients, `SlotSpec.for_operation`) — the group addresses and models do not
-    act in that mode, so the group clients are not checked there. The
-    `legacy` mode is exactly as before (the three group clients, the same
-    order and the same set).
+    LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is ONE
+    mode, so the check walks the OPERATIONS (their own clients,
+    `SlotSpec.for_operation`) and the decision slot. The clients of the slot
+    GROUPS are gone with the group layer.
     """
-    if operation_mode(settings):
-        return _operation_startup_slots(services, settings) + _decision_slot(services)
-    return [
-        (slot, client, service)
-        for slot, client, service in (
-            ("embedding", services.llm_embedding, services.embedding),
-            ("summary", services.llm_summary, services.summary),
-            ("judge", services.llm_judge, services.judge),
-        )
-        if client is not None
-    ] + _decision_slot(services)
+    return _operation_startup_slots(services, settings) + _decision_slot(services)
 
 
 # The PRIMARY operation of a slot group: its check initializes the health

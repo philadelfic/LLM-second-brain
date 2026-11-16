@@ -307,6 +307,24 @@ _OPERATION_JOB_NAMES = {
 # the summary family (title/summarize/merge) any more: the family goes.
 _DECISION_BLOCKED_OPERATIONS = ("judge", "classify")
 
+# The secrets of the OPERATIONS that must never reach a journal text (LSBN-S-21,
+# 3.10.0). The group keys (`embedding_api_key`, `summary_api_key`) are GONE with
+# the group layer — the keys that act are the keys of the operations, so the
+# mask covers EVERY `<OP>_API_KEY`. A key that leaks into an error text is a
+# leaked credential: the mask is the last line before the journal.
+_OPERATION_API_KEY_FIELDS: tuple[str, ...] = (
+    "judge_api_key",
+    "summarize_api_key",
+    "title_api_key",
+    "merge_api_key",
+    "split_api_key",
+    "classify_api_key",
+    "describe_api_key",
+    "structure_judge_api_key",
+    "embed_api_key",
+    "decision_api_key",
+)
+
 # A task row → the operation that owns it (release 3.9.0, LSBN-S-7): the
 # attention state is counted and reset per OPERATION in the `operation` mode
 # (a title failure must not clear the attention of a summarize pair). The
@@ -2125,18 +2143,19 @@ class BackgroundWorker:
     def _mask_detail(self, detail: str | None) -> str | None:
         """A reason fragment ≤160 chars with secrets masked (4 chars + ***).
 
-                    Secrets (slot API keys, the MCP token) can end up in a failure text
-                    (URL/echo) — they never reach the journal in any form.
+                    Secrets (the API keys of the OPERATIONS, the MCP token) can
+                    end up in a failure text (URL/echo) — they never reach the
+                    journal in any form. LSBN-S-21 (3.10.0): the mask covers every
+                    `<OP>_API_KEY` — the group keys are gone with the group layer,
+                    and the keys that act are the keys of the operations.
         """
         if detail is None:
             return None
         fragment = " ".join(str(detail).split())[:160]
-        secrets = (
-            self._settings.embedding_api_key,
-            self._settings.summary_api_key,
-            self._settings.judge_api_key,
-            self._settings.mcp_auth_token,
-        )
+        secrets = tuple(
+            getattr(self._settings, field, None) or ""
+            for field in _OPERATION_API_KEY_FIELDS
+        ) + (self._settings.mcp_auth_token,)
         for secret in secrets:
             if secret and secret.strip() and secret.strip() in fragment:
                 fragment = fragment.replace(secret.strip(), secret.strip()[:4] + "***")

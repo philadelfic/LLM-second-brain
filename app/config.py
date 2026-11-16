@@ -6,10 +6,9 @@ startup error (NFR-2). Which variables are required is FIXED in 3.10.0
 (`operation`, the slot layer is out of the chain), so the required set does
 not depend on anything:
 
-- the slot-GROUP variables `EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL` and
-  `SUMMARY_MODEL` are NOT required — the layer is out of the chain, so a
-  contour that stands entirely on the `<OP>_*` names starts without them
-  (they fall back to "" and do not act);
+- the slot-GROUP variables are GONE from the configuration (`EMBEDDING_*`,
+  `SUMMARY_*`): the layer is out of the chain, so the contour stands
+  entirely on the `<OP>_*` names and the group names are not read at all;
 - `JUDGE_BASE_URL` and `JUDGE_MODEL` ARE required: `JUDGE_*` is the env name
   of the `judge` operation (not a group name), and the dedup judge without a
   model would be silently dead;
@@ -27,7 +26,6 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
-from typing import Any
 
 from pydantic import (
     Field,
@@ -50,31 +48,16 @@ LLM_PROVIDERS = frozenset({"ollama", "openai"})
 # and is rejected with a hint on summary/judge.
 LLM_MODEL_TYPES = frozenset({"reasoning", "generation"})
 
-# The slot-GROUP fields that do NOT act in the single mode (REQUIREMENTS §8).
-# LSBN-S-19 (3.10.0): the slot layer is out of the chain, so they are not
-# required — a contour that stands entirely on the `<OP>_*` names has to start
-# without them.
-LEGACY_ONLY_SLOT_FIELDS: tuple[str, ...] = (
-    "embedding_base_url",
-    "summary_base_url",
-    "summary_model",
-)
-
-# The group fields that are required in EVERY mode (LSBN-S-19, the decision of
-# the pilot in the fix cycle 2): `JUDGE_*` is the env name of the `judge`
-# operation (the prefix is an operation name, not a group name), and a contour
-# that forgot them would come up with a silently dead dedup judge. The risk of
-# a quiet loss of the dedup outweighs the uniformity of the rule.
+# The env names of the `judge` operation that are required in EVERY contour
+# (LSBN-S-19, the decision of the pilot in the fix cycle 2): `JUDGE_*` is the
+# env name of the `judge` operation (the prefix is an operation name, not a
+# group name), and a contour that forgot them would come up with a silently
+# dead dedup judge. The risk of a quiet loss of the dedup outweighs the
+# uniformity of the rule.
 ALWAYS_SLOT_FIELDS: tuple[str, ...] = (
     "judge_base_url",
     "judge_model",
 )
-
-# The group ADDRESSES that do not act (LSBN-S-19): the slot layer is out of the
-# chain, so a leftover legacy value must not kill the start (it is not the
-# value that acts). `judge_base_url` is not here: `JUDGE_*` is the env name of
-# the `judge` operation — that address acts.
-INERT_GROUP_URL_FIELDS: tuple[str, ...] = ("embedding_base_url", "summary_base_url")
 
 # Maximum words in a note title (Phase 11 brief): a code constant, NOT an
 # env. Words = len(title.split()).
@@ -111,26 +94,17 @@ class Settings(BaseSettings):
     # --- required (REQUIREMENTS §8: "required", no defaults) ---
     # LSBN-S-21 (3.10.0): the mode of the slot layer is GONE — there is one
     # mode (`operation`), so the requiredness does not depend on a flag. The
-    # slot-GROUP fields are NOT required (the layer is out of the chain, so a
-    # contour that stands entirely on the `<OP>_*` names starts without them —
-    # the missing value is filled with "" in `_optional_group_fields` and does
-    # not act). `JUDGE_BASE_URL`, `JUDGE_MODEL` and `MCP_AUTH_TOKEN` are
-    # required (the check is in `_required_not_empty`).
-    embedding_base_url: str = Field(...)  # embedding slot API address (Phase 11)
-    summary_base_url: str = Field(...)  # summary slot API address (Phase 11)
-    summary_model: str = Field(...)  # generative summarization model
-    judge_base_url: str = Field(...)  # judge slot API address (Phase 11)
-    judge_model: str = Field(...)  # dedup judge model (Phase 11)
+    # slot-GROUP fields are GONE with it (the layer is out of the chain: the
+    # contour stands on the `<OP>_*` names). `JUDGE_BASE_URL`, `JUDGE_MODEL`
+    # and `MCP_AUTH_TOKEN` are required (the check is in `_required_not_empty`).
+    judge_base_url: str = Field(...)  # the judge operation's API address
+    judge_model: str = Field(...)  # the dedup judge model
     mcp_auth_token: str = Field(...)  # Bearer token (NFR-2)
 
-    # --- per-slot providers (Phase 11): ollama is the default | openai ---
-    embedding_provider: str = "ollama"
-    summary_provider: str = "ollama"
+    # --- the judge provider (Phase 11): ollama is the default | openai ---
     judge_provider: str = "ollama"
 
-    # --- per-slot API keys (Phase 11): optional, default "" ---
-    embedding_api_key: str = ""
-    summary_api_key: str = ""
+    # --- the judge API key (Phase 11): optional, default "" ---
     judge_api_key: str = ""
 
     # --- editable prompts directory (Phase 11): unset — the file mechanics
@@ -138,7 +112,10 @@ class Settings(BaseSettings):
     prompts_dir: str | None = None
 
     # --- vectorization ---
-    embedding_model: str = "qwen3-embedding:8b"
+    # LSBN-S-21 (3.10.0): the group value `EMBEDDING_MODEL` is GONE — the model
+    # of the vectorization is the env of the `embed` operation (`EMBED_MODEL`).
+    # The dimension is not an operation env: it is pinned at the database
+    # creation (the vec0 table).
     embedding_dim: int = 4096  # fixed at database creation (vec0 table)
 
     # --- chunked indexing (Phase 7): vectors per note chunk ---
@@ -162,29 +139,13 @@ class Settings(BaseSettings):
     # 0 — the rule is off: every note takes the model path as before.
     # Deliberately NOT in `slot_config_fingerprint`: no slot changes.
     summary_short_text_chars: int = 400
-    summary_think: bool = True  # when false the call carries "think": false
-    # No49 (arch §13.1): reasoning | generation — affects the budget, the
-    # thinking-flag treatment and startup warnings (not the request body).
-    summary_model_type: str = "generation"
-    # No49 (3.2.0): 0 = "as much as fits" (the auto budget from the declared
-    # model context minus the prompt and the reserve, clamped by the defensive
-    # cap); the earlier 35000 — the explicit operator cap and the degradation
-    # when the context is unknown.
-    summary_num_predict: int = 0
-    # The dedup-merge cap (MERGE_NUM_PREDICT) lives in the merge operation
-    # block below since 3.9.0 (LSBN-S-5): the field is the BUDGET OF THE
-    # MERGE OPERATION, not a slot setting. The env name and the default
-    # (0 = auto) are unchanged - the merge budget must not move.
-    # No49 (arch §13.4): 900 = the back-off/slot pause ceiling ("thinking
-    # long" is not an error); was 60.
-    summary_timeout_sec: int = 900  # the client read timeout of a call
-    # The declared context of the summary slot model (0 — unknown → the
-    # previous caps without failing); the chat-template/service-fields reserve
-    # and the auto-budget defensive cap are shared across generative slots.
-    # 12.11.2026 (О.): облачные модели ollama.com лимиты не принимают —
-    # флаг снимает num_predицt/num_ctx/max_tokens из запроса целиком.
-    summary_no_output_limits: bool = False
-    summary_context_tokens: int = 0
+    # LSBN-S-21 (3.10.0): the group values `SUMMARY_THINK`,
+    # `SUMMARY_MODEL_TYPE`, `SUMMARY_NUM_PREDICT`, `SUMMARY_TIMEOUT_SEC`,
+    # `SUMMARY_NO_OUTPUT_LIMITS` and `SUMMARY_CONTEXT_TOKENS` are GONE — the
+    # layer of the slot groups is out of the chain. Every operation has its own
+    # env: `SUMMARIZE_THINK`, `SUMMARIZE_MODEL_TYPE`, `SUMMARIZE_NUM_PREDICT`,
+    # `SUMMARIZE_TIMEOUT_SEC`, `SUMMARIZE_CONTEXT_TOKENS` (the block of the
+    # operations below).
     slot_prompt_reserve_tokens: int = 512
     slot_max_output_tokens: int = 32768
     # LSBN-T-33: the slot-level REASONING budget (0 — unset: "as much as fits"
@@ -284,6 +245,12 @@ class Settings(BaseSettings):
     structure_judge_provider: str | None = None
     structure_judge_base_url: str | None = None
     structure_judge_api_key: str | None = None
+    # The think flag of the structure judge — the dedup judge stays thinking
+    # (the Phase 8 decision), the structure judge thoughtless (Phase 7 E2E: a
+    # thinking judge "stuck" on twin pairs, starving summarization; the verdict
+    # is 10–50 tokens, no reasoning needed). None — inherits JUDGE_THINK.
+    # LSBN-S-21 (3.10.0): the legacy source `NAMESPACE_JUDGE_THINK` is GONE —
+    # this env (`STRUCTURE_JUDGE_THINK`) is the only source of the flag.
     structure_judge_think: bool | None = None
     structure_judge_num_predict: int | None = None
     structure_judge_reasoning_num_predict: int | None = None
@@ -686,13 +653,6 @@ class Settings(BaseSettings):
     # quarters of the significant words" — the same thought, rewritten.
     memory_similar_threshold: float = 0.74
     memory_similar_text_chars: int = 500
-    # The structure judge (Phase 10): its own think flag — the dedup judge
-    # stays thinking (the Phase 8 decision), the structure judge thoughtless
-    # (Phase 7 E2E: a thinking judge "stuck" on twin pairs, starving
-    # summarization; the verdict is 10–50 tokens, no reasoning needed).
-    # None — inherits JUDGE_THINK.
-    namespace_judge_think: bool | None = None
-
     # --- 3.0.0 areas (substrate: skills / terms / user) ---------------------
     # Form limits and similarity thresholds come from the lsb-0007/0008/0009
     # feature contracts; env-tunable, validated at startup (see
@@ -735,30 +695,6 @@ class Settings(BaseSettings):
     logs_verified_max_chars: int = 200
     logs_search_excerpt_chars: int = 300
 
-    @model_validator(mode="before")
-    @classmethod
-    def _optional_group_fields(cls, data: Any) -> Any:
-        """The slot-GROUP fields are optional: the layer is out of the chain.
-
-        LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is one
-        mode (`operation`), so a missing group value is filled with "" (the
-        field does not act) instead of killing the start. A contour that
-        stands entirely on the `<OP>_*` names starts without the group fields.
-
-        LSBN-S-19 (the decision of the pilot in the fix cycle 2): only the
-        `LEGACY_ONLY_SLOT_FIELDS` are filled — `JUDGE_BASE_URL` and
-        `JUDGE_MODEL` are required, so a missing value stays missing here and
-        pydantic raises its "Field required" error.
-        """
-        if not isinstance(data, dict):
-            return data
-        missing = {
-            field: "" for field in LEGACY_ONLY_SLOT_FIELDS if field not in data
-        }
-        if not missing:
-            return data
-        return {**data, **missing}
-
     @field_validator("judge_base_url", "judge_model", "mcp_auth_token")
     @classmethod
     def _required_not_empty(cls, value: str) -> str:
@@ -773,7 +709,7 @@ class Settings(BaseSettings):
             raise ValueError("обязательная переменная пуста — задай значение")
         return value
 
-    @field_validator("embedding_provider", "summary_provider", "judge_provider")
+    @field_validator("judge_provider")
     @classmethod
     def _validate_provider(cls, value: str) -> str:
         """The slot provider is one of {ollama, openai} (Phase 11)."""
@@ -784,7 +720,7 @@ class Settings(BaseSettings):
             )
         return provider
 
-    @field_validator("summary_model_type", "judge_model_type")
+    @field_validator("judge_model_type")
     @classmethod
     def _validate_model_type(cls, value: str) -> str:
         """The slot model type is one of {reasoning, generation} (arch §13.1).
@@ -899,12 +835,11 @@ class Settings(BaseSettings):
         # --- external API slots: http(s) only ---
         # LSBN-S-19 (3.10.0): the check follows the OPERATIONS — the
         # addresses of the operations (`<OP>_BASE_URL`) that are set are
-        # checked. The group addresses that do not act
-        # (`EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`) are NOT checked: a
-        # leftover legacy value must not kill the start of a contour that
-        # stands on the operation names. `judge_base_url` IS checked:
-        # `JUDGE_*` is the env name of the `judge` operation, so that address
-        # acts.
+        # checked. The group addresses are GONE from the configuration
+        # (LSBN-S-21): a leftover legacy value is not read at all, so it
+        # cannot kill the start of a contour that stands on the operation
+        # names. `judge_base_url` IS checked: `JUDGE_*` is the env name of
+        # the `judge` operation, so that address acts.
         # The address of the reserve decision slot is NOT in this list: it
         # has its own check (only when the slot is enabled).
         # LSBN-S-21 (3.10.0): the mode is gone — there is ONE mode, so this
@@ -913,14 +848,13 @@ class Settings(BaseSettings):
             name
             for name in type(self).model_fields
             if name.endswith("_base_url")
-            and name not in INERT_GROUP_URL_FIELDS
             and name != "decision_base_url"
         ]
         for field in url_fields:
             url = (getattr(self, field) or "").strip()
             if not url:
-                # Not set: in the `operation` mode the group addresses are
-                # empty by design (they do not act there).
+                # Not set: the operation has no address of its own (the
+                # group layer does not take part any more).
                 continue
             if not url.startswith(("http://", "https://")):
                 errors.append(f"  - {field}: ожидается URL с http:// или https://")
@@ -1055,10 +989,11 @@ class Settings(BaseSettings):
         # a context of 0 = unknown (degradation); reserve/cap >= 1; the reserve
         # must be smaller than the declared context (otherwise it eats the
         # whole context).
-        need_low("summary_num_predict", self.summary_num_predict, 0)
+        # LSBN-S-21 (3.10.0): the group values `summary_num_predict`,
+        # `summary_context_tokens` and `summary_timeout_sec` are GONE — the
+        # budgets of the operations are checked below (the block of the
+        # operations).
         need_low("merge_num_predict", self.merge_num_predict, 0)
-        need_low("summary_context_tokens", self.summary_context_tokens, 0)
-        need_low("summary_timeout_sec", self.summary_timeout_sec, 1)
         # The LLM dedup judge (Phase 8, step 3.1; Phase 11 — judge_*): a budget
         # of 0 = auto, a context of 0 = unknown, timeout >= 1 (NFR-6).
         need_low("judge_num_predict", self.judge_num_predict, 0)
@@ -1105,7 +1040,6 @@ class Settings(BaseSettings):
                 "предупреждение недостижимо"
             )
         for context_field, context in (
-            ("summary_context_tokens", self.summary_context_tokens),
             ("judge_context_tokens", self.judge_context_tokens),
         ):
             if context > 0 and self.slot_prompt_reserve_tokens >= context:
