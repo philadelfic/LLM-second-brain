@@ -114,6 +114,10 @@ chain, so they **do not act** — the startup warns about every such name and
 names the equivalent operation env names. The warning is not fatal: the
 service starts.
 
+`JUDGE_*` and `DECISION_*` are **not** old group names: they are the env
+names of the `judge` and `decision` operations, so they act in the
+`operation` mode too (the judge operation's own model and address).
+
 | Old group env | The operation env names that replace it |
 |---|---|
 | `SUMMARY_<FIELD>` | `SUMMARIZE_<FIELD>`, `TITLE_<FIELD>`, `MERGE_<FIELD>`, `SPLIT_<FIELD>`, `CLASSIFY_<FIELD>`, `DESCRIBE_<FIELD>` |
