@@ -63,10 +63,19 @@ SLOT_MODEL_OPERATION = "operation"
 # LSBN-S-19 (3.10.0): in the `operation` mode they are NOT required — the
 # slot layer is out of the chain there, so a contour that stands entirely on
 # the `<OP>_*` names has to start without them.
-GROUP_SLOT_FIELDS: tuple[str, ...] = (
+LEGACY_ONLY_SLOT_FIELDS: tuple[str, ...] = (
     "embedding_base_url",
     "summary_base_url",
     "summary_model",
+)
+
+# The group fields that are required in EVERY mode (LSBN-S-19, the decision of
+# the pilot in the fix cycle 2): `JUDGE_*` is the env name of the `judge`
+# operation (the prefix is an operation name, not a group name), and the
+# `legacy` mode requires both values — a contour in the `operation` mode that
+# forgot them would come up with a silently dead dedup judge. The risk of a
+# quiet loss of the dedup outweighs the uniformity of the rule.
+ALWAYS_SLOT_FIELDS: tuple[str, ...] = (
     "judge_base_url",
     "judge_model",
 )
@@ -770,12 +779,19 @@ class Settings(BaseSettings):
         The mode is read from the raw input: the env name `SLOT_MODEL` is
         merged into the settings sources before the validation, so it is
         already in `data` (the default `legacy` is the absent case).
+
+        LSBN-S-19 (the decision of the pilot in the fix cycle 2): only the
+        `LEGACY_ONLY_SLOT_FIELDS` are filled — `JUDGE_BASE_URL` and
+        `JUDGE_MODEL` are required in EVERY mode, so a missing value stays
+        missing here and pydantic raises its "Field required" error.
         """
         if not isinstance(data, dict):
             return data
         if data.get("slot_model") != SLOT_MODEL_OPERATION:
             return data
-        missing = {field: "" for field in GROUP_SLOT_FIELDS if field not in data}
+        missing = {
+            field: "" for field in LEGACY_ONLY_SLOT_FIELDS if field not in data
+        }
         if not missing:
             return data
         return {**data, **missing}
@@ -784,8 +800,6 @@ class Settings(BaseSettings):
         "embedding_base_url",
         "summary_base_url",
         "summary_model",
-        "judge_base_url",
-        "judge_model",
     )
     @classmethod
     def _required_not_empty_in_legacy(
@@ -793,7 +807,7 @@ class Settings(BaseSettings):
     ) -> str:
         """Required variables: an empty/whitespace string counts as absent.
 
-        LSBN-S-19 (3.10.0): the group fields are required in the `legacy`
+        LSBN-S-19 (3.10.0): these group fields are required in the `legacy`
         mode only — in the `operation` mode they do not act (the layer is out
         of the chain), so an empty value is legal there. The mode is read
         from the validation context: `slot_model` is declared before these
@@ -805,10 +819,16 @@ class Settings(BaseSettings):
             raise ValueError("обязательная переменная пуста — задай значение")
         return value
 
-    @field_validator("mcp_auth_token")
+    @field_validator("judge_base_url", "judge_model", "mcp_auth_token")
     @classmethod
     def _required_not_empty(cls, value: str) -> str:
-        """Required variables: an empty/whitespace string counts as absent."""
+        """Required variables: an empty/whitespace string counts as absent.
+
+        `JUDGE_BASE_URL` and `JUDGE_MODEL` are required in EVERY mode (the
+        decision of the pilot in the fix cycle 2): `JUDGE_*` is the env name
+        of the `judge` operation, and the dedup judge without a model would
+        be silently dead.
+        """
         if not value or not value.strip():
             raise ValueError("обязательная переменная пуста — задай значение")
         return value

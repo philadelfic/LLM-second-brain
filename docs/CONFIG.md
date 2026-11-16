@@ -136,11 +136,15 @@ are global settings: they act in every mode and never warn.
 - **The old group names do not act in the `operation` mode** (since v3.9.0);
   in the `legacy` mode they stay in force until the flag is switched. The
   release that removes them entirely is a separate one.
-- The required values (`SUMMARY_MODEL`, `SUMMARY_BASE_URL`, `JUDGE_MODEL`,
-  `JUDGE_BASE_URL`, `EMBEDDING_BASE_URL`) are required by the validator in
-  the `legacy` mode. Since v3.10.0 they are **not required** in the
-  `operation` mode: the layer is out of the chain there, so a contour that
-  stands entirely on the operation names starts without them (they do not act).
+- The required values of the `summary` and `embedding` groups
+  (`SUMMARY_MODEL`, `SUMMARY_BASE_URL`, `EMBEDDING_BASE_URL`) are required by
+  the validator in the `legacy` mode. Since v3.10.0 they are **not required**
+  in the `operation` mode: the layer is out of the chain there, so a contour
+  that stands entirely on the operation names starts without them (they do
+  not act).
+- `JUDGE_MODEL` and `JUDGE_BASE_URL` are required in **every** mode: `JUDGE_*`
+  is the env name of the `judge` operation, and a judge without a model would
+  be silently dead (the dedup would quietly stop working).
 - `SUMMARY_NO_OUTPUT_LIMITS` and `JUDGE_NO_OUTPUT_LIMITS` are flags of the
   slot layer: in the `operation` mode they **do not act** and there is no
   per-operation equivalent — the startup warns about every such flag.
@@ -206,7 +210,8 @@ code defect; give such operations a larger budget or a generation model.
 | `JUDGE_MODEL` | dedup judge model |
 | `MCP_AUTH_TOKEN` | Bearer token for all endpoints except `/health` |
 
-`MCP_AUTH_TOKEN` is required in every mode. The five slot values above are
+`MCP_AUTH_TOKEN` and `JUDGE_BASE_URL` / `JUDGE_MODEL` are required in every
+mode. The three slot values of the `summary` and `embedding` groups above are
 required in the `legacy` mode; since v3.10.0 they are **not required** in the
 `operation` mode — there they do not act either, and the operation env names
 (`SUMMARIZE_MODEL`, ...) take their place («Migration of the env names»
