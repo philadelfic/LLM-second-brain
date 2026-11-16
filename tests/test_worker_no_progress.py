@@ -242,7 +242,9 @@ def test_summary_and_nodes_wait_when_decision_unreachable(settings) -> None:
     """
     decision, _ = make_decision(settings, ok=False)
     worker = make_worker(settings, decision)
-    NoteService(settings, HashEmbedder(DIM)).save("заметка без названия, ждёт выжимку")
+    NoteService(settings, HashEmbedder(DIM)).save(
+        "заметка, ждёт выжимку", title="Ждёт выжимку"
+    )
     NoteService(settings, HashEmbedder(DIM)).save("уже выжатая заметка", title="Выжимка")
     with session(settings) as conn, transaction(conn):
         conn.execute(

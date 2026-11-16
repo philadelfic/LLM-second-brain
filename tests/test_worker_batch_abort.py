@@ -161,6 +161,18 @@ def _save_notes(settings, count: int = BATCH) -> None:
         notes.save(text)  # без title — легаси-путь: title IS NULL
 
 
+def _save_titled_notes(settings, count: int = BATCH) -> None:
+    """Партия заметок без выжимки, но С названием.
+
+    LSBN-S-21 (fix cycle 1): инвариант «заголовок → выжимка» — выжимка
+    берёт только заметки с готовым заголовком, поэтому партия для петли
+    выжимки создаётся с названием.
+    """
+    notes = NoteService(settings, FailingEmbedder())
+    for index, text in enumerate(TEXTS[:count]):
+        notes.save(text, title=f"Заметка партии {index}")
+
+
 def _summary_statuses(settings) -> list[str]:
     with session(settings) as conn:
         rows = conn.execute(
@@ -188,7 +200,7 @@ def test_summary_abort_on_first_position(settings, outcome) -> None:
     """
     summarizer = OutcomeSummarizer(outcome, fail_at=frozenset({1}))
     worker = _make_worker(settings, summarizer)
-    _save_notes(settings)
+    _save_titled_notes(settings)
 
     assert worker.process_summary_pending() == 0
     assert len(summarizer.calls) == 1  # партия снята на первой же позиции
@@ -257,7 +269,7 @@ def test_summary_empty_outcome_continues_batch(settings) -> None:
     """
     summarizer = OutcomeSummarizer(SlotOutcome.EMPTY, fail_at=frozenset({1, 2, 3}))
     worker = _make_worker(settings, summarizer)
-    _save_notes(settings)
+    _save_titled_notes(settings)
 
     assert worker.process_summary_pending() == 0
     assert len(summarizer.calls) == BATCH  # партия НЕ снята — все позиции звались
@@ -276,7 +288,7 @@ def test_summary_abort_mid_batch_counts_done_then_drains(settings) -> None:
     """
     summarizer = OutcomeSummarizer(SlotOutcome.TIMEOUT, fail_at=frozenset({3}))
     worker = _make_worker(settings, summarizer)
-    _save_notes(settings)
+    _save_titled_notes(settings)
 
     assert worker.process_summary_pending() == 2  # обработанные до отказа
     assert len(summarizer.calls) == 3  # отказ — на последней позиции партии

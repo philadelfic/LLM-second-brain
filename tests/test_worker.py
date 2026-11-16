@@ -419,7 +419,9 @@ class MidFlightUpdateSummarizer(FixedSummarizer):
 
 def test_process_summary_fills_pending(settings) -> None:
     notes = NoteService(settings, FailingEmbedder())  # save → все статусы pending
-    saved = notes.save("заметка, ждущая суммаризацию фоновым воркером")
+    saved = notes.save(
+        "заметка, ждущая суммаризацию фоновым воркером", title="Ждёт суммаризацию"
+    )
     worker = make_worker(
         settings, HashEmbedder(8), FixedSummarizer("Суммари одним предложением.")
     )
@@ -438,7 +440,9 @@ def test_process_summary_caps_model_answer_at_limit(settings) -> None:
     2026-09-19): в БД — ≤ MAX_SUMMARY_CHARS по границе слова с многоточием,
     в выдачах — именно оно (готовое), а не fallback-срез текста заметки."""
     notes = NoteService(settings, FailingEmbedder())
-    saved = notes.save("заметка, ждущая суммаризацию фоновым воркером")
+    saved = notes.save(
+        "заметка, ждущая суммаризацию фоновым воркером", title="Длинный ответ модели"
+    )
     long_answer = "Плотный ответ модели по заметке. " * 12  # ~370 символов
     assert len(long_answer) > settings.max_summary_chars
     worker = make_worker(settings, HashEmbedder(8), FixedSummarizer(long_answer))
@@ -465,7 +469,7 @@ def test_process_summary_empty_queue(settings) -> None:
 def test_process_summary_failure_keeps_pending(settings) -> None:
     """Отказ генерации: статус/подпись не тронуты, в выдаче — fallback-усечение."""
     notes = NoteService(settings, FailingEmbedder())
-    saved = notes.save("заметка при отказе суммаризатора")
+    saved = notes.save("заметка при отказе суммаризатора", title="Отказ суммаризатора")
     fake = FailingSummarizer()
     worker = make_worker(settings, FailingEmbedder(), fake)
     assert worker.process_summary_pending() == 0
@@ -486,9 +490,9 @@ def test_process_summary_failure_keeps_pending(settings) -> None:
 def test_process_summary_skips_trash(settings) -> None:
     """Trash не до-суммаризуется: очередь — только активные заметки."""
     notes = NoteService(settings, FailingEmbedder())
-    notes.save("удалим до суммаризации")
+    notes.save("удалим до суммаризации", title="Уйдёт в корзину")
     notes.delete(1)
-    notes.save("остаюсь в суммаризационной очереди")
+    notes.save("остаюсь в суммаризационной очереди", title="Остаюсь в очереди")
     worker = make_worker(settings, FailingEmbedder(), FixedSummarizer("Суммари живых."))
     assert worker.process_summary_pending() == 1
     with session(settings) as conn:
@@ -505,7 +509,10 @@ def test_process_summary_skips_trash(settings) -> None:
 def test_process_summary_respects_limit(settings) -> None:
     notes = NoteService(settings, FailingEmbedder())
     for number in range(3):
-        notes.save(f"заметка суммаризации {number}, тема отдельная")
+        notes.save(
+            f"заметка суммаризации {number}, тема отдельная",
+            title=f"Заметка суммаризации {number}",
+        )
     worker = make_worker(settings, FailingEmbedder(), FixedSummarizer("С."))
     assert worker.process_summary_pending(limit=2) == 2
     assert worker.process_summary_pending(limit=2) == 1
@@ -515,7 +522,9 @@ def test_process_summary_respects_limit(settings) -> None:
 def test_process_summary_race_with_update(settings) -> None:
     """Гонка с memory_update: суммари старого текста не затирает свежую заметку."""
     notes = NoteService(settings, FailingEmbedder())
-    saved = notes.save("старый текст, который изменят во время генерации")
+    saved = notes.save(
+        "старый текст, который изменят во время генерации", title="Старый заголовок"
+    )
     racy = MidFlightUpdateSummarizer(
         notes, saved["id"], "новый текст, записанный прямо во время генерации"
     )
@@ -629,7 +638,9 @@ async def test_run_summary_survives_non_slug_domain_hint(fast) -> None:
 async def test_backoff_independent_per_queue(slow) -> None:
     """ARCH §3.4: back-off независим — отказ векторизации не мешает суммаризации."""
     notes = NoteService(slow, FailingEmbedder())
-    notes.save("заметка для независимости очередей воркера")
+    notes.save(
+        "заметка для независимости очередей воркера", title="Независимость очередей"
+    )
     worker = make_worker(slow, FailingEmbedder(), FailingSummarizer())
     task = asyncio.create_task(worker.run())
     deadline = time.monotonic() + 3.0
@@ -902,7 +913,10 @@ def test_summary_loop_serializes_jobs(settings) -> None:
     по одной (одна задача за раз на эндпоинт слота)."""
     notes = NoteService(settings, FailingEmbedder())
     for number in range(3):
-        notes.save(f"заметка суммаризации {number}, тема отдельная")
+        notes.save(
+            f"заметка суммаризации {number}, тема отдельная",
+            title=f"Заметка суммаризации {number}",
+        )
     summarizer = ConcurrentTrackingSummarizer()
     worker = make_worker(settings, FailingEmbedder(), summarizer)
     assert worker.process_summary_pending() == 3
@@ -941,7 +955,7 @@ def test_classification_after_summarization(settings) -> None:
     суммаризации той же заметки (summary-петля)."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     notes = NoteService(settings, FailingEmbedder())
-    notes.save("заметка про рабочие процессы")
+    notes.save("заметка про рабочие процессы", title="Рабочие процессы")
     classifier = FixedClassifier(Classification("work", 0.95))
     worker = BackgroundWorker(
         settings, HashEmbedder(8), FixedSummarizer(), classifier=classifier
@@ -1382,7 +1396,9 @@ def test_jobs_purged_event_carries_job_embedding(settings, caplog) -> None:
 def test_summary_failed_event_carries_job_summary(settings, caplog) -> None:
     """События summary-джобы несут обязательное поле job (FR-1.4)."""
     notes = NoteService(settings, FailingEmbedder())
-    notes.save("заметка при отказе суммаризатора в summary-джобе")
+    notes.save(
+        "заметка при отказе суммаризатора в summary-джобе", title="Отказ в summary-джобе"
+    )
     worker = make_worker(settings, FailingEmbedder(), FailingSummarizer())
     with caplog.at_level(logging.WARNING, logger="app"):
         assert worker.process_summary_pending() == 0

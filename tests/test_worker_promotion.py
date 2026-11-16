@@ -40,7 +40,11 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 def _save_defaults(settings, count: int, text: str) -> list[int]:
     notes = NoteService(settings)
-    return [notes.save(f"{text} №{i}")["id"] for i in range(count)]
+    # LSBN-S-21 (fix cycle 1): the notes have a title — the summarize
+    # operation takes only the notes with a ready title.
+    return [
+        notes.save(f"{text} №{i}", title=f"{text} №{i}")["id"] for i in range(count)
+    ]
 
 
 class ExplodingPromoter:

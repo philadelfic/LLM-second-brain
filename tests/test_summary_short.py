@@ -48,9 +48,14 @@ def settings(tmp_path, monkeypatch):
 
 
 def _save(settings, text: str):
-    """Заметка в очереди summary (save → summary_status='pending')."""
+    """Заметка в очереди summary (save → summary_status='pending').
+
+    LSBN-S-21 (fix cycle 1): у заметки есть заголовок — инвариант
+    «заголовок → выжимка»: выжимка берёт только заметки с готовым
+    заголовком.
+    """
     notes = NoteService(settings, FailingEmbedder())
-    return notes.save(text)["id"], notes
+    return notes.save(text, title="Заметка на выжимку")["id"], notes
 
 
 def _row(settings, note_id: int):
