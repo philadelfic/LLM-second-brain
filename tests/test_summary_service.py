@@ -17,7 +17,7 @@ import pytest
 
 from app.config import get_settings
 from app.services.llm_client import CONNECT_TIMEOUT_SEC_OLLAMA
-from app.services.prompts import PromptRegistry
+from app.services.prompts import SPLIT_PARTS_DELIMITER, PromptRegistry
 from app.services.summary import (
     MERGE_COVERAGE_MIN,
     MergeIncompleteError,
@@ -195,9 +195,10 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
 def test_think_false_payload_bytes_minus_keep_alive(monkeypatch) -> None:
     """SUMMARY_THINK=false: прежний пейлоад с "think": false в конце
     (минус keep_alive) — байт-в-байт (решение №6)."""
-    settings = make_settings(monkeypatch, SUMMARY_THINK="false")
+    # LSBN-S-21: флаг think операции `summarize` — env `SUMMARIZE_THINK`.
+    settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
-    assert settings.summary_think is False
+    assert settings.summarize_think is False
     service.summarize(NOTE)
     expected = {
         "model": settings.summary_model,
@@ -240,17 +241,17 @@ def test_think_absent_by_default(monkeypatch) -> None:
 
 
 def test_think_false_explicit_when_disabled(monkeypatch) -> None:
-    """SUMMARY_THINK=false: в вызов идёт явное "think": false (ARCH §4.7)."""
-    settings = make_settings(monkeypatch, SUMMARY_THINK="false")
+    """SUMMARIZE_THINK=false: в вызов идёт явное "think": false (ARCH §4.7)."""
+    settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
-    assert settings.summary_think is False
+    assert settings.summarize_think is False
     service.summarize(NOTE)
     assert last_payload(recorder)["think"] is False
 
 
 def test_read_timeout_from_env(monkeypatch) -> None:
-    """SUMMARY_TIMEOUT_SEC задаёт клиентский read-таймаут слота (§8)."""
-    settings = make_settings(monkeypatch, SUMMARY_TIMEOUT_SEC="7")
+    """SUMMARIZE_TIMEOUT_SEC задаёт клиентский read-таймаут операции (§8)."""
+    settings = make_settings(monkeypatch, SUMMARIZE_TIMEOUT_SEC="7")
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
     assert service._llm.spec.read_timeout == 7.0
     assert service._llm._client.timeout.connect == CONNECT_TIMEOUT_SEC_OLLAMA == 2.0
@@ -292,17 +293,16 @@ def test_non_json_response_raises(monkeypatch) -> None:
         service.summarize(NOTE)
 
 
-def test_raw_quotes_in_values_are_repaired(monkeypatch) -> None:
-    """LSBN-T-33/T-23 (проба flint 30.10.2026): «сырые» кавычки внутри
-    строковых значений — json.loads падает, репар экранирует их внутри
-    значений, части восстанавливаются, текст не портится."""
+def test_raw_quotes_survive_the_delimiter_contract(monkeypatch) -> None:
+    """Контракт ответа операции merge — свободный текст (LSBN-S-11).
+
+    «Сырые» кавычки в тексте — обычный текст: ни JSON, ни репар; части
+    разбираются по строке-разделителю, текст не портится.
+    """
     flint_shaped = (
-        '{"parts": ['
-        '{"title": "Покупка по пути", '
-        '"text": "Купил "молоко" и "хлеб" по дороге домой"},'
-        '{"title": "Магазин", "text": "По пути домой зашёл в магазин — '
-        'взял "молоко" и "хлеб""}'
-        "]}"
+        'Купил "молоко" и "хлеб" по дороге домой\n'
+        f"{SPLIT_PARTS_DELIMITER}\n"
+        'По пути домой зашёл в магазин — взял "молоко" и "хлеб"'
     )
     service, _ = make_service(
         make_settings(monkeypatch),
@@ -310,20 +310,26 @@ def test_raw_quotes_in_values_are_repaired(monkeypatch) -> None:
     )
     result = service.merge(TEXT_A, TEXT_B)
     assert [part.text for part in result.parts] == [
-        "Купил \"молоко\" и \"хлеб\" по дороге домой",
-        "По пути домой зашёл в магазин — взял \"молоко\" и \"хлеб\"",
+        'Купил "молоко" и "хлеб" по дороге домой',
+        'По пути домой зашёл в магазин — взял "молоко" и "хлеб"',
     ]
-    assert [part.title for part in result.parts] == ["Покупка по пути", "Магазин"]
 
 
-def test_broken_json_still_refused_after_repair(monkeypatch) -> None:
-    """Репар консервативен: починка не состоялась — прежний отказ OFF_CONTRACT
-    (модели без дефекта проходят мимо репара по быстрому пути)."""
+def test_an_answer_without_parts_is_refused(monkeypatch) -> None:
+    """Ответ без частей (только строка-разделитель) — отказ OFF_CONTRACT.
+
+    Прежний JSON-контракт в режиме `operation` не действует (LSBN-S-21):
+    структурный отказ теперь — это ответ без единой части.
+    """
     service, _ = make_service(
         make_settings(monkeypatch),
-        [httpx.Response(200, json={"message": {"content": '{"parts": [обрыв'}, "done": True})],
+        [
+            httpx.Response(
+                200, json={"message": {"content": SPLIT_PARTS_DELIMITER}, "done": True}
+            )
+        ],
     )
-    with pytest.raises(SummaryError, match="не-JSON"):
+    with pytest.raises(SummaryError, match="нет ни одной части"):
         service.merge(TEXT_A, TEXT_B)
 
 
@@ -400,7 +406,7 @@ def test_connection_refused_raises(monkeypatch) -> None:
 
 
 def test_read_timeout_raises(monkeypatch) -> None:
-    """Таймаут > SUMMARY_TIMEOUT_SEC — отказ (бюджет времени не бесконечен)."""
+    """Таймаут > SUMMARIZE_TIMEOUT_SEC — отказ (бюджет времени не бесконечен)."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.ReadTimeout("медленно", request=None)])
     with pytest.raises(SummaryError, match="недоступен"):
@@ -431,12 +437,14 @@ MERGED = (
 
 
 def parts_body(*parts: tuple[str, str]) -> dict:
-    """Штатный JSON-ответ слияния: {"parts": [{"title", "text"}, ...]}."""
+    """Штатный ответ слияния: свободный текст, части разделены строкой
+    `=== PART ===` (контракт `parts-by-delimiter`, 3.9.0 LSBN-S-12).
+
+    Названий в ответе нет: их ставит код (первая часть сохраняет название
+    ранней заметки, остальные ждут очередь `title`).
+    """
     return ok_body(
-        json.dumps(
-            {"parts": [{"title": t, "text": x} for t, x in parts]},
-            ensure_ascii=False,
-        )
+        f"\n{SPLIT_PARTS_DELIMITER}\n".join(text for _title, text in parts)
     )
 
 
@@ -447,7 +455,7 @@ def test_merge_returns_parts(monkeypatch) -> None:
     """Успешное слияние (F-23 п. 1): ответ — список частей со своими title."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=parts_body(*COVERING))])
-    merged = service.merge(TEXT_A, TEXT_B)
+    merged = service.merge(TEXT_A, TEXT_B, title="Молоко и хлеб")
     assert [(p.title, p.text) for p in merged.parts] == COVERING
     assert merged.rounds == 1  # дозапрос не понадобился
     assert merged.meta.operation == "merge"
@@ -470,9 +478,9 @@ def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
     assert "two versions of the same note" in messages[0]["content"]
     assert "state each fact once" in messages[0]["content"]
     assert "do not add anything of your own" in messages[0]["content"]
-    # контракт F-23: список частей, лимит части = мягкий лимит заметки
-    # (из настроек сборки — LSBN-T-26)
-    assert '"parts"' in messages[0]["content"]
+    # контракт F-23: части по строке-разделителю, лимит части = мягкий
+    # лимит заметки (из настроек сборки — LSBN-T-26)
+    assert SPLIT_PARTS_DELIMITER in messages[0]["content"]
     assert f"{get_settings().max_note_chars}-character note limit" in messages[0]["content"]
     # числового бюджета вывода в промпте нет: потолок держит код, не модель
     assert "35000" not in messages[0]["content"]
@@ -505,7 +513,7 @@ def test_merge_long_part_triggers_followup(monkeypatch) -> None:
             httpx.Response(200, json=parts_body(*COVERING)),
         ],
     )
-    merged = service.merge(TEXT_A, TEXT_B)
+    merged = service.merge(TEXT_A, TEXT_B, title="Молоко и хлеб")
     assert recorder.calls == 2  # раунд 1 + дозапрос, третьего нет
     assert merged.rounds == 2
     assert [(p.title, p.text) for p in merged.parts] == COVERING
@@ -583,11 +591,12 @@ def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
     with pytest.raises(SummaryError, match="не-JSON"):
         service.merge(TEXT_A, TEXT_B)
 
+    # Ответ без единой части (только строка-разделитель) — отказ.
     service, _ = make_service(
         make_settings(monkeypatch),
-        [httpx.Response(200, json=parts_body(("", "текст без названия")))],
+        [httpx.Response(200, json=ok_body(SPLIT_PARTS_DELIMITER))],
     )
-    with pytest.raises(SummaryError, match="нет title или текста"):
+    with pytest.raises(SummaryError, match="нет ни одной части"):
         service.merge(TEXT_A, TEXT_B)
 
 
@@ -605,14 +614,17 @@ def test_merge_empty_argument_value_error(monkeypatch) -> None:
 
 
 def test_merge_title_capped_to_five_words(monkeypatch) -> None:
-    """Название части длиннее 5 слов срезается до лимита (прецедент
-    title-догена: обрезка — код, валидация — точка записи)."""
+    """Название первой части — название ранней заметки, срезанное до 5 слов.
+
+    В контракте `parts-by-delimiter` названий в ответе нет: их ставит код
+    (прецедент title-догена: обрезка — код, валидация — точка записи).
+    """
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings,
         [httpx.Response(200, json=parts_body(("одно два три четыре пять шесть", MERGED)))],
     )
-    merged = service.merge(TEXT_A, TEXT_B)
+    merged = service.merge(TEXT_A, TEXT_B, title="одно два три четыре пять шесть")
     assert merged.parts[0].title == "одно два три четыре пять"
     service.close()
 

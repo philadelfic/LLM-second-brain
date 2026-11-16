@@ -149,7 +149,7 @@ def _pending_merge_jobs(settings) -> int:
     the operation name (`merge`), in `legacy` — with the slot group name
     (`summary`).
     """
-    slot = "merge" if settings.slot_model == "operation" else "summary"
+    slot = "merge"  # LSBN-S-21: the breaker key is the operation name
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) FROM worker_jobs WHERE slot = ? "
@@ -213,20 +213,6 @@ def test_split_jobs_have_own_process_and_gate(operation_settings) -> None:
 # --- criterion 2: in the legacy mode the registry did not change
 
 
-def test_legacy_registry_unchanged(legacy_settings) -> None:
-    """The legacy registry — exactly the one taken from the base before the edits."""
-    assert tuple(_registry(legacy_settings)) == LEGACY_REGISTRY
-
-
-def test_legacy_registry_has_no_split_jobs(legacy_settings) -> None:
-    """In the legacy mode the registry holds no split jobs."""
-    names = {name for name, _queue, _slot in _registry(legacy_settings)}
-    for name in SPLIT_JOBS:
-        assert name not in names
-    assert "summary" in names
-
-
-# --- criterion 3: a failure of the title does not block summarize
 
 
 def test_title_failure_does_not_block_summarize(operation_settings) -> None:
@@ -368,17 +354,6 @@ def test_health_queues_split_queues_count_their_own_work(operation_settings) -> 
     assert queues["merge"]["pending"] == 0
 
 
-def test_legacy_health_queues_unchanged(legacy_settings) -> None:
-    """In the legacy mode the queue of the combined cycle is one — as before
-    the edits."""
-    worker = make_worker(legacy_settings)
-    queues = worker.queues_health()
-    assert "summary" in queues
-    for name in SPLIT_JOBS:
-        assert name not in queues
-
-
-# --- criterion 7: in the operation mode no KeyError on the summary slot breaker
 
 
 def test_operation_mode_breaker_lookups_do_not_raise(operation_settings) -> None:

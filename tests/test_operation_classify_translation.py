@@ -62,7 +62,6 @@ from app.services.worker import (
     NODES_JOB,
     NODES_RECLASS_KIND,
     BackgroundWorker,
-    build_summary_job,
 )
 from app.storage.db import init_db, session, transaction
 
@@ -312,26 +311,6 @@ def test_the_warnings_failure_opens_the_classify_breaker(operation_settings) -> 
     assert _paused(worker, "title") is False
 
 
-def test_the_warnings_job_keeps_the_summary_slot_in_legacy(legacy_settings) -> None:
-    """The `legacy` mode: the `warnings` job stays on the `summary` slot."""
-    worker = _worker(
-        legacy_settings, classifier=FixedClassifier(Classification("work", 0.9))
-    )
-    spec = build_warnings_job(worker, legacy_settings)
-
-    assert spec is not None
-    assert spec.slot == "summary"
-
-
-def test_the_warnings_failure_touches_no_breaker_in_legacy(legacy_settings) -> None:
-    """The `legacy` mode: the failure of the `warnings` job stays in the journal."""
-    worker = _worker(legacy_settings, classifier=FixedClassifier(fail=True))
-    spec = build_warnings_job(worker, legacy_settings)
-    _placed_note(legacy_settings)
-
-    assert asyncio.run(spec.process()) == 0
-
-    assert _paused_breakers(worker) == []
 
 
 def test_the_warnings_failure_keeps_the_note_a_candidate(
@@ -675,43 +654,6 @@ def test_the_paused_classify_stops_the_warnings_call(
     assert classifier.calls == [], "the classifier was called on the pause"
 
 
-def test_the_legacy_classify_failure_stops_the_summary_job(legacy_settings) -> None:
-    """The `legacy` mode: the classifier's failure stops the `summary` job.
-
-    The shared breaker of the `summary` slot group is read by the gate of the
-    job — the pause stops the job as a whole (as before). The `operation` mode
-    has its own pause of the operation: the check is inside the path.
-    """
-    worker = _worker(legacy_settings, classifier=FixedClassifier(fail=True))
-    _default_note(legacy_settings)
-    worker.process_summary_pending()
-    assert _paused(worker, "summary") is True
-
-    spec = build_summary_job(worker, legacy_settings)
-    assert spec is not None
-    assert spec.gate is not None and spec.gate() is False
-    assert spec.is_gated is not None and spec.is_gated() is True
-
-
-def test_the_legacy_grooming_calls_the_classifier_on_the_pause(
-    legacy_settings,
-) -> None:
-    """The `legacy` mode: the pause of the slot is NOT a path-level check.
-
-    The gate of the job is the mechanism there (the whole job stops); the
-    path itself is not gated by the operation (as before).
-    """
-    classifier = FixedClassifier(fail=True)
-    worker = _worker(legacy_settings, classifier=classifier)
-    _default_note(legacy_settings)
-    worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
-
-    worker.process_summary_pending()
-
-    assert classifier.calls, "the legacy path is not gated by the operation"
-
-
-# --- criterion 7: the legacy mode did not change -----------------------------
 
 
 def _legacy_contour(settings) -> dict:
@@ -754,6 +696,3 @@ def _legacy_contour(settings) -> dict:
     return snapshot
 
 
-def test_legacy_classify_contour_snapshot_is_unchanged(legacy_settings) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    assert _legacy_contour(legacy_settings) == LEGACY_CLASSIFY_CONTOUR

@@ -311,16 +311,6 @@ def test_unknown_operation_probe_is_check_ok(operation_settings) -> None:
     assert worker._probe_slot("split") == "probe:summarizer"
 
 
-def test_legacy_probe_still_knocks_on_the_slot(legacy_settings) -> None:
-    """The `legacy` mode keeps the slot map: the slot's own service."""
-    worker = make_worker(legacy_settings)
-    assert worker._probe_slot("summary") == "probe:summarizer"
-    assert worker._probe_slot("judge") == "probe:judge"
-    assert worker._probe_slot("embedding") == "probe:embedding"
-    assert worker._probe_slot("title") == CHECK_OK  # not a slot name
-
-
-# --- criterion 2: /health.slots does not fall over in the operation mode ----
 
 
 def test_slots_health_in_operation_mode_does_not_raise(operation_settings) -> None:
@@ -515,23 +505,6 @@ def test_attention_reset_of_the_summary_family_is_per_operation(
     assert rows["merge"]["attention"] is True
 
 
-def test_legacy_attention_reset_is_per_slot(legacy_settings) -> None:
-    """The `legacy` mode: the reset is over the slot group (as before)."""
-    worker = make_worker(legacy_settings)
-    worker._create_job("summary", "title", 1)
-    worker._create_job("summary", "merge", 2)
-    worker._create_job("judge", "dedup", 3)
-    _set_attention(legacy_settings)
-
-    released = worker._reset_attention_for_slot("summary", "startup")
-    assert released == 2
-    rows = _rows(legacy_settings)
-    assert rows["title"]["attention"] is False
-    assert rows["merge"]["attention"] is False
-    assert rows["dedup"]["attention"] is True
-
-
-# --- criterion 5: the decision rule is per operation ------------------------
 
 
 def test_unavailable_decision_blocks_judge_and_classify(operation_settings) -> None:
@@ -546,12 +519,6 @@ def test_unavailable_decision_blocks_judge_and_classify(operation_settings) -> N
         assert worker._slot_blocked(operation) is False, operation
 
 
-def test_legacy_decision_rule_keeps_the_summary_family(legacy_settings) -> None:
-    """The `legacy` mode: the whole summary family waits (as before)."""
-    worker = make_worker(legacy_settings, decision=ProbingDecision(can_decide=False))
-    assert worker._slot_blocked("summary") is True
-    assert worker._slot_blocked("judge") is True
-    assert worker._slot_blocked("embedding") is False
 
 
 def test_available_decision_blocks_nothing(operation_settings) -> None:
@@ -565,28 +532,3 @@ def test_available_decision_blocks_nothing(operation_settings) -> None:
 # --- criterion 6: the legacy mode did not change ----------------------------
 
 
-def test_legacy_contour_snapshot_is_unchanged(legacy_settings) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    worker = make_worker(
-        legacy_settings,
-        decision=ProbingDecision(can_decide=False),
-    )
-    health = worker.slots_health()
-    snapshot = {
-        "breakers": sorted(worker._breakers),
-        "slot_blocked": {
-            name: worker._slot_blocked(name)
-            for name in ("embedding", "summary", "judge")
-        },
-        "health_keys": sorted(health),
-        "health_entry_keys": {key: sorted(value) for key, value in health.items()},
-    }
-    worker._log_slot_failure(
-        "summary", "summary", SlotOutcome.OFF_CONTRACT, event="legacy_probe"
-    )
-    snapshot["paused_after_summary_failure"] = sorted(
-        name
-        for name, breaker in worker._breakers.items()
-        if breaker.is_paused()
-    )
-    assert snapshot == LEGACY_CONTOUR

@@ -647,7 +647,9 @@ def _merge_job(
     )
     with session(settings) as conn:
         row = conn.execute(
-            "SELECT id FROM worker_jobs WHERE slot = 'summary' AND kind = 'merge' "
+            # LSBN-S-21: строка задания слияния несёт имя операции (`merge`).
+            "SELECT id FROM worker_jobs WHERE slot IN ('summary', 'merge') "
+            "AND kind = 'merge' "
             "AND note_id = ? ORDER BY id DESC",
             (note_id,),
         ).fetchone()
@@ -702,7 +704,8 @@ def test_merge_job_of_one_source_is_skipped(dim8, caplog) -> None:
     events = _skipped_records(caplog)
     assert len(events) == 1
     assert events[0].reason == "same origin"
-    assert events[0].job == "summary"
+    # LSBN-S-21: джоба операции слияния — `merge` (режим слота один).
+    assert events[0].job == "merge"
     assert events[0].older_id == older_id and events[0].note_id == note_id
     with session(dim8) as conn:
         rows = conn.execute(
@@ -777,14 +780,15 @@ def test_frozen_merge_job_of_one_source_is_closed(dim8, caplog) -> None:
     job_id = _merge_job(worker, dim8, note_id, older_id)
     _freeze_job(dim8, job_id)
     assert worker.attention_count() == 1
-    assert worker.slots_health()["summary"]["attention"] == 1
+    # LSBN-S-21: внимание операции слияния — у операции (`merge`).
+    assert worker.slots_health()["merge"]["attention"] == 1
     with caplog.at_level(logging.INFO, logger="app"):
         assert worker.process_merge_pending() == 0  # закрыта перепроверкой
     state = _job_state(dim8, job_id)
     assert state["status"] == "done"
     assert state["attention_at"] is None  # /health и GET /jobs/attention чисты
     assert worker.attention_count() == 0
-    assert worker.slots_health()["summary"]["attention"] == 0
+    assert worker.slots_health()["merge"]["attention"] == 0
     assert summarizer.merge_calls == []  # модель не позвана
     events = _skipped_records(caplog)
     assert len(events) == 1 and events[0].reason == "same origin"

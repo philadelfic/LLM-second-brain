@@ -47,7 +47,11 @@ from scripts.slot_mode import (
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "scripts"
 
-# The two modes of the slot layer (release 3.9.0).
+# The modes of the slot layer in the APP (release 3.9.0; 3.10.0, LSBN-S-21):
+# the mode is ONE — `operation` (the flag is not a setting any more).
+APP_MODES = ("operation",)
+# The modes the HOOKS of the contour still know: the scripts are rewritten for
+# the one mode in the step S-19d8.
 MODES = ("legacy", "operation")
 
 
@@ -133,76 +137,62 @@ def test_the_acceptance_scripts_read_the_mode_through_the_app(monkeypatch: pytes
     """The mode of the scripts is the app's own `slot_model(settings)`."""
     from app.services.operations import slot_model
 
-    for mode in MODES:
+    for mode in APP_MODES:
         monkeypatch.setenv("SLOT_MODEL", mode)
         assert current_slot_model() == mode
-        assert slot_model_of(Settings(slot_model=mode)) == mode
-        assert slot_model(Settings(slot_model=mode)) == mode
+        assert slot_model_of(Settings()) == mode
+        assert slot_model(Settings()) == mode
 
-    # The flag of the app and the flag of the scripts are the SAME variable.
-    monkeypatch.setenv("SLOT_MODEL", "operation")
-    assert current_slot_model() == Settings(slot_model="operation").slot_model
+    # LSBN-S-21: режим слота один — значение не зависит от окружения.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
+    assert current_slot_model() == "operation"
+    assert slot_model_of(Settings()) == "operation"
 
 
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("mode", APP_MODES)
 def test_the_acceptance_scripts_take_the_env_name_of_the_mode(mode: str) -> None:
-    """The env that acts for an operation is the operation's own or the group's."""
-    settings = Settings(slot_model=mode)
-    if mode == "operation":
-        assert env_prefix("summarize", settings) == "SUMMARIZE"
-        assert env_prefix("title", settings) == "TITLE"
-        assert env_prefix("embed", settings) == "EMBED"
-        assert env_prefix("structure_judge", settings) == "STRUCTURE_JUDGE"
-        assert env_name("summarize", "model", settings) == "SUMMARIZE_MODEL"
-        assert env_name("embed", "base_url", settings) == "EMBED_BASE_URL"
-    else:
-        assert env_prefix("summarize", settings) == "SUMMARY"
-        assert env_prefix("title", settings) == "SUMMARY"
-        assert env_prefix("embed", settings) == "EMBEDDING"
-        assert env_prefix("structure_judge", settings) == "JUDGE"
-        assert env_name("summarize", "model", settings) == "SUMMARY_MODEL"
-        assert env_name("embed", "base_url", settings) == "EMBEDDING_BASE_URL"
-    # The decision channel keeps its name in every mode (`DECISION_*` is the
-    # env of the `decision` operation).
+    """The env that acts for an operation is the operation's own.
+
+    LSBN-S-21: режим слота один — группа не действует, имя env операции.
+    """
+    settings = Settings()
+    assert env_prefix("summarize", settings) == "SUMMARIZE"
+    assert env_prefix("title", settings) == "TITLE"
+    assert env_prefix("embed", settings) == "EMBED"
+    assert env_prefix("structure_judge", settings) == "STRUCTURE_JUDGE"
+    assert env_name("summarize", "model", settings) == "SUMMARIZE_MODEL"
+    assert env_name("embed", "base_url", settings) == "EMBED_BASE_URL"
+    # The decision channel keeps its name (`DECISION_*` is the env of the
+    # `decision` operation).
     assert env_prefix("decision", settings) == "DECISION"
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_the_live_tier_takes_the_effective_values_of_the_embed_operation(mode: str) -> None:
+@pytest.mark.parametrize("mode", APP_MODES)
+def test_the_live_tier_takes_the_effective_values_of_the_embed_operation(
+    mode: str, monkeypatch
+) -> None:
     """The model and the address of the `embed` operation are the effective ones.
 
-    The `legacy` mode — the embedding group; the `operation` mode — the
-    `EMBED_*` env (the group value does not act there).
+    LSBN-S-21: режим слота один — действует `EMBED_*`; значение группы
+    операции не достаётся.
     """
-    if mode == "operation":
-        settings = Settings(
-            slot_model="operation",
-            embedding_model="group-model",
-            embedding_base_url="http://group.invalid:1",
-            embed_model="operation-model",
-            embed_base_url="http://operation.invalid:2",
-        )
-        assert effective_embed(settings) == ("operation-model",
-                                             "http://operation.invalid:2")
-    else:
-        settings = Settings(
-            slot_model="legacy",
-            embedding_model="group-model",
-            embedding_base_url="http://group.invalid:1",
-            embed_model="operation-model",
-            embed_base_url="http://operation.invalid:2",
-        )
-        # The chain of the `legacy` mode: the env of the operation wins, the
-        # group is the fallback.
-        assert effective_embed(settings) == ("operation-model",
-                                             "http://operation.invalid:2")
-        settings = Settings(
-            slot_model="legacy",
-            embedding_model="group-model",
-            embedding_base_url="http://group.invalid:1",
-        )
-        assert effective_embed(settings) == ("group-model",
-                                             "http://group.invalid:1")
+    settings = Settings(
+        embedding_model="group-model",
+        embedding_base_url="http://group.invalid:1",
+        embed_model="operation-model",
+        embed_base_url="http://operation.invalid:2",
+    )
+    assert effective_embed(settings) == ("operation-model",
+                                         "http://operation.invalid:2")
+    # Без своего env у операции — умолчания (группа вне цепочки).
+    # Общее тестовое окружение ставит `EMBED_*` — здесь их нет.
+    for name in ("EMBED_MODEL", "EMBED_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(
+        embedding_model="group-model",
+        embedding_base_url="http://group.invalid:1",
+    )
+    assert effective_embed(settings) == ("", "")
 
 
 # --- 4. the gate addresses the operation in the `operation` mode -----------------
@@ -349,12 +339,17 @@ def test_the_acceptance_block_names_the_queue_of_the_mode(mode: str) -> None:
 
 
 def test_the_acceptance_runner_takes_the_mode_names_from_the_app() -> None:
-    """The runner does not spell the modes on its own."""
+    """The runner does not spell the modes on its own.
+
+    LSBN-S-21: в приложении режим один (`operation`) — имя берётся у
+    приложения; имя старого режимаrunner держит сам (скрипты переписываются
+    для одного режима в шаге S-19d8).
+    """
     from app.services import operations
     from scripts import e2e_release32 as acceptance
 
-    assert acceptance.SLOT_MODEL_LEGACY == operations.SLOT_MODEL_LEGACY
     assert acceptance.SLOT_MODEL_OPERATION == operations.SLOT_MODEL_OPERATION
+    assert acceptance.SLOT_MODEL_LEGACY == "legacy"
 
 
 def test_the_ranking_measurement_reads_the_effective_embed() -> None:

@@ -32,10 +32,17 @@ SLOT_MAX_ATTEMPTS = 3  # SLOT_MAX_ATTEMPTS теста: быстро и без п
 SLOT_PAUSE_AFTER = 2  # пауза слота наступает раньше attention (порог внимания выше)
 
 #: Характер отказа → ожидаемый исход слота (контракт #39/#50).
+#: LSBN-S-21: контракт ответа операции merge — свободный текст с разделителем
+#: (`parts-by-delimiter`), поэтому «проза» и «обрезанный JSON» ПРОХОДЯТ разбор
+#: (это часть ответа, а не отказ). Сломанный ответ ломает ВЫЗОВ клиента: пустой
+#: content. Характеры:
+#:   prose — пустой ответ без рассуждения (модель ответила в пустоту);
+#:   empty-reasoning — пустой ответ, бюджет съеден рассуждением;
+#:   cut — пустой ответ, обрезанный по лимиту вывода.
 EXPECTED_OUTCOME = {
-    "prose": "off_contract",  # ответ не JSON-объект контракта merge
+    "prose": "empty",  # content пуст, ответа нет
     "empty-reasoning": "truncated",  # content пуст, рассуждение съело бюджет
-    "cut": "off_contract",  # JSON обрезан по лимиту: разбор не проходит
+    "cut": "truncated",  # ответ обрезан по лимиту вывода
 }
 
 TEXTS = [
@@ -69,10 +76,9 @@ class BrokenMergeProvider:
     def _answer(self) -> dict:
         """Ответ ollama-совместимого chat-роута (единственный путь слота)."""
         if self.mode == "prose":
-            return _chat(
-                "Конечно! Вот объединённая заметка: оба текста говорят об одном "
-                "и том же бэкапе кластера, поэтому я собрал их вместе."
-            )
+            # Пустой ответ: контракт ответа (свободный текст) разбирает любой
+            # текст, ломается ВЫЗОВ — пустой content (LSBN-S-21).
+            return _chat("")
         if self.mode == "empty-reasoning":
             return _chat(
                 "",
@@ -81,14 +87,9 @@ class BrokenMergeProvider:
                     "самодостаточные части..."
                 ),
             )
-        # cut: JSON оборван на середине — как обрезанный по лимиту ответ модели
-        return _chat(
-            (
-                '{"parts": [{"title": "Объединённая заметка", '
-                '"text": "Ежедневный бэкап кластера: проверяем снимок'
-            ),
-            done_reason="length",
-        )
+        # cut: ответ оборван по лимиту вывода — content пуст, `done_reason`
+        # = length (бюджет ответа исчерпан).
+        return _chat("", done_reason="length")
 
 
 def _chat(
@@ -114,6 +115,11 @@ def slot_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PENDING_RETRY_SEC", "0")
     monkeypatch.setenv("SLOT_MAX_ATTEMPTS", str(SLOT_MAX_ATTEMPTS))
     monkeypatch.setenv("SLOT_PAUSE_AFTER", str(SLOT_PAUSE_AFTER))
+    # LSBN-S-21: адреса принадлежат ОПЕРАЦИЯМ (режим слота один) — без них
+    # клиент операции не знает адреса.
+    monkeypatch.setenv("MERGE_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("TITLE_BASE_URL", "http://127.0.0.1:1")
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -126,8 +132,10 @@ def _merge_job(worker: BackgroundWorker, settings, note_id: int, older_id: int) 
         "summary", "merge", note_id, payload=json.dumps({"older_id": older_id})
     )
     with session(settings) as conn:
+        # LSBN-S-21: строка задания несёт имя ОПЕРАЦИИ (`merge`), а не имя
+        # группы слота (режим слота один).
         row = conn.execute(
-            "SELECT id FROM worker_jobs WHERE slot = 'summary' AND kind = 'merge' "
+            "SELECT id FROM worker_jobs WHERE slot = 'merge' AND kind = 'merge' "
             "AND note_id = ? ORDER BY id DESC",
             (note_id,),
         ).fetchone()
@@ -214,7 +222,11 @@ def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) ->
     assert attention[0]["attempts"] == SLOT_MAX_ATTEMPTS
     health = worker.slots_health()["summary"]
     assert health["attention"] == 1
-    assert worker.queues_health()["summary"]["pending"] == 0
+    # LSBN-S-21: очередь операции слияния — своя (`merge`); пара в attention
+    # (ожидает человека), а не в pending.
+    merge_queue = worker.queues_health()["merge"]
+    assert merge_queue["pending"] == 0
+    assert merge_queue["attention"] == 1
     if mode == "cut":
         # Причина видна без журнала: ответ модели обрезан по лимиту вывода.
         assert health["last_finish_reason"] == "length"

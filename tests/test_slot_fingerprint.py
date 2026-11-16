@@ -11,6 +11,11 @@
 случай 30.09–01.10.2026 — слоты держали на `JUDGE_THINK=false` + малый бюджет,
 и правка размышления не размораживала пары. Секреты (`*_API_KEY`) в отпечаток
 не входят: он живёт в `meta` и попадает в события журнала.
+
+Релиз 3.10.0 (LSBN-S-21): режима слота нет — он один (`operation`), и в нём
+слой групп вне цепочки: в отпечаток входит только то, что ДЕЙСТВУЕТ. Поэтому
+состав — `OPERATION_FINGERPRINT_FIELDS` (без групповых `summary_*`), а
+недействующее групповое значение отпечатка НЕ меняет.
 """
 
 from __future__ import annotations
@@ -23,19 +28,14 @@ from app.config import Settings, get_settings
 from app.services.slot_budget import (
     FINGERPRINT_DEFAULTS,
     FINGERPRINT_FIELDS,
+    OPERATION_FINGERPRINT_FIELDS,
+    fingerprint_fields,
     slot_config_fingerprint,
 )
 
 # Перечень и порядок слагаемых отпечатка — часть контракта (lsbdef0008-03):
 # THINK стоит сразу за типом модели, таймаут — сразу за заявленным контекстом.
 EXPECTED_FINGERPRINT_FIELDS: tuple[str, ...] = (
-    "summary_model",
-    "summary_provider",
-    "summary_model_type",
-    "summary_think",
-    "summary_num_predict",
-    "summary_context_tokens",
-    "summary_timeout_sec",
     "slot_max_output_tokens",
     "slot_prompt_reserve_tokens",
     # LSBN-T-33: бюджет рассуждения (глобальный слот-уровень).
@@ -133,15 +133,17 @@ def _carrier(settings: Settings, **overrides: object) -> SimpleNamespace:
     """
     values = {
         name: getattr(settings, name, FINGERPRINT_DEFAULTS.get(name, ""))
-        for name in FINGERPRINT_FIELDS
+        for name in OPERATION_FINGERPRINT_FIELDS
     }
     values.update(overrides)
     return SimpleNamespace(**values)
 
 
 def _parts(fingerprint: str) -> dict[str, str]:
-    """Отпечаток → слагаемые по именам полей (порядок задаёт `FINGERPRINT_FIELDS`)."""
-    return dict(zip(FINGERPRINT_FIELDS, fingerprint.split("|"), strict=True))
+    """Отпечаток → слагаемые по именам полей (порядок задаёт состав отпечатка)."""
+    return dict(
+        zip(OPERATION_FINGERPRINT_FIELDS, fingerprint.split("|"), strict=True)
+    )
 
 
 def test_fingerprint_stable(tmp_path, monkeypatch) -> None:
@@ -156,20 +158,37 @@ def test_fingerprint_stable(tmp_path, monkeypatch) -> None:
 
 
 def test_fingerprint_composition(tmp_path, monkeypatch) -> None:
-    """Состав и порядок слагаемых отпечатка (lsbdef0008-03; arch §5/§13.8)."""
-    assert FINGERPRINT_FIELDS == EXPECTED_FINGERPRINT_FIELDS
+    """Состав и порядок слагаемых отпечатка (lsbdef0008-03; arch §5/§13.8).
+
+    Релиз 3.10.0 (LSBN-S-21): состав один — тот, что в единственном режиме
+    (`operation`): групповые `summary_*` вне цепочки и вне отпечатка.
+    """
+    assert OPERATION_FINGERPRINT_FIELDS == EXPECTED_FINGERPRINT_FIELDS
     settings = _settings(tmp_path, monkeypatch)
-    assert list(_parts(slot_config_fingerprint(settings))) == list(FINGERPRINT_FIELDS)
+    assert fingerprint_fields(settings) == OPERATION_FINGERPRINT_FIELDS
+    assert list(_parts(slot_config_fingerprint(settings))) == list(
+        OPERATION_FINGERPRINT_FIELDS
+    )
+    # Полный состав 3.9.0 — надмножество: групповые поля в нём ещё есть.
+    assert set(FINGERPRINT_FIELDS) - set(OPERATION_FINGERPRINT_FIELDS) == {
+        "summary_model",
+        "summary_provider",
+        "summary_model_type",
+        "summary_think",
+        "summary_num_predict",
+        "summary_context_tokens",
+        "summary_timeout_sec",
+    }
 
 
 def test_fingerprint_changes_with_budget_and_context(tmp_path, monkeypatch) -> None:
     """Бюджет вывода, контекст, запас и защитный потолок входят в отпечаток."""
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     budget = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_NUM_PREDICT="1024")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_NUM_PREDICT="1024")
     )
     context = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_CONTEXT_TOKENS="8192")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_CONTEXT_TOKENS="8192")
     )
     cap = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, SLOT_MAX_OUTPUT_TOKENS="4096")
@@ -194,7 +213,7 @@ def test_fingerprint_changes_with_model_type(tmp_path, monkeypatch) -> None:
     """Тип модели каждого генеративного слота меняет отпечаток."""
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     summary = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_MODEL_TYPE="reasoning")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_MODEL_TYPE="reasoning")
     )
     judge = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, JUDGE_MODEL_TYPE="reasoning")
@@ -211,15 +230,15 @@ def test_fingerprint_changes_with_think(tmp_path, monkeypatch) -> None:
     """
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     summary_off = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_THINK="false")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_THINK="false")
     )
     judge_on = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, JUDGE_THINK="true", JUDGE_NUM_PREDICT="4096")
     )
     assert len({base, summary_off, judge_on}) == 3
     # bool приводится к True/False (не 1/0) — отпечаток читает человек в журнале
-    assert _parts(base)["summary_think"] == "True"
-    assert _parts(summary_off)["summary_think"] == "False"
+    assert _parts(base)["summarize_think"] == "None"
+    assert _parts(summary_off)["summarize_think"] == "False"
     assert _parts(judge_on)["judge_think"] == "True"
 
 
@@ -231,13 +250,13 @@ def test_fingerprint_changes_with_timeout(tmp_path, monkeypatch) -> None:
     """
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     summary = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_TIMEOUT_SEC="120")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_TIMEOUT_SEC="120")
     )
     judge = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, JUDGE_TIMEOUT_SEC="60")
     )
     assert len({base, summary, judge}) == 3
-    assert _parts(summary)["summary_timeout_sec"] == "120"
+    assert _parts(summary)["summarize_timeout_sec"] == "120"
     assert _parts(judge)["judge_timeout_sec"] == "60"
 
 
@@ -296,7 +315,7 @@ def test_fingerprint_has_no_secrets(tmp_path, monkeypatch) -> None:
         monkeypatch,
         SUMMARY_API_KEY="sk-secret-summary",
         JUDGE_API_KEY="sk-secret-judge",
-        SUMMARY_THINK="false",
+        SUMMARIZE_THINK="false",
         JUDGE_TIMEOUT_SEC="120",
     )
     fingerprint = slot_config_fingerprint(settings)
@@ -304,52 +323,29 @@ def test_fingerprint_has_no_secrets(tmp_path, monkeypatch) -> None:
     assert not [name for name in FINGERPRINT_FIELDS if name.endswith("api_key")]
 
 
-# --- the composition of the `operation` mode (LSBN-S-19, fix cycle 1) -------
+# --- the composition of the one mode (LSBN-S-19, fix cycle 1; LSBN-S-21) ------
 
 
-def test_the_fingerprint_composition_follows_the_mode(tmp_path, monkeypatch) -> None:
-    """В режиме `operation` в отпечатке только то, что реально действует.
+def test_the_fingerprint_composition_holds_only_what_acts(
+    tmp_path, monkeypatch
+) -> None:
+    """В отпечатке только то, что реально действует.
 
     Смена НЕДЕЙСТВУЮЩЕГО `SUMMARY_MODEL` (слой слотов вне цепочки) не должна
     сбрасывать внимание заданий — «причиной ушла» считается смена того, что
     действует.
     """
-    from app.services.slot_budget import (
-        OPERATION_FINGERPRINT_FIELDS,
-        fingerprint_fields,
-    )
-
-    operation = _settings(tmp_path, monkeypatch, SLOT_MODEL="operation")
-    legacy = _settings(tmp_path, monkeypatch, SLOT_MODEL="legacy")
-    # Состав по режиму.
+    operation = _settings(tmp_path, monkeypatch)
+    # Состав один (режим один — 3.10.0).
     assert fingerprint_fields(operation) == OPERATION_FINGERPRINT_FIELDS
-    assert fingerprint_fields(legacy) == FINGERPRINT_FIELDS
     # Недействующие групповые поля вне состава; действующие — внутри.
     assert "summary_model" not in OPERATION_FINGERPRINT_FIELDS
     assert "judge_model" in OPERATION_FINGERPRINT_FIELDS  # JUDGE_* — это операция
     assert "summarize_model" in OPERATION_FINGERPRINT_FIELDS
     assert "slot_max_output_tokens" in OPERATION_FINGERPRINT_FIELDS
     # Смена недействующего значения отпечатка НЕ меняет.
-    inert = _settings(
-        tmp_path, monkeypatch, SLOT_MODEL="operation", SUMMARY_MODEL="other-model"
-    )
+    inert = _settings(tmp_path, monkeypatch, SUMMARY_MODEL="other-model")
     assert slot_config_fingerprint(inert) == slot_config_fingerprint(operation)
     # Смена действующего (операции) — меняет.
-    active = _settings(
-        tmp_path, monkeypatch, SLOT_MODEL="operation", MERGE_MODEL="merge-x"
-    )
+    active = _settings(tmp_path, monkeypatch, MERGE_MODEL="merge-x")
     assert slot_config_fingerprint(active) != slot_config_fingerprint(operation)
-
-
-def test_the_legacy_fingerprint_is_unchanged(tmp_path, monkeypatch) -> None:
-    """В режиме `legacy` состав отпечатка — байт в байт как было."""
-    from app.services.slot_budget import fingerprint_fields
-
-    legacy = _settings(tmp_path, monkeypatch)
-    assert fingerprint_fields(legacy) == FINGERPRINT_FIELDS
-    base = slot_config_fingerprint(legacy)
-    changed = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_MODEL="other-model")
-    )
-    assert changed != base  # в legacy групповое значение действует
-

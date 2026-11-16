@@ -22,7 +22,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple
 
-from app.config import SLOT_MODEL_OPERATION
+# LSBN-S-21 (3.10.0): the mode of the slot layer is a CONSTANT of the app
+# (`operation`); the constant lives here — the services module keeps its
+# runtime imports free of the config, and `app.services.operations` imports
+# this module (a cycle is not possible).
+SLOT_MODEL_OPERATION = "operation"
 
 if TYPE_CHECKING:  # annotation only - the module stays pure (no domain)
     from app.config import Settings
@@ -328,13 +332,13 @@ OPERATION_FINGERPRINT_FIELDS: tuple[str, ...] = tuple(
 
 
 def fingerprint_fields(settings: Settings) -> tuple[str, ...]:
-    """The composition of the fingerprint in THIS mode (LSBN-S-19).
+    """The composition of the fingerprint: the one of the only mode (3.10.0).
 
-            `legacy` — the group values act: the full composition (as before).
-            `operation` — the group layer is out of the chain: the values that
-            do not act there are out of the composition.
+            LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is
+            one mode (`operation`), where the group layer is out of the chain:
+            the values that do not act are out of the composition. The
+            behaviour of the `operation` mode of 3.9.0 is kept as is (the
+            composition is rewritten for the one mode in the step S-19d7).
 
     """
-    if getattr(settings, "slot_model", None) == SLOT_MODEL_OPERATION:
-        return OPERATION_FINGERPRINT_FIELDS
-    return FINGERPRINT_FIELDS
+    return OPERATION_FINGERPRINT_FIELDS

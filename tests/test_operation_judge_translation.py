@@ -524,14 +524,6 @@ def _legacy_contour(settings) -> dict:
     return snapshot
 
 
-def test_legacy_judge_contour_snapshot_is_unchanged(legacy_settings) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    assert _legacy_contour(legacy_settings) == LEGACY_JUDGE_CONTOUR
-
-
-def test_legacy_think_is_the_namespace_source(legacy_settings) -> None:
-    """The `legacy` mode: the structural judge thinks by NAMESPACE_JUDGE_THINK."""
-    assert StructureJudgeService(legacy_settings)._think() is True
 
 
 def test_operation_think_ignores_the_legacy_source(

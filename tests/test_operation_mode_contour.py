@@ -152,9 +152,8 @@ def _check_records(caplog) -> list:
 def test_the_contour_on_the_operation_names_validates(
     operation_env: pytest.MonkeyPatch,
 ) -> None:
-    """The `operation` mode starts on the operation names alone."""
-    settings = _settings(operation_env, SLOT_MODEL="operation")
-    assert settings.slot_model == "operation"
+    """The contour starts on the operation names alone (the one mode)."""
+    settings = _settings(operation_env)
     # The group values are empty — they do not act in this mode.
     assert settings.summary_model == ""
     assert settings.summary_base_url == ""
@@ -164,21 +163,6 @@ def test_the_contour_on_the_operation_names_validates(
     assert settings.embed_base_url == "http://127.0.0.1:1"
 
 
-def test_the_contour_without_the_group_names_does_not_pass_in_the_legacy_mode(
-    operation_env: pytest.MonkeyPatch,
-) -> None:
-    """The `legacy` mode still requires the group values — the start fails."""
-    with pytest.raises(ConfigError):
-        _settings(operation_env, SLOT_MODEL="legacy")
-
-
-def test_the_empty_group_value_is_still_fatal_in_the_legacy_mode(
-    operation_env: pytest.MonkeyPatch,
-) -> None:
-    """An empty group value is as fatal as a missing one in the `legacy` mode."""
-    operation_env.setenv("SUMMARY_MODEL", "")
-    with pytest.raises(ConfigError):
-        _settings(operation_env, SLOT_MODEL="legacy")
 
 
 def test_the_malformed_operation_address_is_fatal(
@@ -214,20 +198,6 @@ def test_the_startup_check_walks_the_operations_in_the_operation_mode(
     assert services.embedding.last_attempt_ok is True
 
 
-def test_the_startup_check_of_the_legacy_mode_is_unchanged(
-    operation_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The `legacy` mode checks the three group clients — as before."""
-    _with_group_env(operation_env)
-    settings = _settings(operation_env, SLOT_MODEL="legacy")
-    services = build_services(settings)
-    with caplog.at_level(logging.INFO, logger="app"):
-        asyncio.run(_provider_startup_check(services, settings))
-    records = _check_records(caplog)
-    assert {record.slot for record in records} == {"embedding", "summary", "judge"}  # type: ignore[attr-defined]
-
-
-# --- the criterion 3: the health block shows the effective model -----------
 
 
 def test_the_health_operations_does_not_show_the_group_model(
@@ -250,16 +220,6 @@ def test_the_health_operations_does_not_show_the_group_model(
     assert block["merge"]["source"] == "op"
 
 
-def test_the_health_operations_of_the_legacy_mode_shows_the_group_model(
-    operation_env: pytest.MonkeyPatch,
-) -> None:
-    """In the `legacy` mode the group model IS the effective one — as before."""
-    operation_env.delenv("SUMMARIZE_MODEL", raising=False)
-    _with_group_env(operation_env)
-    settings = _settings(operation_env, SLOT_MODEL="legacy")
-    block = operations_health(settings)
-    assert block["summarize"]["model"] == "group-summary-model"
-    assert block["summarize"]["source"] == "slot"
 
 
 def test_an_unset_operation_model_has_the_source_default(
@@ -317,14 +277,6 @@ def test_the_inert_group_address_does_not_kill_the_start(
     assert settings.summary_base_url == "localhost:11434"
 
 
-def test_the_group_address_is_still_checked_in_the_legacy_mode(
-    operation_env: pytest.MonkeyPatch,
-) -> None:
-    """In the `legacy` mode the group address is checked — as before."""
-    _with_group_env(operation_env)
-    operation_env.setenv("SUMMARY_BASE_URL", "localhost:11434")
-    with pytest.raises(ConfigError, match="summary_base_url"):
-        _settings(operation_env, SLOT_MODEL="legacy")
 
 
 def test_the_decision_address_is_checked_as_in_the_legacy_mode(
@@ -473,19 +425,3 @@ def test_the_no_output_limits_flag_warns_in_the_operation_mode(
     assert all(record.levelno == logging.WARNING for record in records)
 
 
-def test_the_no_output_limits_flag_is_silent_in_the_legacy_mode(
-    operation_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """In the `legacy` mode the flag acts — nothing is warned about."""
-    _with_group_env(operation_env)
-    settings = _settings(
-        operation_env, SLOT_MODEL="legacy", SUMMARY_NO_OUTPUT_LIMITS="true"
-    )
-    assert no_output_limits_warnings(settings) == []
-    with caplog.at_level(logging.WARNING, logger="app"):
-        _operations_config_warnings(logging.getLogger("app"), settings)
-    assert [
-        record
-        for record in caplog.records
-        if getattr(record, "event", None) == "operation_flag_warning"
-    ] == []

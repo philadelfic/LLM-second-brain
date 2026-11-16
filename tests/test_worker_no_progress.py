@@ -250,13 +250,17 @@ def test_summary_and_nodes_wait_when_decision_unreachable(settings) -> None:
             ("Готовая выжимка заметки.",),
         )
 
-    assert worker._summary_queue_empty() is True
+    # LSBN-S-21 (режим один): решение правит только операции `judge`/
+    # `classify` (3.9.0, LSBN-S-7) — выжимка (`summarize`) идёт и не ждёт
+    # решения: её очередь НЕ пуста.
+    assert worker._summary_queue_empty() is False
+    assert worker._summarize_queue_empty() is False
     assert worker._nodes_queue_empty() is True
 
     summary = worker.queues_health()["summary"]
     nodes = worker.queues_health()["nodes"]
-    assert summary["pending"] == 0
-    assert summary["waiting"] == 1  # заметка без выжимки ждёт слот
+    assert summary["pending"] == 1  # заметка без выжимки ждёт своего времени
+    assert summary["waiting"] == 0
     assert nodes["pending"] == 0
     assert nodes["waiting"] == 1  # кандидат классификаторного пула ждёт слот
 

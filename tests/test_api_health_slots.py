@@ -14,7 +14,29 @@ from fastapi.testclient import TestClient
 from app.services.llm_client import ChatMeta, ChatResult
 from app.services.slot_outcome import SlotOutcome
 
-SLOTS = ("embedding", "summary", "judge", "decision")
+# The keys of `/health.slots` in the one mode (LSBN-S-21): the OPERATIONS and
+# the deprecated aggregates of the old slot groups (LSBN-S-15).
+SLOTS = (
+    "summarize",
+    "title",
+    "merge",
+    "split",
+    "classify",
+    "describe",
+    "judge",
+    "structure_judge",
+    "embed",
+    "decision",
+    "embedding",
+    "summary",
+)
+#: The deprecated aggregates of the old slot groups (the extra fields).
+DEPRECATED = {
+    "embedding": ["embed"],
+    "summary": ["summarize", "title", "merge", "split", "classify", "describe"],
+    "judge": ["judge", "structure_judge"],
+    "decision": ["decision"],
+}
 
 
 def make_meta(**over: object) -> ChatMeta:
@@ -44,7 +66,7 @@ def test_slots_block(client: TestClient) -> None:
     """/health.slots carries all slots with the full field set (#39 + #49)."""
     body = client.get("/health").json()
     assert set(body["slots"]) == set(SLOTS)
-    for stat in body["slots"].values():
+    for name, stat in body["slots"].items():
         assert set(stat) == {
             "ok",
             "last_outcome",
@@ -58,7 +80,11 @@ def test_slots_block(client: TestClient) -> None:
             "last_answer_budget",
             "last_reasoning_budget",
             "last_sent_budget",
-        }
+        } | (
+            {"deprecated", "operations"}
+            if name in DEPRECATED
+            else ({"nested_calls"} if name == "split" else set())
+        )
         assert stat["paused_until"] is None  # no breaker
         assert stat["attention"] == 0
 
@@ -66,9 +92,10 @@ def test_slots_block(client: TestClient) -> None:
 def test_slots_block_paused_until_when_break_open(client: TestClient) -> None:
     """An open slot breaker: last_outcome and paused_until filled."""
     worker = client.app.state.worker  # type: ignore[attr-defined]
-    worker._breakers["embedding"].note_failure(SlotOutcome.AUTH)
+    # LSBN-S-21: ключ breaker'а — имя ОПЕРАЦИИ.
+    worker._breakers["embed"].note_failure(SlotOutcome.AUTH)
 
-    stat = client.get("/health").json()["slots"]["embedding"]
+    stat = client.get("/health").json()["slots"]["embed"]
     assert stat["last_outcome"] == "auth"
     assert stat["paused_until"] is not None
     # The other slots untouched — one slot's unavailability does not stick.
@@ -165,11 +192,27 @@ def test_operations_block(client: TestClient) -> None:
             "reasoning_source",
         }
         assert snapshot["source"] in ("op", "slot", "default")
-        assert snapshot["model"]  # every operation has a model
-    # Without overrides summarize/title/merge inherit the summary slot.
-    assert body["operations"]["summarize"]["model"] == "test-summary-model"
-    assert body["operations"]["summarize"]["source"] == "slot"
+    # LSBN-S-21: у операции `judge` своё env (`JUDGE_*` — имя env операции).
     assert body["operations"]["judge"]["model"] == "test-judge-model"
+    assert body["operations"]["judge"]["source"] == "op"
+
+
+def test_the_operation_without_its_own_env_has_no_model(monkeypatch) -> None:
+    """Операция без своего env — пустая модель, источник `default` (LSBN-S-21).
+
+    Слой групп вне цепочки: значение группы операции не достаётся.
+    """
+    from app.config import get_settings
+    from app.main import create_app
+
+    for name in ("EMBED_MODEL", "EMBED_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        body = client.get("/health").json()
+    embed = body["operations"]["embed"]
+    assert embed["model"] == ""
+    assert embed["source"] == "default"
 
 
 def test_operations_block_has_no_addresses(

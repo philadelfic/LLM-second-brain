@@ -53,8 +53,9 @@ def test_slot_call_on_success(settings, caplog) -> None:
     calls = records(caplog, "slot_call")
     assert len(calls) == 1
     record = calls[0]
-    assert record.job == "summary"
-    assert record.slot == "summary"
+    # LSBN-S-21: джоба и слот в журнале — имена ОПЕРАЦИИ (режим слота один).
+    assert record.job == "summarize"
+    assert record.slot == "summarize"
     assert record.operation == "summary"
     assert record.budget == 1000
     assert record.budget_source == "legacy"

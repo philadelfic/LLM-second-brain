@@ -344,7 +344,8 @@ async def test_embedding_outage_no_idle_storm(settings, monkeypatch) -> None:
     # --- фаза «недоступны»: транзиентный отказ, разрыв не открывается -------
     assert await jobs._gated_process(spec) == 0  # один прогон вернул 0
     assert embedder.calls == [2]  # модель позвана один раз (батч 2 из 3)
-    assert worker._breakers["embedding"].is_paused() is False  # разрыва нет
+    # LSBN-S-21: breaker операции векторизации — `embed`.
+    assert worker._breakers["embed"].is_paused() is False  # разрыва нет
     assert worker._embedding_queue_empty() is False  # берущаяся работа есть
     # Очередь честна: ни одна заметка не потеряна и не «обработана».
     stat = worker.queues_health()["vector"]

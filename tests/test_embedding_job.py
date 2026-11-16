@@ -309,8 +309,8 @@ def test_slot_breaker_makes_queue_empty(settings: Settings) -> None:
     worker = make_worker(settings, HashEmbedder(DIM))
     assert worker._embedding_queue_empty() is False  # работа берущаяся
     # AUTH-отказ открывает разрыв сразу (SlotBreaker, FR-4.3).
-    worker._breakers["embedding"].note_failure(SlotOutcome.AUTH)
-    assert worker._breakers["embedding"].is_paused() is True
+    worker._breakers["embed"].note_failure(SlotOutcome.AUTH)
+    assert worker._breakers["embed"].is_paused() is True
     assert worker._embedding_queue_empty() is True
 
 

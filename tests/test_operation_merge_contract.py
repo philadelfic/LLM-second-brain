@@ -40,10 +40,8 @@ from app.config import get_settings
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
-from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
     CONTRACT_DELIMITER,
-    CONTRACT_JSON,
     MERGE_COVERAGE_MIN,
     SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
@@ -273,12 +271,10 @@ def test_the_json_answer_is_not_required_in_the_operation_mode(tmp_path, monkeyp
 
 
 def test_the_contract_of_the_merge_comes_from_the_registry(tmp_path, monkeypatch):
-    """The contract of the `operation` mode — the registry's one."""
+    """The contract of the operation — the registry's one (the one mode)."""
     settings = _settings(tmp_path, monkeypatch, mode="operation")
     assert OPERATION_REGISTRY["merge"].contract == CONTRACT_DELIMITER
     assert operation_contract(settings, "merge") == CONTRACT_DELIMITER
-    legacy = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert operation_contract(legacy, "merge") == CONTRACT_JSON
 
 
 def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
@@ -296,26 +292,6 @@ def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
     assert _system(script.requests[0]) == custom
 
 
-def test_the_legacy_prompt_file_still_wins_and_the_new_key_does_not_leak(
-    tmp_path, monkeypatch
-):
-    """The `legacy` mode: the file `summary_merge_system` still wins; the new
-    key does not touch the legacy contract."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    prompts = tmp_path / "prompts"
-    prompts.mkdir()
-    legacy_custom = "Сведи две заметки в одну."
-    (prompts / "summary_merge_system.txt").write_text(legacy_custom, encoding="utf-8")
-    (prompts / "summary_merge_system_delimiter.txt").write_text(
-        "ПРОМПТ НОВОГО КОНТРАКТА", encoding="utf-8"
-    )
-    registry = PromptRegistry(prompts_dir=prompts, max_note_chars=LIMIT)
-    service, script = _service(settings, [JSON_ANSWER], registry=registry)
-    service.merge(TEXT_A, TEXT_B)
-    assert _system(script.requests[0]) == legacy_custom
-
-
-# --- criterion 2: the JSON parser is not used in the `operation` mode ---------
 
 
 def test_the_json_repairs_are_not_used_in_the_operation_mode(
@@ -344,32 +320,6 @@ def test_the_json_repairs_are_not_used_in_the_operation_mode(
     assert calls == []  # the free text is not parsed and not repaired as JSON
 
 
-def test_the_json_repairs_work_in_the_legacy_mode(tmp_path, monkeypatch):
-    """The `legacy` mode: the JSON repairs are in place (the rollback)."""
-    import app.services.summary as summary_module
-
-    calls: list[str] = []
-    original_escape = summary_module._escape_raw_quotes
-    original_extract = summary_module.SummaryService._extract_json
-
-    def spy_escape(text: str) -> str:
-        calls.append("escape")
-        return original_escape(text)
-
-    def spy_extract(content: str):
-        calls.append("extract")
-        return original_extract(content)
-
-    monkeypatch.setattr(summary_module, "_escape_raw_quotes", spy_escape)
-    monkeypatch.setattr(summary_module.SummaryService, "_extract_json", spy_extract)
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, _script = _service(settings, [JSON_ANSWER])
-    result = service.merge(TEXT_A, TEXT_B)
-    assert len(result.parts) == 2
-    assert "extract" in calls  # the JSON parser is on (the rollback must work)
-
-
-# --- criterion 3: the completeness stays a code check ------------------------
 
 
 def test_the_lost_fact_leads_to_the_followup(tmp_path, monkeypatch):
@@ -516,27 +466,6 @@ def test_the_title_job_names_the_part_later(tmp_path, monkeypatch):
 # --- criterion 6: the legacy contract did not change --------------------------
 
 
-def test_the_legacy_merge_parses_the_json_and_requires_a_title(tmp_path, monkeypatch):
-    """The `legacy` mode: the JSON answer, the title of every part."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, script = _service(settings, [JSON_ANSWER])
-    result = service.merge(TEXT_A, TEXT_B)
-    assert [part.text for part in result.parts] == [PART_ONE, PART_TWO]
-    assert [part.title for part in result.parts] == [
-        "Ретроспектива и релиз",
-        "Интервью и риски",
-    ]
-    assert script.calls == 1  # no title call: the title is in the answer
-
-
-def test_the_legacy_merge_refuses_a_part_without_a_title(tmp_path, monkeypatch):
-    """The `legacy` mode: a part without a title — the refusal."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    answer = json.dumps({"parts": [{"text": PART_ONE}]}, ensure_ascii=False)
-    service, _script = _service(settings, [answer])
-    with pytest.raises(SummaryError) as excinfo:
-        service.merge(TEXT_A, TEXT_B)
-    assert excinfo.value.outcome is SlotOutcome.OFF_CONTRACT
 
 
 def _legacy_contour(settings) -> dict:
@@ -583,13 +512,6 @@ def _legacy_contour(settings) -> dict:
     return contour
 
 
-def test_the_legacy_merge_contour_snapshot_is_unchanged(tmp_path, monkeypatch):
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert _legacy_contour(settings) == LEGACY_MERGE_CONTOUR
-
-
-# --- criterion 7: D-13 is closed ----------------------------------------------
 
 
 def test_the_live_answer_is_parsed_without_off_contract(tmp_path, monkeypatch):
@@ -601,16 +523,6 @@ def test_the_live_answer_is_parsed_without_off_contract(tmp_path, monkeypatch):
     assert result.parts[0].text == LIVE_ANSWER
 
 
-def test_the_live_answer_was_off_contract_in_the_legacy_mode(tmp_path, monkeypatch):
-    """The `legacy` mode: the same answer is refused (the defect D-13)."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, _script = _service(settings, [LIVE_ANSWER])
-    with pytest.raises(SummaryError) as excinfo:
-        service.merge(LIVE_A, LIVE_B)
-    assert excinfo.value.outcome is SlotOutcome.OFF_CONTRACT
-
-
-# --- the refusal of the merge goes to the breaker of the operation -----------
 
 
 def test_the_refusal_of_the_merge_goes_to_the_merge_breaker(tmp_path, monkeypatch):
@@ -627,14 +539,3 @@ def test_the_refusal_of_the_merge_goes_to_the_merge_breaker(tmp_path, monkeypatc
         assert worker._breakers[name].snapshot()["last_outcome"] is None
 
 
-def test_the_legacy_merge_keeps_the_previous_breaker(tmp_path, monkeypatch):
-    """The `legacy` mode: the refusal stays in the journal, the breaker of the
-    `summary` slot group is touched (as before)."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    worker = _worker(settings, MergeFailingSummarizer())
-    older_id, newer_id = _merge_pair(settings)
-    _merge_job(worker, settings, newer_id, older_id)
-    worker.process_merge_pending()
-    # The `legacy` mode has no breaker per operation.
-    assert "merge" not in worker._breakers
-    assert worker._breakers["summary"].snapshot()["last_outcome"] == "off_contract"

@@ -195,33 +195,6 @@ def test_the_missing_provider_key_gets_the_effective_value(
     assert meta_of(settings)["embedding_provider"] == "openai"
 
 
-def test_the_legacy_mode_keeps_the_slot_value(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Criterion 3: the `legacy` mode - the slot value, as before.
-
-                The behaviour of the `legacy` mode does not change at all: the
-                slot value (`EMBEDDING_MODEL`) is the effective one there, and
-                a change of it triggers a reindex.
-    """
-    settings = make_settings(
-        monkeypatch,
-        tmp_path,
-        EMBEDDING_MODEL="slot-embed-model",
-    )
-    init_db(settings)
-    assert meta_of(settings)["embedding_model"] == "slot-embed-model"
-
-    caplog.clear()
-    with caplog.at_level(logging.INFO, logger="app"):
-        monkeypatch.setenv("EMBEDDING_MODEL", "other-slot-model")
-        get_settings.cache_clear()
-        init_db(get_settings())
-
-    started = reindex_events(caplog)
-    assert len(started) == 1
-    assert started[0].to_model == "other-slot-model"  # type: ignore[attr-defined]
-    assert meta_of(settings)["embedding_model"] == "other-slot-model"
 
 
 def test_the_backup_check_compares_the_effective_model(
@@ -318,17 +291,3 @@ def test_the_reindex_message_shows_the_effective_model(
     assert "qwen3-embedding:8b" not in out
 
 
-def test_the_reindex_message_keeps_the_slot_model_in_legacy(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
-) -> None:
-    """Criterion 7 in the `legacy` mode: the slot value in the message, as before."""
-    make_settings(
-        monkeypatch,
-        tmp_path,
-        EMBEDDING_MODEL="slot-embed-model",
-    )
-    init_db(get_settings())
-
-    assert reindex_main(["--yes"]) == 0
-    out = capsys.readouterr().out
-    assert "модель: slot-embed-model" in out

@@ -207,10 +207,11 @@ class TestStringValidation:
             load_env(monkeypatch, LOG_LEVEL="TRASH")
 
     def test_url_without_scheme_is_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        with pytest.raises(ConfigError, match="embedding_base_url"):
-            load_env(monkeypatch, EMBEDDING_BASE_URL="localhost:11434")
-        with pytest.raises(ConfigError, match="summary_base_url"):
-            load_env(monkeypatch, SUMMARY_BASE_URL="localhost:11434")
+        """Адреса ОПЕРАЦИЙ — только http(s) (режим один, 3.10.0)."""
+        with pytest.raises(ConfigError, match="embed_base_url"):
+            load_env(monkeypatch, EMBED_BASE_URL="localhost:11434")
+        with pytest.raises(ConfigError, match="summarize_base_url"):
+            load_env(monkeypatch, SUMMARIZE_BASE_URL="localhost:11434")
         with pytest.raises(ConfigError, match="judge_base_url"):
             load_env(monkeypatch, JUDGE_BASE_URL="localhost:11434")
 
