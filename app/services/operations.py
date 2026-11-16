@@ -701,6 +701,58 @@ def legacy_slot_env_plan(settings: "Settings") -> list[tuple[str, tuple[str, ...
     return plan
 
 
+# The slot-group flags that have NO per-operation equivalent (LSBN-S-19): in the
+# `operation` mode the slot layer is out of the chain, so the flag does not act
+# — and there is nothing to replace it with (the operation env has no
+# NO_OUTPUT_LIMITS field; the env surface of the release is fixed).
+NO_OUTPUT_LIMITS_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "SUMMARY_NO_OUTPUT_LIMITS",
+        "summary_no_output_limits",
+        LEGACY_SLOT_GROUP_OPERATIONS["summary"],
+    ),
+    (
+        "JUDGE_NO_OUTPUT_LIMITS",
+        "judge_no_output_limits",
+        ("judge", "structure_judge"),
+    ),
+)
+
+
+def no_output_limits_warnings(settings: "Settings") -> list[tuple[str, str]]:
+    """The WARN about a `*_NO_OUTPUT_LIMITS` flag in the `operation` mode.
+
+            LSBN-S-19 (3.10.0): the flag belongs to the slot layer. In the
+            `operation` mode the layer is out of the chain, so the flag is
+            IGNORED — and there is no per-operation equivalent (the operation
+            env has no NO_OUTPUT_LIMITS field), so the operator cannot replace
+            it. The warning is NOT fatal: the service starts, but the operator
+            sees that the output limits stay in force.
+
+            The `legacy` mode is SILENT (the flag acts there).
+
+    """
+    if not operation_mode(settings):
+        return []
+    warnings: list[tuple[str, str]] = []
+    for name, field, operations in NO_OUTPUT_LIMITS_FLAGS:
+        if not bool(getattr(settings, field, False)):
+            continue
+        warnings.append(
+            (
+                "no_output_limits_not_applicable",
+                f"{name} does not act in the `operation` mode "
+                "(SLOT_MODEL=operation) - the slot layer is out of the chain, "
+                "so the flag is ignored; there is no per-operation equivalent "
+                "(the operation env has no NO_OUTPUT_LIMITS field), so the "
+                "output limits stay in force for: "
+                + ", ".join(operations)
+                + ".",
+            )
+        )
+    return warnings
+
+
 def legacy_slot_env_warnings(settings: "Settings") -> list[tuple[str, str]]:
     """The WARN about a legacy slot-group env in the `operation` mode.
 

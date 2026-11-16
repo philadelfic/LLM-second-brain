@@ -44,6 +44,7 @@ from app.services.operations import (
     OPERATIONS,
     OPERATION_REGISTRY,
     legacy_slot_env_warnings,
+    no_output_limits_warnings,
     operation_mode,
     unknown_operation_warnings,
 )
@@ -271,6 +272,19 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
             extra={
                 "event": "legacy_slot_env_warning",
                 "code": "legacy_slot_env",
+                "text": text,
+            },
+        )
+    # LSBN-S-19: a `*_NO_OUTPUT_LIMITS` flag of the slot layer does not act in
+    # the `operation` mode — and there is no per-operation equivalent, so the
+    # operator has to know that the flag is ignored. The `legacy` mode is
+    # silent (the flag acts there).
+    for _code, text in no_output_limits_warnings(settings):
+        logger.warning(
+            text,
+            extra={
+                "event": "operation_flag_warning",
+                "code": _code,
                 "text": text,
             },
         )
