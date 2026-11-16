@@ -117,7 +117,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
-RELEASE = "3.8.1"
+# The RELEASE LABEL is the name of the release FOLDER (`release/<RELEASE>/…`:
+# the acceptance report, the artifacts, the headers of the report) — it is NOT
+# the version of the contour. The version of the contour is what `/health.version`
+# reports and what the OCI label of the image says (LSBN-D-24): the two were one
+# constant, so a contour of another version read as a false FAIL of the product.
+RELEASE = "3.10.0"
 
 # Repository root: the script runs from `scripts/`, while the LSBN-F-11
 # scenario needs `app.services.injection_budget` (the budget constants live in
@@ -695,6 +700,26 @@ def slot_pause_sec() -> float:
         return float(raw) if raw else 30.0
     except ValueError:
         return 30.0
+
+
+# ==== harness: the expected version of the contour (LSBN-D-24) ================
+def expected_contour_version(explicit: str | None,
+                             image_version: str | None) -> tuple[str | None, str]:
+    """The version `/health.version` is compared with — `(version, source)`.
+
+            The priority: the explicit value (`LSB_EXPECT_VERSION` /
+            `--expect-version`) → the version label of the image
+            (`org.opencontainers.image.version`) → nothing (the check is skipped
+            with a WARN). The release LABEL (`RELEASE`) is NOT a source: it is
+            the name of the release folder, not the version of the contour.
+    """
+    explicit = (explicit or "").strip()
+    if explicit:
+        return explicit, "the explicit value (LSB_EXPECT_VERSION / --expect-version)"
+    image = (image_version or "").strip()
+    if image:
+        return image, "the image label (org.opencontainers.image.version)"
+    return None, "unknown"
 
 
 # ==== harness: /health helpers =================================================
@@ -1592,9 +1617,29 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
         check("the /health notes_count matches the connected DB",
               live == reported,
               f"/health={reported}, live notes in {CFG['db']}={live}")
-    check(f"/health.version == {CFG['expect_version']!r}",
-          snapshot.get("version") == CFG["expect_version"],
-          f"got {snapshot.get('version')!r}")
+    # The OCI labels of the image are read BEFORE the version check: the expected
+    # version of the CONTOUR comes from the label of the image (LSBN-D-24), not
+    # from the release label (the name of the release folder).
+    labels = await image_labels()
+    ENV.update({k: labels.get(k) for k in
+                ("org.opencontainers.image.revision",
+                 "org.opencontainers.image.version")})
+    ENV["revision"] = ENV.get("org.opencontainers.image.revision")
+    ENV["image_version"] = ENV.get("org.opencontainers.image.version")
+    info(f"image revision: {ENV['revision']!r}, image version: {ENV['image_version']!r}")
+    # The explicit value wins, then the label of the image; an unknown
+    # expectation SKIPS the check with a WARN — it must not read as a red.
+    expected, source = expected_contour_version(CFG.get("expect_version"),
+                                                ENV.get("image_version"))
+    actual = snapshot.get("version")
+    if expected is None:
+        warn("the expected version is unknown — the version check is skipped",
+             f"/health.version={actual!r}: neither LSB_EXPECT_VERSION / "
+             f"--expect-version nor the image label is known")
+    else:
+        check(f"/health.version == {expected!r} (the source: {source})",
+              actual == expected,
+              f"expected={expected!r}, got {actual!r}")
     for queue in HEALTH_QUEUES:
         stat = queue_stat(snapshot, queue)
         check(f"/health.queues reports {queue} with waiting/attention",
@@ -4257,8 +4302,12 @@ async def main() -> int:
                         default=os.environ.get("LSB_DECISION_RESTORE_CMD", ""),
                         help="shell command restoring the baseline slot config "
                              "(scenario 9 teardown)")
-    parser.add_argument("--expect-version", default=os.environ.get("LSB_EXPECT_VERSION", RELEASE),
-                        help="release tag /health.version is compared with")
+    parser.add_argument("--expect-version",
+                        default=os.environ.get("LSB_EXPECT_VERSION", ""),
+                        help="the version /health.version is compared with (empty — "
+                             "the version label of the image is used; the release "
+                             "label is the name of the release folder, not the "
+                             "version of the contour, LSBN-D-24)")
     parser.add_argument("--run-regression", action="store_true",
                         default=os.environ.get("LSB_RUN_REGRESSION", "") == "1",
                         help="run the unit regression and the existing E2E scripts (long)")
