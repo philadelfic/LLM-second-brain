@@ -6,8 +6,9 @@
     address/model/key AND provider - `EMBEDDING_PROVIDER` / `SUMMARY_PROVIDER` /
     `JUDGE_PROVIDER` in {ollama, openai}. Here one `LLMClient` class with a
     four-operation API: `chat`, `embed`, `check`, `close`; the slot configuration
-    is a frozen `SlotSpec` with the `SlotSpec.for_embedding/for_summary/for_judge`
-    factories (built from Settings fields).
+    is a frozen `SlotSpec` — built by the single factory `SlotSpec.for_operation`
+    (the env of the operation; LSBN-S-21, 3.10.0: the factories of the slot
+    GROUPS are gone — the group layer is out of the chain).
 
     Who consumes it (pools 4 and 6):
     - `embed` - EmbeddingService (the single encoding point). The response-contract
@@ -39,10 +40,9 @@
     - 429/5xx/transport/timeout - `LLMError.transient = True`: the embedder
       retries (429 is transient), chat does not. The client itself never retries -
       the repeat decision belongs to the caller reading the flag.
-    - Timeouts: connect - ollama 2 s (LAN), openai 10 s (cloud); read - per-slot
-      from Settings: summary_timeout_sec / judge_timeout_sec; the embedder has a
-      fixed 720 s (SS8 does not set the embedding timeout; it was sized for CPU
-      inference of long texts).
+    - Timeouts: connect - ollama 2 s (LAN), openai 10 s (cloud); read - per
+      operation from Settings (`<OP>_TIMEOUT_SEC`; the code default of an
+      operation is 900 s).
     - check(): one attempt, about 5 s; ollama - GET /api/tags with the slot model
       checked against the list; openai - GET /v1/models (+Bearer). Outcomes:
       ok | auth_failed | unreachable | model_missing. 401/403 -> auth_failed;
@@ -74,11 +74,9 @@ import httpx
 from app.config import Settings
 from app.services.operations import (
     DEFAULT_PROVIDER,
-    OPERATIONS,
     OPERATION_FIELD_DEFAULTS,
     OPERATION_REGISTRY,
     SPEC_FIELDS,
-    operation_mode,
     resolve_operation,
 )
 from app.services.ollama_gate import ollama_slot
@@ -89,13 +87,14 @@ from app.services.splitter import count_tokens
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_OPENAI = "openai"
 
-# Timeouts (s): connect per provider; read - per slot from Settings,
-# except the embedder - SS8 sets no timeout for it, a fixed 720 s (sized
-# for CPU inference of long texts: qwen3-embedding:8b on a CPU host, long
-# texts must finish, not tear).
+# Timeouts (s): connect per provider; read - per operation from Settings
+# (`<OP>_TIMEOUT_SEC`; the code default of an operation -
+# OPERATION_READ_TIMEOUT_SEC). LSBN-S-21 (3.10.0): the fixed 720 s of the
+# removed embedding-slot factory is gone with it - the read timeout of the
+# `embed` operation is its own env (`EMBED_TIMEOUT_SEC`), as it has been in the
+# `operation` mode.
 CONNECT_TIMEOUT_SEC_OLLAMA = 2.0
 CONNECT_TIMEOUT_SEC_OPENAI = 10.0
-EMBEDDING_READ_TIMEOUT_SEC = 720.0
 
 # The read timeout of an operation in the `operation` mode (release 3.9.0,
 # LSBN-S-5): the code default of a generative operation - the operator sets
@@ -275,106 +274,34 @@ class SlotSpec:
     model_source: str = "slot"
 
     @classmethod
-    def for_embedding(cls, settings: Settings) -> SlotSpec:
-        """The vectorization slot: a fixed 720 s timeout, no think."""
-        return cls(
-            name="embedding",
-            provider=settings.embedding_provider,
-            base_url=settings.embedding_base_url,
-            model=settings.embedding_model,
-            api_key=settings.embedding_api_key,
-            read_timeout=EMBEDDING_READ_TIMEOUT_SEC,
-        )
-
-    @classmethod
-    def for_summary(cls, settings: Settings) -> SlotSpec:
-        """The summarization slot (and classification/descriptions - the same model)."""
-        return cls(
-            name="summary",
-            provider=settings.summary_provider,
-            base_url=settings.summary_base_url,
-            model=settings.summary_model,
-            api_key=settings.summary_api_key,
-            read_timeout=float(settings.summary_timeout_sec),
-            think=settings.summary_think,
-            model_type=settings.summary_model_type,
-            no_output_limits=settings.summary_no_output_limits,
-            context_tokens=settings.summary_context_tokens,
-            max_output_tokens=settings.slot_max_output_tokens,
-            prompt_reserve_tokens=settings.slot_prompt_reserve_tokens,
-            reasoning_min_output_tokens=settings.slot_reasoning_min_output_tokens,
-            num_predict=settings.summary_num_predict,
-            reasoning_num_predict=settings.slot_reasoning_num_predict,
-            min_timeout_sec=settings.slot_min_timeout_sec,
-        )
-
-    @classmethod
-    def for_judge(cls, settings: Settings) -> SlotSpec:
-        """The judge slot (dedup + the structure judge - the same model)."""
-        return cls(
-            name="judge",
-            provider=settings.judge_provider,
-            base_url=settings.judge_base_url,
-            model=settings.judge_model,
-            api_key=settings.judge_api_key,
-            read_timeout=float(settings.judge_timeout_sec),
-            think=settings.judge_think,
-            model_type=settings.judge_model_type,
-            no_output_limits=settings.judge_no_output_limits,
-            context_tokens=settings.judge_context_tokens,
-            max_output_tokens=settings.slot_max_output_tokens,
-            prompt_reserve_tokens=settings.slot_prompt_reserve_tokens,
-            reasoning_min_output_tokens=settings.slot_reasoning_min_output_tokens,
-            num_predict=settings.judge_num_predict,
-            reasoning_num_predict=settings.slot_reasoning_num_predict,
-            min_timeout_sec=settings.slot_min_timeout_sec,
-        )
-
-    @classmethod
     def for_operation(
         cls, operation: str, settings: Settings
     ) -> tuple[SlotSpec, dict[str, str]]:
         """The effective spec of an OPERATION (LSBN-F-34) + the source of every field.
 
                 The resolution chain per field: the flat operation env
-                (`<OP>_<FIELD>`) -> the slot-group env -> the default (the slot-factory
-                values above). Returns `(SlotSpec, sources)` where `sources` fully covers
-                `OPERATION_FIELDS` with `op` | `slot` | `default`; the `op`-layer fields in
-                the values dict contain ONLY the overridden ones. An operation whose name
-                equals the slot group (`judge`) has no separate layer - its env IS the
-                slot env. The code defaults of operations (`OPERATION_FIELD_DEFAULTS`,
-                e.g. the 128 describe budget) apply when neither the operation nor the
-                slot sets anything. The reserve slot (decision, the F-12 mechanics) takes
-                no part here: an operation override acts on the primary path only.
+                (`<OP>_<FIELD>`) -> the code default of the operation. Returns
+                `(SlotSpec, sources)` where `sources` fully covers
+                `OPERATION_FIELDS` with `op` | `default`; the `op`-layer fields in
+                the values dict contain ONLY the overridden ones. The code defaults
+                of operations (`OPERATION_FIELD_DEFAULTS`, e.g. the 128 describe
+                budget) apply when the operation sets nothing. The reserve slot
+                (decision, the F-12 mechanics) takes no part here: an operation
+                override acts on the primary path only.
 
-                Release 3.9.0 (LSBN-S-5): in the `operation` mode the slot layer does
-                NOT take part - the base of the spec is the code default of the
-                operation (`_operation_base`) and the chain is "operation env ->
-                default". The `legacy` mode is unchanged.
+                LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is
+                ONE mode. The base of the spec is the code default of the
+                operation (`_operation_base`); the layer of the slot GROUPS does
+                not take part (the group factories are gone with it).
 
         """
-        if operation_mode(settings):
-            if operation not in OPERATION_REGISTRY:
-                raise ValueError(
-                    f"неизвестная операция: {operation} (реестр: "
-                    + ", ".join(sorted(OPERATION_REGISTRY))
-                    + ")"
-                )
-            base = cls._operation_base(operation, settings)
-        else:
-            slot = OPERATIONS.get(operation)
-            if slot is None:
-                raise ValueError(
-                    f"неизвестная операция: {operation} (реестр: "
-                    + ", ".join(sorted(OPERATIONS))
-                    + ")"
-                )
-            factory = {
-                "embedding": cls.for_embedding,
-                "summary": cls.for_summary,
-                "judge": cls.for_judge,
-            }[slot]
-            base = factory(settings)
+        if operation not in OPERATION_REGISTRY:
+            raise ValueError(
+                f"неизвестная операция: {operation} (реестр: "
+                + ", ".join(sorted(OPERATION_REGISTRY))
+                + ")"
+            )
+        base = cls._operation_base(operation, settings)
         values, sources = resolve_operation(operation, settings)
         updates: dict[str, object] = {}
         for field, value in values.items():
@@ -390,13 +317,13 @@ class SlotSpec:
 
     @classmethod
     def _operation_base(cls, operation: str, settings: Settings) -> SlotSpec:
-        """The code-default base of an operation in the `operation` mode.
+        """The code-default base of an operation (the only mode, 3.10.0).
 
                 The slot group does not take part (the design, B1): the model,
                 the address and the key of the operation come from its own env
                 (`<OP>_*`). The global `SLOT_*` safeguards - the budget cap, the
                 prompt reserve, the reasoning threshold, the minimal timeout -
-                apply as they do in the `legacy` mode (the owner's decision Q4:
+                apply as they do in every mode (the owner's decision Q4:
                 the global knobs are not bound to an operation).
 
         """

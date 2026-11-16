@@ -240,10 +240,10 @@ class JudgeService:
         self._prompts = registry if registry is not None else PromptRegistry()
         # LSBN-F-12: the decision slot (None — disabled, v3.1.0 behavior).
         self._decider = decider
-        # DI builds (the shared judge slot client) or a dedicated client with
+        # DI builds (the shared judge operation client) or a dedicated client with
         # a transport injection for unit tests (MockTransport). The `judge`
-        # operation (LSBN-F-34): its env is the slot's env — the chain adds no
-        # layer, the spec equals for_judge; the operation override acts
+        # operation (LSBN-F-34): its env is the env of the operation itself —
+        # the chain adds no layer; the operation override acts
         # only on this generative path (the fallback decision slot has
         # its own DECISION_*).
         self._llm = (

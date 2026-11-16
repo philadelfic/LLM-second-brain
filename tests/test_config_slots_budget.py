@@ -12,9 +12,6 @@ import pytest
 from app.config import ConfigError, get_settings
 
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://localhost:11434",
-    "SUMMARY_BASE_URL": "http://localhost:11434",
-    "SUMMARY_MODEL": "lfm2.5:latest",
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "lfm2.5:latest",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -36,11 +33,12 @@ def load(monkeypatch: pytest.MonkeyPatch, **overrides: str):
 def test_auto_defaults(monkeypatch) -> None:
     monkeypatch.delenv("DB_PATH", raising=False)
     settings = load(monkeypatch)
-    assert settings.summary_num_predict == 0
     assert settings.merge_num_predict == 0
     assert settings.judge_num_predict == 0
-    assert settings.summary_context_tokens == 0
     assert settings.judge_context_tokens == 0
+    # LSBN-S-21: бюджеты группы вырезаны — у операции свои env
+    assert settings.summarize_num_predict is None
+    assert settings.summarize_context_tokens is None
     assert settings.slot_prompt_reserve_tokens == 512
     assert settings.slot_max_output_tokens == 32768
 
@@ -50,7 +48,7 @@ def test_reserve_above_context_fatal(monkeypatch) -> None:
     with pytest.raises(ConfigError, match="slot_prompt_reserve_tokens"):
         load(
             monkeypatch,
-            SUMMARY_CONTEXT_TOKENS="4096",
+            SUMMARIZE_CONTEXT_TOKENS="4096",
             SLOT_PROMPT_RESERVE_TOKENS="8192",
         )
 

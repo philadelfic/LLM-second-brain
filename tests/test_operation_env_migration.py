@@ -1,23 +1,19 @@
-"""The env migration to the `<OP>_*` names (release 3.9.0, LSBN-S-16).
+"""The old slot-group env names are inert (release 3.10.0, LSBN-S-21).
 
-    The old slot-group names (`SUMMARY_*`, `EMBEDDING_*`) do not act in the
-    `operation` mode: the slot layer is out of the chain there, so the startup
-    WARNs and names the equivalent operation env names - a warning, NOT a
-    fatal error (the service starts). In the `legacy` mode the old names act as
-    before and nothing is warned about.
+The `legacy` mode of the slot layer is cut out of the code: the group layer is
+out of the chain, so the old group names (`SUMMARY_*`, `EMBEDDING_*`) do not
+act at all — they are not even read by the configuration. The startup WARN
+names the equivalent operation env names — a warning, NOT a fatal error (the
+service starts).
 
-    The boundaries of the step:
-    - `judge` and `decision` are NOT old group names: their prefixes ARE
-      operation env names (`JUDGE_*` - the `judge` operation, `DECISION_*` -
-      the `decision` operation, the owner's decision Q2), so they never warn;
-    - the global `SLOT_*` knobs are the safeguards and the base of the
-      per-operation thresholds (the owner's decision Q4) - they never warn;
-    - no new env names are introduced: the app reads exactly the env names of
-      the base commit (the criterion of the step).
-
-    The last test freezes the `legacy` snapshot of the base commit (e08a622) -
-    the env surface, the effective slot values, the resolved chain of every
-    operation and the startup warnings.
+The boundaries:
+- `judge` and `decision` are NOT old group names: their prefixes ARE
+  operation env names (`JUDGE_*` — the `judge` operation, `DECISION_*` —
+  the `decision` operation, the owner's decision Q2), so they never warn;
+- the global `SLOT_*` knobs are the safeguards and the base of the
+  per-operation thresholds (the owner's decision Q4) — they never warn;
+- no new env names are introduced: the app reads exactly the env names of the
+  base commit (the criterion of the step).
 """
 
 from __future__ import annotations
@@ -34,7 +30,7 @@ import pytest
 from app.config import Settings, get_settings
 from app.main import _provider_startup_check
 from app.services import Services, build_services
-from app.services.llm_client import LLMClient, SlotSpec
+from app.services.llm_client import LLMClient
 from app.services.operations import (
     LEGACY_SLOT_GROUP_OPERATIONS,
     OPERATION_FIELDS,
@@ -61,194 +57,11 @@ _OPERATION_PREFIXES = (
     "EMBED_",
 )
 
-# The required env of the service (the validator needs them in every mode).
+# The required env of the service (the validator needs them in every contour).
 REQUIRED_ENV: dict[str, str] = {
     "MCP_AUTH_TOKEN": "test-secret-token",
-    "EMBEDDING_BASE_URL": "http://127.0.0.1:1",
-    "SUMMARY_BASE_URL": "http://127.0.0.1:1",
-    "SUMMARY_MODEL": "snapshot-summary-model",
     "JUDGE_BASE_URL": "http://127.0.0.1:1",
     "JUDGE_MODEL": "snapshot-judge-model",
-}
-
-# The env of the `legacy` snapshot (the base commit's behaviour).
-SNAPSHOT_ENV: dict[str, str] = {
-    **REQUIRED_ENV,
-    "EMBEDDING_MODEL": "snapshot-embedding-model",
-    "SUMMARY_PROVIDER": "ollama",
-    "SUMMARY_THINK": "true",
-    "SUMMARY_NUM_PREDICT": "512",
-    "SUMMARY_TIMEOUT_SEC": "750",
-    "JUDGE_THINK": "true",
-    "JUDGE_NUM_PREDICT": "4096",
-    "SLOT_PAUSE_AFTER": "4",
-    "SLOT_PAUSE_SEC": "600",
-    "SLOT_PROMPT_RESERVE_TOKENS": "256",
-}
-
-# The `legacy` snapshot of the BASE commit (e08a622) - the env surface (the
-# sha of the sorted `Settings` fields), the effective slot values, the resolved
-# chain of every operation and the codes of the startup warnings. Taken with
-# the script /tmp/lsb-s16-legacy-snapshot.py on the base worktree; the same
-# script on the branch prints an identical JSON (the diff is empty).
-LEGACY_ENV_SNAPSHOT: dict[str, object] = {
-    "env_names_sha256": (
-        "e34fbc53e7bd9a65dba36d098c19e857c9d4cfbb4433d97e43b9d1b896e569ee"
-    ),
-    "slot_values": {
-        "embedding_model": "snapshot-embedding-model",
-        "embedding_provider": "ollama",
-        "judge_model": "snapshot-judge-model",
-        "judge_num_predict": 4096,
-        "judge_think": True,
-        "slot_model": "legacy",
-        "slot_pause_after": 4,
-        "slot_pause_sec": 600,
-        "slot_prompt_reserve_tokens": 256,
-        "summary_model": "snapshot-summary-model",
-        "summary_num_predict": 512,
-        "summary_provider": "ollama",
-        "summary_think": True,
-        "summary_timeout_sec": 750,
-    },
-    "operations": {
-        "classify": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "slot",
-            },
-            "values": {},
-        },
-        "describe": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "slot",
-            },
-            "values": {},
-        },
-        "embed": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "default",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "default",
-            },
-            "values": {},
-        },
-        "judge": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "slot",
-                "timeout_sec": "default",
-            },
-            "values": {},
-        },
-        "merge": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "op",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "slot",
-            },
-            "values": {"num_predict": "0"},
-        },
-        "split": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "slot",
-            },
-            "values": {},
-        },
-        "structure_judge": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "slot",
-                "timeout_sec": "default",
-            },
-            "values": {},
-        },
-        "summarize": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "slot",
-            },
-            "values": {},
-        },
-        "title": {
-            "sources": {
-                "api_key": "default",
-                "base_url": "slot",
-                "context_tokens": "default",
-                "model": "slot",
-                "model_type": "default",
-                "num_predict": "slot",
-                "provider": "default",
-                "reasoning_num_predict": "default",
-                "think": "default",
-                "timeout_sec": "slot",
-            },
-            "values": {},
-        },
-    },
-    "warning_codes": ["context_unknown"],
 }
 
 
@@ -262,7 +75,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 
     The ambient env of the developer machine must not leak into the tests -
     the old names are exactly what the step is about. The required names are
-    set by the test itself (they are old group names too).
+    set by the test itself.
     """
     for name in list(os.environ):
         if _is_step_env(name):
@@ -272,11 +85,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
-    """The settings of the given env (the cache is cleared on both sides).
-
-    The required names are added to the env (they are old group names too);
-    a value of the test overrides the required one.
-    """
+    """The settings of the given env (the cache is cleared on both sides)."""
     for name, value in {**REQUIRED_ENV, **env}.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -288,14 +97,10 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
 def settings_without_group_env(**env: str) -> Settings:
     """The settings of an env with NO old group name.
 
-    The required slot values are passed as constructor arguments (not as env
-    names): the scenario is "the environment holds the new names only".
+    The scenario is "the environment holds the new names only".
     """
     values = {
         "mcp_auth_token": REQUIRED_ENV["MCP_AUTH_TOKEN"],
-        "embedding_base_url": REQUIRED_ENV["EMBEDDING_BASE_URL"],
-        "summary_base_url": REQUIRED_ENV["SUMMARY_BASE_URL"],
-        "summary_model": REQUIRED_ENV["SUMMARY_MODEL"],
         "judge_base_url": REQUIRED_ENV["JUDGE_BASE_URL"],
         "judge_model": REQUIRED_ENV["JUDGE_MODEL"],
     }
@@ -310,22 +115,14 @@ def _ok_handler(model: str):
     return handler
 
 
-def _with_mock_slots(settings: Settings) -> Services:
-    """build_services with MockTransport clients of the three slots (no network)."""
+def _with_mock_operations(settings: Settings) -> Services:
+    """build_services with MockTransport clients of the operations (no network)."""
     services = build_services(settings)
-    ok = lambda model: _ok_handler(model)  # noqa: E731
-    return dataclasses.replace(
-        services,
-        llm_embedding=LLMClient(
-            SlotSpec.for_embedding(settings), transport=ok(settings.embedding_model)
-        ),
-        llm_summary=LLMClient(
-            SlotSpec.for_summary(settings), transport=ok(settings.summary_model)
-        ),
-        llm_judge=LLMClient(
-            SlotSpec.for_judge(settings), transport=ok(settings.judge_model)
-        ),
-    )
+    clients = {
+        operation: LLMClient(client.spec, transport=_ok_handler(client.spec.model))
+        for operation, client in services.operation_clients.items()
+    }
+    return dataclasses.replace(services, operation_clients=clients)
 
 
 def _warning_records(caplog) -> list:
@@ -336,16 +133,14 @@ def _warning_records(caplog) -> list:
     ]
 
 
-# --- the criterion 1: the operation mode warns about the old group names ---
+# --- the criterion 1: the old group names are warned about ------------------
 
 
-def test_the_operation_mode_warns_about_the_old_group_name(
+def test_the_startup_warns_about_the_old_group_name(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
-    """SLOT_MODEL=operation + SUMMARY_MODEL -> a WARN that names the new names."""
-    settings = make_settings(
-        clean_env, SLOT_MODEL="operation", SUMMARY_MODEL="old-model"
-    )
+    """SUMMARY_MODEL in the env -> a WARN that names the new names."""
+    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
     warnings = legacy_slot_env_warnings(settings)
     codes = {code for code, _text in warnings}
     assert "legacy_slot_env" in codes
@@ -359,7 +154,6 @@ def test_the_warning_names_the_equivalent_operation_env_names(
     """The WARN lists the operation env names that replace the old one."""
     settings = make_settings(
         clean_env,
-        SLOT_MODEL="operation",
         SUMMARY_MODEL="old-model",
         EMBEDDING_MODEL="old-embed",
     )
@@ -382,10 +176,8 @@ def test_the_startup_with_the_old_name_is_not_fatal(
     clean_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The startup check warns and continues - the old name is not a fatal error."""
-    settings = make_settings(
-        clean_env, SLOT_MODEL="operation", SUMMARY_MODEL="old-model"
-    )
-    services = _with_mock_slots(settings)
+    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
+    services = _with_mock_operations(settings)
     with caplog.at_level(logging.WARNING, logger="app"):
         asyncio.run(_provider_startup_check(services, settings))  # does not raise
     records = _warning_records(caplog)
@@ -394,7 +186,28 @@ def test_the_startup_with_the_old_name_is_not_fatal(
     assert all(getattr(record, "code", None) == "legacy_slot_env" for record in records)
 
 
-# --- the criterion 2: a clean start with the new names ---
+def test_the_old_group_names_are_not_read_by_the_configuration(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """LSBN-S-21 (3.10.0): имя группы не читается вовсе — в конфигурации
+    такого поля нет, а значение операции не меняется."""
+    settings = make_settings(
+        clean_env,
+        SUMMARY_MODEL="old-model",
+        EMBEDDING_MODEL="old-embed",
+        SUMMARY_BASE_URL="http://old.test:9",
+    )
+    for field in (
+        "summary_model",
+        "embedding_model",
+        "summary_base_url",
+        "embedding_base_url",
+    ):
+        assert field not in type(settings).model_fields
+        assert not hasattr(settings, field)
+
+
+# --- the criterion 2: a clean start with the new names ---------------------
 
 
 def test_a_clean_start_with_the_new_names_warns_about_nothing(
@@ -405,7 +218,7 @@ def test_a_clean_start_with_the_new_names_warns_about_nothing(
     clean_env.setenv("TITLE_MODEL", "new-model")
     clean_env.setenv("MERGE_MODEL", "new-model")
     clean_env.setenv("EMBED_MODEL", "new-model")
-    settings = settings_without_group_env(slot_model="operation")
+    settings = settings_without_group_env()
     assert legacy_slot_env_warnings(settings) == []
     assert legacy_slot_env_plan(settings) == []
 
@@ -419,14 +232,12 @@ def test_the_new_names_do_not_produce_an_unknown_operation_warning(
     clean_env.setenv("SUMMARIZE_MODEL", "new-model")
     clean_env.setenv("STRUCTURE_JUDGE_MODEL", "new-model")
     clean_env.setenv("EMBED_MODEL", "new-model")
-    settings = settings_without_group_env(slot_model="operation")
+    settings = settings_without_group_env()
     codes = {code for code, _text in unknown_operation_warnings(settings)}
     assert "unknown_operation" not in codes
 
 
-# --- the criterion 3: the legacy mode is silent and the old names act ---
-
-
+# --- the criterion 3: the global slot knobs are silent ----------------------
 
 
 def test_the_global_slot_knobs_are_not_warned_about(
@@ -437,8 +248,7 @@ def test_the_global_slot_knobs_are_not_warned_about(
     clean_env.setenv("SLOT_PAUSE_SEC", "300")
     clean_env.setenv("SLOT_PROMPT_RESERVE_TOKENS", "128")
     clean_env.setenv("SLOT_MAX_OUTPUT_TOKENS", "4096")
-    clean_env.setenv("SLOT_MODEL", "operation")
-    settings = settings_without_group_env(slot_model="operation")
+    settings = settings_without_group_env()
     assert legacy_slot_env_plan(settings) == []
     assert legacy_slot_env_warnings(settings) == []
     # the knobs are read and keep their meaning (the base of the per-op thresholds)
@@ -447,28 +257,26 @@ def test_the_global_slot_knobs_are_not_warned_about(
     assert settings.slot_prompt_reserve_tokens == 128
 
 
-# --- the criterion 5: the decision prefix is not an old name ---
+# --- the criterion 5: the decision prefix is not an old name ----------------
 
 
 def test_the_decision_prefix_is_never_an_old_name(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
     """DECISION_* is the env of the `decision` operation - it never warns."""
-    for mode in ("legacy", "operation"):
-        settings = make_settings(
-            clean_env,
-                SLOT_MODEL=mode,
-            DECISION_MODEL="decision-model",
-            DECISION_BASE_URL="http://127.0.0.1:1",
-            DECISION_TIMEOUT_SEC="300",
-        )
-        plan = dict(legacy_slot_env_plan(settings))
-        assert not [name for name in plan if name.startswith("DECISION_")]
-        assert not [
-            text
-            for _code, text in legacy_slot_env_warnings(settings)
-            if "DECISION_" in text
-        ]
+    settings = make_settings(
+        clean_env,
+        DECISION_MODEL="decision-model",
+        DECISION_BASE_URL="http://127.0.0.1:1",
+        DECISION_TIMEOUT_SEC="300",
+    )
+    plan = dict(legacy_slot_env_plan(settings))
+    assert not [name for name in plan if name.startswith("DECISION_")]
+    assert not [
+        text
+        for _code, text in legacy_slot_env_warnings(settings)
+        if "DECISION_" in text
+    ]
 
 
 def test_the_decision_env_name_stays_the_decision_prefix() -> None:
@@ -477,7 +285,7 @@ def test_the_decision_env_name_stays_the_decision_prefix() -> None:
     assert "decision" in OPERATION_REGISTRY
 
 
-# --- the criterion 6: the docs and the compose ---
+# --- the criterion 6: the docs and the compose ------------------------------
 
 
 def test_the_config_docs_carry_the_migration_table() -> None:
@@ -504,13 +312,9 @@ def test_the_compose_carries_the_new_names() -> None:
         "EMBED_MODEL",
     ):
         assert name in text
-    # the mode switch stays OFF on the contour (the acceptance of the release)
-    assert 'SLOT_MODEL: "legacy"' in text
 
 
-# --- the criterion 7: no new env names ---
-
-
+# --- the criterion 7: no new env names --------------------------------------
 
 
 def test_no_new_env_prefix_was_introduced() -> None:
@@ -533,7 +337,6 @@ def test_the_suggested_names_are_registry_operation_names(
     """Every name the WARN suggests is an env name of the registry."""
     settings = make_settings(
         clean_env,
-        SLOT_MODEL="operation",
         SUMMARY_MODEL="old-model",
         EMBEDDING_MODEL="old-embed",
     )
@@ -545,8 +348,3 @@ def test_the_suggested_names_are_registry_operation_names(
     for _name, equivalents in legacy_slot_env_plan(settings):
         for equivalent in equivalents:
             assert equivalent in known
-
-
-# --- the proof that the legacy layer did not change ---
-
-

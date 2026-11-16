@@ -3,6 +3,10 @@
     A unit without the network: a successful call writes a `slot_call` with the
     budget/source/tokens/duration; a slot failure where the call did happen — ONE
     block-2 event (#39) extended with the call fields.
+
+    LSBN-S-21 (3.10.0): the mask of the secrets covers every `<OP>_API_KEY` —
+    the keys of the operations are the ones that act, so a key must never reach
+    a journal text.
 """
 
 from __future__ import annotations
@@ -106,3 +110,67 @@ def test_failure_event_carries_call_meta(settings, caplog) -> None:
     assert record.budget_source == "legacy"
     assert record.operation == "judge"
     assert records(caplog, "slot_call") == []
+
+
+# --- the mask of the secrets (LSBN-S-21, 3.10.0) -----------------------------
+
+
+class TestSecretMask:
+    """A key of an operation must not reach a journal text.
+
+    LSBN-S-21 (3.10.0): the group keys (`embedding_api_key`, `summary_api_key`)
+    are gone with the group layer — the keys that act are the keys of the
+    operations, so the mask covers EVERY `<OP>_API_KEY`.
+    """
+
+    OPERATION_KEY_ENVS = (
+        "JUDGE_API_KEY",
+        "SUMMARIZE_API_KEY",
+        "TITLE_API_KEY",
+        "MERGE_API_KEY",
+        "SPLIT_API_KEY",
+        "CLASSIFY_API_KEY",
+        "DESCRIBE_API_KEY",
+        "STRUCTURE_JUDGE_API_KEY",
+        "EMBED_API_KEY",
+    )
+
+    @pytest.mark.parametrize("env_name", OPERATION_KEY_ENVS)
+    def test_the_key_of_an_operation_is_masked(
+        self, settings, monkeypatch: pytest.MonkeyPatch, env_name: str
+    ) -> None:
+        monkeypatch.setenv(env_name, "sk-secret-value")
+        get_settings.cache_clear()
+        resolved = get_settings()
+        worker = BackgroundWorker(resolved, HashEmbedder(8), FixedSummarizer("С."))
+        masked = worker._mask_detail("отказ: авторизация sk-secret-value не прошла")
+        assert "sk-secret-value" not in masked
+        assert "sk-s***" in masked
+
+    def test_the_key_does_not_reach_the_failure_event(
+        self, settings, monkeypatch: pytest.MonkeyPatch, caplog
+    ) -> None:
+        """The event of a failure carries the masked detail, not the key."""
+        monkeypatch.setenv("SUMMARIZE_API_KEY", "sk-leak-me")
+        get_settings.cache_clear()
+        resolved = get_settings()
+        worker = BackgroundWorker(resolved, HashEmbedder(8), FixedSummarizer("С."))
+        with caplog.at_level(logging.WARNING, logger="app"):
+            worker._log_slot_failure(
+                "summarize",
+                "summarize",
+                SlotOutcome.AUTH,
+                event="slot_failed",
+                detail="401: sk-leak-me отклонён",
+            )
+        failures = records(caplog, "slot_failed")
+        assert failures
+        for record in failures:
+            assert "sk-leak-me" not in str(record.detail)
+            assert "sk-l***" in str(record.detail)
+
+    def test_the_mcp_token_is_masked_too(self, settings) -> None:
+        worker = BackgroundWorker(settings, HashEmbedder(8), FixedSummarizer("С."))
+        masked = worker._mask_detail("токен test-secret-token отклонён")
+        assert "test-secret-token" not in masked
+        assert "test***" in masked

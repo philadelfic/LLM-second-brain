@@ -14,9 +14,6 @@ import pytest
 from app.config import ConfigError, Settings, load_settings
 
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://localhost:11434",
-    "SUMMARY_BASE_URL": "http://localhost:11434",
-    "SUMMARY_MODEL": "lfm2.5:latest",
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "lfm2.5:latest",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -50,7 +47,7 @@ class TestIntLimits:
             ("MAX_GET_BATCH", "0"),
             ("RRF_K", "0"),
             ("EMBEDDING_DIM", "0"),
-            ("SUMMARY_TIMEOUT_SEC", "0"),
+            ("SUMMARIZE_TIMEOUT_SEC", "0"),
             ("JUDGE_TIMEOUT_SEC", "-30"),
             ("DEDUP_CANDIDATE_TOP_N", "0"),
             ("BACKUP_INTERVAL_SEC", "0"),
