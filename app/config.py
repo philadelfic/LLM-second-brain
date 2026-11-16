@@ -963,15 +963,19 @@ class Settings(BaseSettings):
         # the OPERATIONS (`<OP>_BASE_URL`) that are set. The group addresses
         # that do not act there (`EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`)
         # are NOT checked: a leftover legacy value must not kill the start of
-        # a contour that stands on the operation names. `JUDGE_BASE_URL` IS
+        # a contour that stands on the operation names. `judge_base_url` IS
         # checked: `JUDGE_*` is the env name of the `judge` operation, so
         # that address acts in every mode.
+        # The address of the reserve decision slot is NOT in this list: it
+        # has its own check (only when the slot is enabled) — exactly as in
+        # the `legacy` mode (LSBN-S-19, fix cycle 2).
         if self.slot_model == SLOT_MODEL_OPERATION:
             url_fields = [
                 name
                 for name in type(self).model_fields
                 if name.endswith("_base_url")
                 and name not in INERT_GROUP_URL_FIELDS
+                and name != "decision_base_url"
             ]
         else:
             url_fields = ["embedding_base_url", "summary_base_url", "judge_base_url"]
