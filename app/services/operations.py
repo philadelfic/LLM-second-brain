@@ -19,11 +19,14 @@
     breaker of an operation is its own. The `legacy` mode keeps the historical
     behaviour in every respect - the flag is the ONE switch (the design, B2).
 
+    Release 3.10.0 (LSBN-S-21): the flag is GONE - there is ONE mode
+    (`operation`): the mode is a CONSTANT of the code (`slot_model()`), and the
+    `legacy` mode with its declaration is removed.
+
     Release 3.9.0 (LSBN-S-16): the env NAMES of the operations (`<OP>_*`) and the
     WARN about the old slot-group names (`SUMMARY_*`, `EMBEDDING_*`). In the
     `operation` mode an old group name does not act (the slot layer is out of the
-    chain), so the startup warns and names the equivalent operation env names;
-    in the `legacy` mode the old names are in force and nothing is warned about.
+    chain), so the startup warns and names the equivalent operation env names.
     The old group names are removed in 3.10.0.
 
     The boundaries (the brief decisions):
@@ -104,10 +107,10 @@ OPERATION_CONTROL_FIELDS: tuple[str, ...] = ("pause_after", "pause_sec", "enable
 # the native ollama API).
 DEFAULT_PROVIDER = "ollama"
 
-# The modes of the slot layer (the design, B2): `legacy` - the slot groups own
-# the breakers and the env chain is "operation -> slot -> default"; `operation`
-# - every operation owns its breaker and the chain is "operation -> default".
-SLOT_MODEL_LEGACY = "legacy"
+# The mode of the slot layer (release 3.10.0, LSBN-S-21): ONE mode —
+# `operation` (the slot layer is out of the chain, every operation owns its
+# env and its breaker). The `legacy` mode is removed from the code; the
+# constant of the removed mode is gone with it.
 SLOT_MODEL_OPERATION = "operation"
 
 
@@ -257,6 +260,12 @@ KNOWN_ENV_PREFIXES: frozenset[str] = frozenset(OPERATIONS) | {
     "decision",
 }
 
+# The env names of the REMOVED mode (release 3.10.0, LSBN-S-21): the flag
+# `SLOT_MODEL` is not a setting any more — the name is known (it is not a
+# typo), it is accepted and ignored. A value other than `operation` is a fatal
+# refusal at the startup (app/main.py).
+REMOVED_MODE_ENV_NAMES: frozenset[str] = frozenset({"SLOT_MODEL"})
+
 # --- the legacy slot-group env (release 3.9.0, LSBN-S-16) ----------------
 # The slot groups whose env prefix is NOT an operation name. In the `operation`
 # mode the slot layer does not take part in the chain ("operation env ->
@@ -336,20 +345,26 @@ def _source_of(settings: "Settings", settings_field: str) -> str:
 
 
 def slot_model(settings: "Settings") -> str:
-    """The active model of the slot layer: `legacy` | `operation`.
+    """The mode of the slot layer: `operation` — the only mode (3.10.0).
 
-            THE switch of the release 3.9.0: every point that depends on the
-            mode reads this one value (the design, B2) - the flag lives in
-            `Settings` (`SLOT_MODEL`) and is read once (the settings are
-            frozen).
+            LSBN-S-21 (3.10.0): the flag `SLOT_MODEL` is gone from the
+            configuration, so the mode is a CONSTANT. The function stays (the
+            acceptance scripts and the code read the mode through it) and the
+            settings are not consulted any more.
 
     """
-    return getattr(settings, "slot_model", SLOT_MODEL_LEGACY)
+    return SLOT_MODEL_OPERATION
 
 
 def operation_mode(settings: "Settings") -> bool:
-    """Whether the operation model is active (`SLOT_MODEL=operation`)."""
-    return slot_model(settings) == SLOT_MODEL_OPERATION
+    """Whether the operation model is active — it always is (3.10.0).
+
+            LSBN-S-21 (3.10.0): the `legacy` mode is removed from the code, so
+            the answer is always `True`. The function stays (every point that
+            depends on the mode reads it).
+
+    """
+    return True
 
 
 def breaker_key(operation: str, settings: "Settings") -> str:
@@ -661,6 +676,11 @@ def unknown_operation_warnings(
         if match is None:
             continue
         if name in known_settings:
+            continue
+        if name in REMOVED_MODE_ENV_NAMES:
+            # LSBN-S-21 (3.10.0): the flag of the mode is removed — the name is
+            # KNOWN (it is not a typo): it is accepted and ignored (the start
+            # refuses a value other than `operation` — see app/main.py).
             continue
         prefix = match.group(1).lower()
         if prefix in KNOWN_ENV_PREFIXES:

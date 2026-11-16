@@ -134,7 +134,12 @@ if REPO_ROOT not in sys.path:
 # The names of the modes of the slot layer — the app's own names
 # (`app/services/operations.py`): the runner must not invent a second spelling
 # of the flag `SLOT_MODEL` (LSBN-S-19).
-from app.services.operations import SLOT_MODEL_LEGACY, SLOT_MODEL_OPERATION  # noqa: E402
+from app.services.operations import SLOT_MODEL_OPERATION  # noqa: E402
+
+# LSBN-S-21 (3.10.0): the `legacy` mode is removed from the app (the mode is a
+# constant there) — the runner keeps its own spelling of the old mode until the
+# scripts are rewritten for the one mode (the step S-19d8).
+SLOT_MODEL_LEGACY = "legacy"
 
 # ==== harness: canon constants =================================================
 # MCP listing ceiling is 20 (3.1.0 canon); the REST ceiling is 50.

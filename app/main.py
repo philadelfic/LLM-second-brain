@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import sys
 from collections.abc import AsyncIterator
@@ -43,6 +44,7 @@ from app.services.llm_client import (
 from app.services.operations import (
     OPERATIONS,
     OPERATION_REGISTRY,
+    SLOT_MODEL_OPERATION,
     legacy_slot_env_warnings,
     no_output_limits_warnings,
     operation_enabled,
@@ -70,6 +72,36 @@ from app.transport.rest import build_rest_router
 
 # Paths reachable without a Bearer token (NFR-2: /health only).
 OPEN_PATHS = frozenset({"/health"})
+
+
+def _check_removed_slot_model_flag() -> None:
+    """The `SLOT_MODEL` flag is removed in 3.10.0 (LSBN-S-21) — a loud refusal.
+
+            The `legacy` mode of the slot layer is cut out of the code, so a
+            contour that arrives with the old flag must NOT start silently in
+            another mode: it has to say why. The start is refused when the
+            environment carries a `SLOT_MODEL` with any value other than
+            `operation` (the value that means "the operations" — it is
+            accepted and ignored, so the old compose does not fall over).
+
+            An absent (or empty) `SLOT_MODEL` is the normal case: the contour
+            stands on the operation names (`<OP>_*`) without the flag.
+
+    """
+    raw = os.environ.get("SLOT_MODEL")
+    if raw is None:
+        return
+    value = raw.strip()
+    if not value or value == SLOT_MODEL_OPERATION:
+        return
+    print(
+        f"FATAL: SLOT_MODEL={value} is not supported: the legacy mode of the "
+        "slot layer is removed in 3.10.0. The contour must stand on the "
+        "operation names (<OP>_*) and without the flag SLOT_MODEL "
+        "(or with SLOT_MODEL=operation).",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 def _startup_slots(
@@ -520,6 +552,9 @@ async def _provider_startup_check(
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the application; settings come from the environment unless passed."""
+    # LSBN-S-21 (3.10.0): the `SLOT_MODEL` flag is removed — a contour that
+    # carries it does not start (the refusal is loud and names the reason).
+    _check_removed_slot_model_flag()
     if settings is None:
         try:
             settings = get_settings()

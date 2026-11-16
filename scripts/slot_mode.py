@@ -13,6 +13,11 @@ The ONE source of truth is `slot_model(settings)`
 (`app/services/operations.py`) — the same function the app uses. The scripts
 must not invent a second way to tell the modes apart.
 
+Release 3.10.0 (LSBN-S-21): the mode of the slot layer is a CONSTANT of the
+app — the `legacy` mode is removed from the code, so `slot_model(settings)`
+always answers `operation`. The scripts keep their own spelling of the old
+mode until they are rewritten for the one mode (the step S-19d8).
+
 Whose mode is it? The flag `SLOT_MODEL` is read from the environment of the
 process that acts:
 
@@ -50,14 +55,12 @@ from app.config import Settings  # noqa: E402
 from app.services.llm_client import SlotSpec  # noqa: E402
 from app.services.operations import (  # noqa: E402
     OPERATIONS,
-    SLOT_MODEL_LEGACY,
     SLOT_MODEL_OPERATION,
     operation_mode,
     slot_model,
 )
 
 __all__ = [
-    "SLOT_MODEL_LEGACY",
     "SLOT_MODEL_OPERATION",
     "current_settings",
     "current_slot_model",
@@ -81,9 +84,8 @@ def current_settings() -> Settings:
         values = {
             name: "" for name, field in Settings.model_fields.items() if field.is_required()
         }
-        values["slot_model"] = os.environ.get(
-            "SLOT_MODEL", Settings.model_fields["slot_model"].default
-        )
+        # LSBN-S-21 (3.10.0): the mode is a constant of the app - there is no
+        # `slot_model` field in the settings any more.
         return Settings.model_construct(**values)
 
 
