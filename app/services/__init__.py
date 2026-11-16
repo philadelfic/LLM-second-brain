@@ -126,9 +126,10 @@ class Services:
     llm_judge: LLMClient | None = None  # judge slot client (dedup + structure judge)
     # LSBN-S-19 (3.10.0): the clients of the OPERATIONS (the registry of the
     # release 3.9.0) — the startup check of the `operation` mode walks them
-    # (the group clients above do not act in that mode). Empty in the legacy
-    # mode and in the test DI builds without clients (the startup check of
-    # such a build is a stub, brief §3).
+    # (the group clients above do not act in that mode). The dictionary is
+    # filled in EVERY mode (the assembly of the operation clients does not
+    # depend on the mode); it is empty only in the test DI builds without
+    # clients (the startup check of such a build is a stub, brief §3).
     operation_clients: dict[str, LLMClient] = field(default_factory=dict)
     # LSBN-F-12 (3.2.0): the decision slot — client (/v1/systemone) and decision service.
     # The pair is built ONLY when settings.decision_enabled is on (symmetric with the area
