@@ -768,6 +768,34 @@ def _call_log_fields(meta: ChatMeta) -> dict[str, object]:
 # context, reserve, ceiling and decision parameters — one implementation system-wide.
 SLOT_CONFIG_META_KEY = "slot_config_fingerprint"
 
+# The predicate of the SUMMARIZE work (LSBN-S-21, fix cycle 1): the rows the
+# `summarize` operation may take RIGHT NOW.
+#
+# The TITLE INVARIANT: `title IS NOT NULL`. Release 3.9.0 ran the cycle as ONE
+# job — `title` → `summarize` → `merge` — so the title of a note was always
+# written before its summary. The split of the cycle into three independent
+# jobs (release 3.9.0, LSBN-S-6) removed that implicit order: the summarize
+# loop could take a note before the title loop had written its title. The
+# consequence is not cosmetic — the vector is built over `title + text`
+# (`_embed_input`) and the classifier works over `title` + the ready summary,
+# so a note classified without a title is the FIRST behavior that differs
+# from 3.9.0. The invariant is restored here, in the code and not in the race
+# of the loops: a note without a title (a migration note, a part of a merge)
+# waits for the `title` operation — the `title` loop writes the title and
+# wakes this loop (`notify_summary_pending`).
+_SUMMARIZE_PENDING_WHERE = (
+    "summary_status = 'pending' AND deleted_at IS NULL AND title IS NOT NULL"
+)
+
+# The selection of the summarize work — the same predicate as the queue
+# snapshot (the takeable work only: a note waiting for its title is visible
+# in the `title` queue, not here).
+_SUMMARY_PENDING_SELECT = (
+    "SELECT id, text, namespace, classified_at FROM notes "
+    f"WHERE {_SUMMARIZE_PENDING_WHERE} "
+    "ORDER BY id LIMIT ?"
+)
+
 # The single selection rule of the fast `default` sweep pool (lsb-0011-01, arch §3.2):
 # active default notes with ready markup (`hint_path` + `confidence` not
 # below the auto-move threshold), not yet parsed (`node_order_at IS NULL`),
@@ -2842,11 +2870,16 @@ class BackgroundWorker:
                     3.9.0, LSBN-S-6): its own predicate — the pending
                     summarizations only.
 
+                    The TITLE INVARIANT (LSBN-S-21, fix cycle 1): the predicate
+                    is the TAKEABLE work — a note without a title waits for the
+                    `title` operation and is visible in the `title` queue, so it
+                    is not work of this loop (the same rule as the `reclass`
+                    tasks of the `nodes` queue: the snapshot counts only what
+                    the loop can take NOW).
         """
         with session(self._settings) as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM notes WHERE summary_status = 'pending' "
-                "AND deleted_at IS NULL"
+                f"SELECT COUNT(*) FROM notes WHERE {_SUMMARIZE_PENDING_WHERE}"
             ).fetchone()
         return int(row[0]) == 0 or self._operation_blocked("summarize")
 
@@ -3201,14 +3234,17 @@ class BackgroundWorker:
                     `summary_status='pending'`, `oldest_pending_sec` — their
                     age.
 
+                    The TITLE INVARIANT (LSBN-S-21, fix cycle 1): the snapshot
+                    counts the TAKEABLE work only (`title IS NOT NULL`) — a note
+                    waiting for its title is visible in the `title` queue (the
+                    same rule as the `reclass` tasks of the `nodes` queue).
         """
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS pending, "
                 "MAX(CAST(strftime('%s','now') AS INTEGER) - "
                 "CAST(strftime('%s', updated_at) AS INTEGER)) "
-                "AS oldest_pending_sec FROM notes "
-                "WHERE summary_status = 'pending' AND deleted_at IS NULL"
+                f"AS oldest_pending_sec FROM notes WHERE {_SUMMARIZE_PENDING_WHERE}"
             ).fetchone()
         return queue_snapshot(row["pending"], row["oldest_pending_sec"])
 
@@ -4186,6 +4222,11 @@ class BackgroundWorker:
                 # The note returned to the vectorization queue (the title is part of the
                 # full vector) — wake the embedding loop at once.
                 self.notify_embedding_pending()
+                # The TITLE INVARIANT (LSBN-S-21, fix cycle 1): the summarize
+                # operation takes only the notes WITH a title — the note became
+                # takeable just now, so the summarize loop is woken at once (it
+                # would otherwise wait out the grown back-off, up to 15 min).
+                self.notify_summary_pending()
                 logging.getLogger("app").info(
                     "title: generated for migration note",
                     extra={
@@ -4237,6 +4278,17 @@ class BackgroundWorker:
                     by the same guarded UPDATE; the journal gets one `summary_shortcircuit`
                     event per note (note_id, text_chars, summary_chars).
 
+                    The TITLE INVARIANT (LSBN-S-21, fix cycle 1): only the notes WITH a
+                    title are taken (`_SUMMARY_PENDING_SELECT`). Release 3.9.0 ran the
+                    cycle as one job — `title` → `summarize` → `merge` — so the title
+                    was always written before the summary; the split of the cycle into
+                    three independent jobs dropped that implicit order. A note without a
+                    title (a migration note, a part of a merge) waits for the `title`
+                    operation: the `title` loop writes the title and wakes this loop
+                    (`notify_summary_pending`). The note is not lost — it is visible in
+                    the `title` queue, and the summary is written as soon as the title
+                    is there.
+
                     The summary's actual readiness — a signal to the neighboring loop
                     (modeled on `notify_links_pending` after vectorization, the
                     2026-09-20 gate decision): if at least one batch note was actually
@@ -4256,9 +4308,7 @@ class BackgroundWorker:
         )
         with session(self._settings) as conn:
             rows = conn.execute(
-                "SELECT id, text, namespace, classified_at FROM notes "
-                "WHERE summary_status = 'pending' AND deleted_at IS NULL "
-                "ORDER BY id LIMIT ?",
+                _SUMMARY_PENDING_SELECT,
                 (batch,),
             ).fetchall()
         done = 0
