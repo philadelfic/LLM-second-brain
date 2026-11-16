@@ -33,13 +33,8 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _save_default(settings, text: str) -> int:
-    """A fresh `default` note.
-
-    LSBN-S-21 (fix cycle 1): the note has a title — the grooming reads
-    `title` + the ready summary (the invariant "title → summary").
-    """
     notes = NoteService(settings, FailingEmbedder())
-    return notes.save(text, title="Заметка на причёску")["id"]
+    return notes.save(text)["id"]
 
 
 def _row(settings, note_id: int):

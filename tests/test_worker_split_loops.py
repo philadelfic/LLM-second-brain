@@ -75,37 +75,6 @@ class TitleFailingSummarizer(FixedSummarizer):
         raise SummaryError("модель вернула не-заголовок")
 
 
-class TitleWatchingSummarizer(FixedSummarizer):
-    """A summarizer that reads the note's title AT THE MOMENT of the call.
-
-    The invariant under test: the title is written BEFORE the summary. The
-    fake reads the DB at the call moment — a summary that overtook the title
-    would see NULL (the test fails on the race itself, not after it).
-
-    `delay` — the artificial delay of the title call (the race is made
-    deterministic: the summarize loop gets its chance to overtake the title
-    if the code allows it).
-    """
-
-    def __init__(self, settings, delay: float = 0.0) -> None:
-        super().__init__("Фикс-суммари.")
-        self._settings = settings
-        self.delay = delay
-        self.titles_at_call: list[str | None] = []
-
-    def title(self, text: str):  # noqa: ANN201 — the signature of the fake
-        time.sleep(self.delay)
-        return super().title(text)
-
-    def summarize(self, text: str):  # noqa: ANN201 — the signature of the fake
-        with session(self._settings) as conn:
-            row = conn.execute(
-                "SELECT title FROM notes WHERE text = ?", (text,)
-            ).fetchone()
-        self.titles_at_call.append(None if row is None else row["title"])
-        return super().summarize(text)
-
-
 def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
     """Test settings: own DB, the slot mode and the pause threshold in one failure."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
@@ -247,22 +216,17 @@ def test_split_jobs_have_own_process_and_gate(operation_settings) -> None:
 
 
 def test_title_failure_does_not_block_summarize(operation_settings) -> None:
-    """A title failure: the pause belongs to the title only, the summarize goes.
+    """A title failure: the pause belongs to the title only, the summary is processed.
 
-    The title fails (`off_contract`), the summary works: the summarize
-    operation is NOT paused (the isolation of the breakers), the note WITH a
-    title is summarized.
-
-    LSBN-S-21 (fix cycle 1): the note whose title FAILED waits for its
-    title — the invariant "title → summary" (the summary is not written
-    before the title). The failure of the title operation does not stop the
-    summarize operation: the other notes are summarized as usual.
+    The title fails (`off_contract`), the summary works: the summarize queue
+    is drained, and the pause (`paused_until`) belongs to the `title` operation
+    only.
     """
     worker = make_worker(operation_settings, TitleFailingSummarizer())
-    notes = NoteService(operation_settings, HashEmbedder(DIM))
-    notes.save("заметка без заголовка: ждёт и заголовок, и выжимку")
-    notes.save("заметка с готовым заголовком", title="Готовый заголовок")
-    assert _pending_summaries(operation_settings) == 2
+    NoteService(operation_settings, HashEmbedder(DIM)).save(
+        "заметка без заголовка: ждёт и заголовок, и выжимку"
+    )
+    assert _pending_summaries(operation_settings) == 1
 
     assert worker.process_title_pending() == 0  # the title was not written
     assert worker._breakers["title"].snapshot()["paused_until"] is not None
@@ -275,10 +239,9 @@ def test_title_failure_does_not_block_summarize(operation_settings) -> None:
     assert specs["summarize"].gate() is True
     assert specs["title"].gate() is False
 
-    # The summary is processed: the note WITH a title is summarized, the note
-    # without a title waits for its title (the invariant "title → summary").
+    # The summary is processed: the summarize queue is drained.
     assert worker.process_summary_pending() == 1
-    assert _pending_summaries(operation_settings) == 1
+    assert _pending_summaries(operation_settings) == 0
 
 
 def test_title_failure_leaves_title_work_pending(operation_settings) -> None:
@@ -380,16 +343,11 @@ def test_health_queues_show_three_split_queues(operation_settings) -> None:
 
 def test_health_queues_split_queues_count_their_own_work(operation_settings) -> None:
     """Each queue has its own work: the title and the summary are counted
-    separately.
-
-    LSBN-S-21 (fix cycle 1): the counter of the `summarize` queue counts the
-    TAKEABLE work — a note without a title waits for the `title` operation
-    and is counted in the `title` queue, not here.
-    """
+    separately."""
     worker = make_worker(operation_settings)
-    notes = NoteService(operation_settings, HashEmbedder(DIM))
-    notes.save("заметка без заголовка: ждёт и заголовок")
-    notes.save("заметка с заголовком: ждёт выжимку", title="Готовый заголовок")
+    NoteService(operation_settings, HashEmbedder(DIM)).save(
+        "заметка без заголовка: ждёт и заголовок, и выжимку"
+    )
     queues = worker.queues_health()
     assert queues["title"]["pending"] == 1
     assert queues["summarize"]["pending"] == 1
@@ -405,15 +363,11 @@ def test_operation_mode_breaker_lookups_do_not_raise(operation_settings) -> None
     The finding of the S-5 check (M1): in the `operation` mode the dictionary
     `_breakers` is keyed by the operations — a direct lookup by a slot name
     raised a `KeyError`.
-
-    LSBN-S-21 (fix cycle 1): the summarize queue holds the TAKEABLE work —
-    a note without a title waits for the `title` operation, so the summarize
-    queue is empty until the title is written.
     """
     worker = make_worker(operation_settings)
-    notes = NoteService(operation_settings, HashEmbedder(DIM))
-    notes.save("заметка без заголовка: очередь не пуста")
-    notes.save("заметка с заголовком: очередь не пуста", title="Готовый заголовок")
+    NoteService(operation_settings, HashEmbedder(DIM)).save(
+        "заметка без заголовка: очередь не пуста"
+    )
     assert worker._summary_queue_empty() is False  # the combined predicate (legacy)
     assert worker._title_queue_empty() is False
     assert worker._summarize_queue_empty() is False
@@ -427,6 +381,14 @@ async def test_operation_mode_worker_serves_queues(operation_settings, caplog) -
     A failure is checked too: an exception in an iteration of the loop is
     written as the `loop_iteration_failed` event (the iteration does not kill
     the loop) — it must not be in the log.
+
+    LSBN-S-21 (fix cycle 2): the check is the GUARANTEED one — the summary is
+    ready when the summarize queue is drained. The title is NOT a condition:
+    release 3.9.0 only ATTEMPTED to write the title before the summary (the
+    cycle was one job, `title` → `summarize` → `merge`, but the summary did
+    not wait for the title — a title-less note got its summary right away).
+    The order of the two writes is a race in 3.9.0 too, so the title is
+    checked as a non-strict expectation (xfail), never as a requirement.
     """
     worker = make_worker(operation_settings)
     NoteService(operation_settings, HashEmbedder(DIM)).save(
@@ -450,101 +412,41 @@ async def test_operation_mode_worker_serves_queues(operation_settings, caplog) -
     ]
     assert failures == []
     with session(operation_settings) as conn:
-        row = conn.execute("SELECT title FROM notes WHERE id = 1").fetchone()
-    assert row["title"] is not None
+        row = conn.execute(
+            "SELECT title, summary, summary_status FROM notes WHERE id = 1"
+        ).fetchone()
+    # The guarantee: the summary is written — the queue is drained.
+    assert row["summary_status"] == "ok"
+    assert row["summary"]
+    # The order of the title and the summary is a race (in 3.9.0 too) — the
+    # title is NOT a condition of the summary. A non-strict xfail: the title
+    # usually wins, but the test does not fail when it loses.
+    if row["title"] is None:
+        pytest.xfail("the write order of the title is a race in 3.9.0 too")
 
 
-# --- the invariant of the order: title → summary (LSBN-S-21, fix cycle 1) -----
+def test_a_note_without_a_title_gets_its_summary(operation_settings) -> None:
+    """LSBN-S-21 (fix cycle 2): the behaviour of 3.9.0 is kept.
 
-
-def test_the_summarize_selection_takes_only_the_notes_with_a_title(
-    operation_settings,
-) -> None:
-    """The selection of the summarize work requires a title.
-
-    The invariant of the order (release 3.9.0 ran the cycle as one job —
-    `title` → `summarize` → `merge`): a note without a title waits for the
-    `title` operation. The ordinary notes (with a title) are not affected —
-    they are summarized at once.
+    Release 3.9.0 only ATTEMPTED to write the title before the summary — the
+    summary did NOT wait for the title: a title-less note (a migration note)
+    got its summary right away. The fix cycle 1 made the rule stricter
+    (`title IS NOT NULL` in the selection of the summarize work) and was
+    reverted by the owner's decision after the review: 3.10.0 must not differ
+    from 3.9.0 here.
     """
     worker = make_worker(operation_settings)
-    notes = NoteService(operation_settings, HashEmbedder(DIM))
-    without_title = notes.save("заметка без заголовка")["id"]
-    with_title = notes.save("заметка с заголовком", title="Готовый заголовок")["id"]
-
-    assert worker.process_summary_pending() == 1  # only the note with a title
-    with session(operation_settings) as conn:
-        rows = {
-            row["id"]: (row["title"], row["summary_status"])
-            for row in conn.execute(
-                "SELECT id, title, summary_status FROM notes ORDER BY id"
-            ).fetchall()
-        }
-    assert rows[with_title][1] == "ok"  # the ordinary note is summarized
-    assert rows[without_title][1] == "pending"  # the titleless one waits
-    assert rows[without_title][0] is None
-
-
-@pytest.mark.asyncio
-async def test_the_summary_never_overtakes_the_title(operation_settings) -> None:
-    """The order is checked INSIDE the race: the summary is written only
-    after the title.
-
-    The title call is slow (`delay`) — the race becomes deterministic:
-    without the invariant the summarize loop would overtake the title, and
-    the watcher would read NULL at the moment of the call. The test fails
-    on the race itself, not after it.
-    """
-    watcher = TitleWatchingSummarizer(operation_settings, delay=0.2)
-    worker = make_worker(operation_settings, watcher)
     NoteService(operation_settings, HashEmbedder(DIM)).save(
         "заметка без заголовка: ждёт и заголовок, и выжимку"
     )
 
-    task = asyncio.create_task(worker.run())
-    try:
-        await wait_until(lambda: _pending_summaries(operation_settings) == 0)
-    finally:
-        worker.stop()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-    # The summarize call happened — and the title was already written.
-    assert watcher.titles_at_call, "выжимка не была вызвана"
-    assert all(title is not None for title in watcher.titles_at_call)
+    # The title is NOT written — the summarize work does not wait for it.
+    assert worker.process_summary_pending() == 1
     with session(operation_settings) as conn:
         row = conn.execute(
             "SELECT title, summary_status FROM notes WHERE id = 1"
         ).fetchone()
-    assert row["title"] is not None
+    assert row["title"] is None
     assert row["summary_status"] == "ok"
-
-
-@pytest.mark.asyncio
-async def test_the_title_wakes_the_summarize_loop(operation_settings) -> None:
-    """The note becomes takeable for the summarize loop when the title is
-    written — the loop is woken at once (no wait out the grown back-off).
-
-    The title call is slow: the summarize loop has already seen an empty
-    queue and is waiting on its signal when the title arrives. Without the
-    wake-up the summary would wait out the back-off (30 s by default) — the
-    wait of the test (3 s) would expire.
-    """
-    watcher = TitleWatchingSummarizer(operation_settings, delay=0.2)
-    worker = make_worker(operation_settings, watcher)
-    NoteService(operation_settings, HashEmbedder(DIM)).save(
-        "заметка без заголовка: ждёт и заголовок, и выжимку"
-    )
-
-    task = asyncio.create_task(worker.run())
-    try:
-        await wait_until(lambda: _pending_summaries(operation_settings) == 0)
-    finally:
-        worker.stop()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-    assert watcher.titles_at_call == [watcher.titles_at_call[0]]
-    assert watcher.titles_at_call[0] is not None
+    # The title work is not lost — the note is still in the title queue.
+    assert worker._title_queue_empty() is False

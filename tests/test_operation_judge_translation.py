@@ -207,14 +207,14 @@ def _candidate_group(settings, count: int = THRESHOLD) -> None:
     NamespaceService(settings).create("work", "Рабочие заметки.")
     notes = NoteService(settings)
     for index in range(count):
-        notes.save(f"заметка про СУБО №{index}", title=f"СУБО №{index}")
+        notes.save(f"заметка про СУБО №{index}")
 
 
 def _dedup_jobs(settings, judge) -> BackgroundWorker:
     """Two notes with ready vectors → two pending dedup jobs (the judge queue)."""
     notes = NoteService(settings, FailingEmbedder())
-    notes.save("первая заметка отказа судьи", title="Первая заметка")
-    notes.save("вторая заметка отказа судьи", title="Вторая заметка")
+    notes.save("первая заметка отказа судьи")
+    notes.save("вторая заметка отказа судьи")
     worker = BackgroundWorker(
         settings,
         HashEmbedder(DIM),

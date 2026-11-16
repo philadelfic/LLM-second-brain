@@ -235,7 +235,7 @@ def test_the_counters_of_the_operation_keys_are_their_operations(
     # dedup job and a reclass task.
     long_text = "Заметка для проверки счётчиков очередей. " * 20
     without_title = notes.save(long_text)
-    notes.save(long_text + " Другая заметка.", title="Очередь")
+    notes.save(long_text, title="Очередь")
     worker._create_job("summary", "merge", without_title["id"])
     worker._create_job("judge", "dedup", without_title["id"])
     worker._create_job("nodes", "reclass", without_title["id"])
@@ -246,12 +246,9 @@ def test_the_counters_of_the_operation_keys_are_their_operations(
             "SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL "
             "AND title IS NULL"
         ).fetchone()["c"]
-        # LSBN-S-21 (fix cycle 1): the counter of the `summarize` operation
-        # counts the TAKEABLE work — a note waiting for its title is counted
-        # in the `title` queue, not here.
         summarize = conn.execute(
             "SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL "
-            "AND summary_status = 'pending' AND title IS NOT NULL"
+            "AND summary_status = 'pending'"
         ).fetchone()["c"]
         merge = conn.execute(
             "SELECT COUNT(*) AS c FROM worker_jobs WHERE kind = 'merge' "

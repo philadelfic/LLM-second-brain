@@ -367,12 +367,8 @@ def test_the_summary_and_the_title_loops_work_after_a_merge_failure(
     worker.process_merge_pending()
     assert _paused(worker, "merge") is True
 
-    # LSBN-S-21 (fix cycle 1): the invariant "title → summary" — the note
-    # without a title waits for the `title` operation, the two notes with a
-    # title are summarized at once.
-    assert worker.process_summary_pending() == 2  # the summaries are written
+    assert worker.process_summary_pending() == 3  # the summaries are written
     assert worker.process_title_pending() == 1  # the title is written
-    assert worker.process_summary_pending() == 1  # the third note follows its title
     assert _paused(worker, "merge") is True  # the merge is still down
 
 

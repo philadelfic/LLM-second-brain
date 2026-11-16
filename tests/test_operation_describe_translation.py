@@ -190,7 +190,7 @@ def _candidate_group(settings, count: int = THRESHOLD) -> None:
     NamespaceService(settings).create("work", "Рабочие заметки.")
     notes = NoteService(settings)
     for index in range(count):
-        notes.save(f"заметка про СУБО №{index}", title=f"СУБО №{index}")
+        notes.save(f"заметка про СУБО №{index}")
 
 
 def _events(caplog, name: str) -> list:

@@ -173,13 +173,9 @@ def _paused_breakers(worker: BackgroundWorker) -> list[str]:
 
 
 def _default_note(settings) -> int:
-    """A fresh `default` note (the grooming's candidate).
-
-    LSBN-S-21 (fix cycle 1): the note has a title — the grooming reads
-    `title` + the ready summary (the invariant "title → summary").
-    """
+    """A fresh `default` note (the grooming's candidate)."""
     notes = NoteService(settings, FailingEmbedder())
-    return notes.save("заметка про рабочий проект", title="Рабочий проект")["id"]
+    return notes.save("заметка про рабочий проект")["id"]
 
 
 def _placed_note(settings, note_id: int = 2) -> int:

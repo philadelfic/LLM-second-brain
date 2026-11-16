@@ -50,7 +50,7 @@ def records(caplog, event: str) -> list[logging.LogRecord]:
 
 def test_slot_call_on_success(settings, caplog) -> None:
     notes = NoteService(settings, FailingEmbedder())
-    notes.save("заметка для журнала вызова слота", title="Журнал вызова")
+    notes.save("заметка для журнала вызова слота")
     worker = BackgroundWorker(settings, HashEmbedder(8), FixedSummarizer("Суммари."))
     with caplog.at_level(logging.INFO, logger="app"):
         assert worker.process_summary_pending() == 1
