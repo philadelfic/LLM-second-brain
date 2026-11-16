@@ -82,8 +82,13 @@ class TestHealth:
             "pending_summary": 0,
             "queues": {
                 queue: {"pending": 0, "oldest_pending_sec": None, "waiting": 0, "attention": 0}
-                # migration — очередь нарезки (LSBN-F-22 M2).
-                for queue in ("vector", "summary", "judge", "areas", "links", "nodes", "warnings", "terms-normalize", "migration")
+                # migration — очередь нарезки (LSBN-F-22 M2). Режим один (3.10.0):
+                # очереди операций добавлены к старым ключам заданий.
+                for queue in (
+                    "vector", "summary", "judge", "areas", "links", "nodes",
+                    "warnings", "terms-normalize", "migration",
+                    "summarize", "title", "merge", "embed", "classify",
+                )
             },
             "slots": {
                 slot: {
@@ -99,7 +104,53 @@ class TestHealth:
                     "last_reasoning_budget": None,
                     "last_sent_budget": None,
                 }
-                for slot in ("embedding", "summary", "judge", "decision")
+                # Режим один (3.10.0): ключ слота — операция; старые ключи
+                # групп остаются как DEPRECATED агрегаты (LSBN-S-15).
+                for slot in (
+                    "summarize", "title", "merge", "split", "classify",
+                    "describe", "judge", "structure_judge", "embed", "decision",
+                )
+            }
+            | {
+                # The `split` operation carries its nested calls (the operation
+                # splits the note and asks the model for the titles).
+                "split": {
+                    "ok": None,
+                    "last_outcome": None,
+                    "paused_until": None,
+                    "attention": 0,
+                    "last_finish_reason": None,
+                    "last_budget": None,
+                    "last_budget_source": None,
+                    "last_had_thinking": None,
+                    "last_answer_budget": None,
+                    "last_reasoning_budget": None,
+                    "last_sent_budget": None,
+                    "nested_calls": ["title"],
+                },
+            }
+            | {
+                group: {
+                    "ok": None,
+                    "last_outcome": None,
+                    "paused_until": None,
+                    "attention": 0,
+                    "last_finish_reason": None,
+                    "last_budget": None,
+                    "last_budget_source": None,
+                    "last_had_thinking": None,
+                    "last_answer_budget": None,
+                    "last_reasoning_budget": None,
+                    "last_sent_budget": None,
+                    "deprecated": True,
+                    "operations": operations,
+                }
+                for group, operations in (
+                    ("embedding", ["embed"]),
+                    ("summary", ["summarize", "title", "merge", "split", "classify", "describe"]),
+                    ("judge", ["judge", "structure_judge"]),
+                    ("decision", ["decision"]),
+                )
             },
             "areas": {
                 name: {"enabled": True, "pending": 0}
@@ -128,9 +179,9 @@ class TestHealth:
             # slot — разделитель слота нарезки (LSBN-T-27): значения из конфига
             "migration": {"phase": None, "slot": {"batch": 5, "pause_sec": 600}},
             # LSBN-S-15 (the design, B6): the mode of the slot layer and the
-            # number of the rows that still carry an old slot value — visible in
-            # BOTH modes.
-            "slot_mode": "legacy",
+            # number of the rows that still carry an old slot value. Режим один
+            # (3.10.0): значение всегда `operation`.
+            "slot_mode": "operation",
             "slot_migration_pending": 0,
         }
 
@@ -177,13 +228,34 @@ class TestHealth:
             "warnings",
             "terms-normalize",
             "migration",  # LSBN-F-22 M2: очередь нарезки
+            # Режим один (3.10.0): очереди операций.
+            "summarize",
+            "title",
+            "merge",
+            "embed",
+            "classify",
         }
         for stat in body["queues"].values():
             assert set(stat) == {"pending", "oldest_pending_sec", "waiting", "attention"}
         # №39 (arch §7.2): /health.slots — по каждому слоту исход и пауза.
         # №50 (lsbdef-0008): плюс диагностика последнего вызова слота.
-        assert set(body["slots"]) == {"embedding", "summary", "judge", "decision"}
-        for stat in body["slots"].values():
+        # LSBN-S-21: ключ слота — ОПЕРАЦИЯ; старые ключи групп остаются как
+        # deprecated агрегаты (LSBN-S-15).
+        assert set(body["slots"]) == {
+            "summarize",
+            "title",
+            "merge",
+            "split",
+            "classify",
+            "describe",
+            "judge",
+            "structure_judge",
+            "embed",
+            "decision",
+            "embedding",
+            "summary",
+        }
+        for name, stat in body["slots"].items():
             assert set(stat) == {
                 "ok",
                 "last_outcome",
@@ -197,7 +269,11 @@ class TestHealth:
                 "last_answer_budget",
                 "last_reasoning_budget",
                 "last_sent_budget",
-            }
+            } | (
+                {"deprecated", "operations"}
+                if name in ("embedding", "summary", "judge", "decision")
+                else ({"nested_calls"} if name == "split" else set())
+            )
         # №40 (FR-4.3): /health.areas — по всем областям {enabled, pending}.
         assert set(body["areas"]) == {"skills", "terms", "user", "logs"}
         for stat in body["areas"].values():

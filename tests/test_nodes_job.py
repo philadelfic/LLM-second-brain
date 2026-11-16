@@ -150,11 +150,15 @@ def _seed_unmarked(settings: Settings, rows: list[tuple]) -> None:
 
 
 def _jobs(settings: Settings, slot: str = NODES_JOB) -> list:
-    """Строки очереди слота (`worker_jobs`) — порядок по id."""
+    """Строки очереди слота (`worker_jobs`) — порядок по id.
+
+    LSBN-S-21: строка задания несёт имя ОПЕРАЦИИ (`classify` — переклассификация),
+    а не имя группы слота; читаем оба значения.
+    """
     with session(settings) as conn:
         return conn.execute(
             "SELECT id, kind, note_id, status FROM worker_jobs "
-            "WHERE slot = ? ORDER BY id",
+            "WHERE slot IN (?, 'classify') ORDER BY id",
             (slot,),
         ).fetchall()
 
@@ -362,7 +366,9 @@ class _CreatingPromoter:
         self._path = path
         self.calls = 0
 
-    def run(self) -> dict:
+    def run(self, **kwargs) -> dict:
+        # LSBN-S-21: в единственном режиме промоция зовётся с флагами
+        # операций (`judge_enabled`, `describe_enabled`).
         self.calls += 1
         NamespaceService(self._settings).create(self._path, "Рабочие заметки.")
         return {"created": [self._path], "merged": [], "rejected": []}
@@ -374,7 +380,8 @@ class _FailingPromoter:
     def __init__(self) -> None:
         self.calls = 0
 
-    def run(self) -> dict:
+    def run(self, **kwargs) -> dict:
+        # LSBN-S-21: в единственном режиме промоция зовётся с флагами операций.
         self.calls += 1
         raise RuntimeError("promotion boom")
 
@@ -1012,9 +1019,10 @@ def test_queue_stat_counts_both_pools_and_drains_after_run(
 def _age_jobs(settings: Settings, seconds_ago: int) -> None:
     """Удревнить задания слота `nodes`: возраст снимка берётся по `created_at`."""
     with session(settings) as conn, transaction(conn):
+        # LSBN-S-21: строка задания несёт имя операции (`classify`).
         conn.execute(
             "UPDATE worker_jobs SET created_at = ?, updated_at = ? "
-            "WHERE slot = ? AND status = 'pending'",
+            "WHERE slot IN (?, 'classify') AND status = 'pending'",
             (_ts(seconds_ago), _ts(seconds_ago), NODES_JOB),
         )
 

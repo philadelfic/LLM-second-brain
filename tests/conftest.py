@@ -29,6 +29,27 @@ TEST_ENV: dict[str, str] = {
     "JUDGE_BASE_URL": "http://127.0.0.1:1",
     "JUDGE_MODEL": "test-judge-model",
     "MCP_AUTH_TOKEN": "test-secret-token",
+    # The env of the OPERATIONS (release 3.10.0, LSBN-S-21): the mode of the
+    # slot layer is ONE (`operation`) — the operations own their env and their
+    # addresses, the group does not act. The values repeat the group ones (the
+    # group env stays in the environment as a leftover — the startup warns
+    # about it).
+    "SUMMARIZE_BASE_URL": "http://127.0.0.1:1",
+    "SUMMARIZE_MODEL": "test-summary-model",
+    "TITLE_BASE_URL": "http://127.0.0.1:1",
+    "TITLE_MODEL": "test-summary-model",
+    "MERGE_BASE_URL": "http://127.0.0.1:1",
+    "MERGE_MODEL": "test-summary-model",
+    "SPLIT_BASE_URL": "http://127.0.0.1:1",
+    "SPLIT_MODEL": "test-summary-model",
+    "CLASSIFY_BASE_URL": "http://127.0.0.1:1",
+    "CLASSIFY_MODEL": "test-summary-model",
+    "DESCRIBE_BASE_URL": "http://127.0.0.1:1",
+    "DESCRIBE_MODEL": "test-summary-model",
+    "STRUCTURE_JUDGE_BASE_URL": "http://127.0.0.1:1",
+    "STRUCTURE_JUDGE_MODEL": "test-judge-model",
+    "EMBED_BASE_URL": "http://127.0.0.1:1",
+    "EMBED_MODEL": "qwen3-embedding:8b",
 }
 
 for _name, _value in TEST_ENV.items():

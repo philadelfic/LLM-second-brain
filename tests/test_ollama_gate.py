@@ -111,6 +111,9 @@ def test_slot_parallel_different_urls() -> None:
 
 def test_embed_texts_go_through_slot(monkeypatch: pytest.MonkeyPatch) -> None:
     """Все кодирования (notes-очередь, чанки, поиск) — через слот сервера."""
+    # LSBN-S-21: адрес операции — её собственный (`EMBED_BASE_URL`).
+    monkeypatch.setenv("EMBED_BASE_URL", "http://127.0.0.1:1")
+    get_settings.cache_clear()
     settings = get_settings()
     probe = _ConcurrencyProbe({"embeddings": [[0.1] * settings.embedding_dim]})
     service = EmbeddingService(settings, transport=probe)
@@ -126,15 +129,18 @@ def test_embed_texts_go_through_slot(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_chat_calls_share_slot(monkeypatch: pytest.MonkeyPatch) -> None:
     """Суммаризатор и судья на одном base_url: один /api/chat за раз (E2E-кейс).
 
-    В TEST_ENV SUMMARY_BASE_URL == JUDGE_BASE_URL —
+    В TEST_ENV адрес операции суммаризации == адрес операции судьи —
     как в проде (localhost): merge (суммаризатор) и вердикт (судья)
     выстраиваются, а не конкурируют за единственный слот сервера.
+
+    LSBN-S-21: режим слота один — адреса принадлежат ОПЕРАЦИЯМ
+    (`SUMMARIZE_BASE_URL`, `JUDGE_BASE_URL`).
     """
+    monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("JUDGE_BASE_URL", "http://127.0.0.1:1")
+    get_settings.cache_clear()
     settings = get_settings()
-    assert (
-        settings.summary_base_url
-        == settings.judge_base_url
-    )
+    assert settings.summarize_base_url == settings.judge_base_url
     body = {"message": {"role": "assistant", "content": "**NOT DUPLICATE**"}}
     probe = _ConcurrencyProbe(body)
     summarizer = SummaryService(settings, transport=probe)
@@ -152,12 +158,16 @@ def test_chat_calls_share_slot(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_servers_are_independent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Векторизация (.113) и суммаризация (.112) — разные серверы: параллельно."""
-    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://embed-server:11434")
-    monkeypatch.setenv("SUMMARY_BASE_URL", "http://chat-server:11434")
+    """Векторизация (.113) и суммаризация (.112) — разные серверы: параллельно.
+
+    LSBN-S-21: адреса принадлежат ОПЕРАЦИЯМ (`EMBED_BASE_URL`,
+    `SUMMARIZE_BASE_URL`).
+    """
+    monkeypatch.setenv("EMBED_BASE_URL", "http://embed-server:11434")
+    monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://chat-server:11434")
     get_settings.cache_clear()
     settings = get_settings()
-    assert settings.embedding_base_url != settings.summary_base_url
+    assert settings.embed_base_url != settings.summarize_base_url
 
     embed_probe = _ConcurrencyProbe({"embeddings": [[0.1] * settings.embedding_dim]})
     chat_probe = _ConcurrencyProbe(
