@@ -660,6 +660,43 @@ async def wait_until(predicate: Callable[[], Awaitable[tuple[bool, str]]],
     return done, detail
 
 
+# ==== harness: the recovery window (LSBN-D-23) ===============================
+def recovery_timeout_sec(pause_sec: float) -> float:
+    """The recovery window of a broken slot, derived from the pause of the slot.
+
+            The pause of the slot on the contour is the base of the backoff of
+            the breaker (the probe of a broken slot waits `pause`, then
+            `pause + 10`, then doubles: 30 → 40 → 80 → 160 on the test contour),
+            and the recovery was observed on the 302nd second — LONGER than the
+            global guard `E2E_WAIT_SEC` (120 s). A guard shorter than the
+            recovery reads as a false FAIL of the product (the red of the
+            3.9.0 acceptance, defects D-1/D-2 of the same class).
+
+            The window is a GUARD ONLY: the criteria (the slot answers again, the
+            queue is drained, `waiting` is empty) stay the same — only the
+            patience of the waiting changes.
+
+            The formula `min(1800, max(600, 12 * pause))`: twelve pauses cover
+            the backoff with a margin, the lower bound (600 s) keeps a short
+            pause honest, the upper bound (1800 s) keeps the run finite.
+    """
+    return float(min(1800, max(600, 12 * float(pause_sec))))
+
+
+def slot_pause_sec() -> float:
+    """The pause of the slot of the contour (`LSB_SLOT_PAUSE_SEC`, 30 s by default).
+
+            The runner passes the value of the container (`SLOT_PAUSE_SEC`); a
+            missing or unreadable value falls back to the default of the
+            contour — the window only grows, it never shrinks below the bound.
+    """
+    raw = (os.environ.get("LSB_SLOT_PAUSE_SEC") or "").strip()
+    try:
+        return float(raw) if raw else 30.0
+    except ValueError:
+        return 30.0
+
+
 # ==== harness: /health helpers =================================================
 async def health_snapshot(rest: httpx2.AsyncClient) -> dict:
     try:
@@ -1596,14 +1633,6 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
     ENV["db_size"] = db_size_text()
     info(f"DB: {ENV['db_size']}")
 
-    labels = await image_labels()
-    ENV.update({k: labels.get(k) for k in
-                ("org.opencontainers.image.revision",
-                 "org.opencontainers.image.version")})
-    ENV["revision"] = ENV.get("org.opencontainers.image.revision")
-    ENV["image_version"] = ENV.get("org.opencontainers.image.version")
-    info(f"image revision: {ENV['revision']!r}, image version: {ENV['image_version']!r}")
-
     await save_probe_note(c, RUN["note_observability"])
     info("probe note of the observability scenario is created")
 
@@ -2092,24 +2121,51 @@ async def scenario_3_auth_branch(c: Client, rest: httpx2.AsyncClient) -> None:
                 warn("[auth] the fake provider could NOT be fixed by hand",
                      f"rc={undo.returncode}")
 
+    # The recovery window of the branch (LSBN-D-23): the pause of the slot is the
+    # base of the backoff of the breaker (30 → 40 → 80 → 160 on the test contour),
+    # and the recovery was observed on the 302nd second — the global guard
+    # `E2E_WAIT_SEC` (120 s) is shorter than the recovery and read as a false FAIL.
+    # The window is derived from the pause of the contour (`LSB_SLOT_PAUSE_SEC`).
+    recovery = recovery_timeout_sec(slot_pause_sec())
+    info(f"[auth] the recovery window after the fix: {recovery:.0f}s "
+         f"(the pause of the slot is {slot_pause_sec():.0f}s)")
+
     # The fix (LSB_SLOT_AUTH_FIX_CMD = `scripts/slot_fake.sh on ok ...`) RECREATES
     # the container: the breaker lives in process memory (`app/services/slot_breaker.py`),
     # it is lost at recreation, and the `slot_resumed` marker is written only when
     # the pause is lifted in the SAME process (`app/services/worker.py`) — after
     # a recreation it will never appear (the false FAIL of the live run of 2026-10-12).
-    # We check the observable fact "access is back": the slot answers again (`ok`, the breaker
-    # lifted) and the deferred work leaves the queue.
+    # `slot_resumed` is therefore NOT a criterion of this branch (LSBN-D-23): the
+    # marker cannot appear after the recreation, and it carries no `outcome` field
+    # either (`log_slot_event` reads one). We check the observable fact "access is
+    # back": the slot answers again (`ok`, the breaker lifted) and the deferred work
+    # leaves the queue.
     ok, detail = await wait_until(
         slot_ok(rest, slot),
-        f"[auth] after the fix the {slot} slot answers again (ok, the break is gone)")
+        f"[auth] after the fix the {slot} slot answers again (ok, the break is gone)",
+        timeout=recovery)
     check(f"[auth] after the fix the {slot} slot is ok again — the access is restored",
           ok, detail)
     ok, detail = await wait_until(queue_drained(rest, queue),
-                                  f"[auth] the queue {queue} drains after the fix")
+                                  f"[auth] the queue {queue} drains after the fix",
+                                  timeout=recovery)
     check("[auth] the deferred work is done after the access is restored", ok, detail)
-    stat = queue_stat(await health_snapshot(rest), queue) or {}
-    check(f"[auth] after the fix nothing is left in `waiting` ({queue})",
-          (stat.get("waiting") or 0) == 0, f"{stat}")
+    # The `waiting` check waits too: the work leaves `waiting` only when the
+    # queue is really worked off — the state used to be read at once (LSBN-D-23)
+    # and the work that was still waiting read as a red.
+
+    async def waiting_empty() -> tuple[bool, str]:
+        stat = queue_stat(await health_snapshot(rest), queue) or {}
+        waiting = stat.get("waiting") or 0
+        return waiting == 0, (f"queue {queue}: waiting={waiting}, "
+                              f"pending={stat.get('pending')}, "
+                              f"attention={stat.get('attention')}")
+
+    ok, detail = await wait_until(
+        waiting_empty,
+        f"[auth] after the fix nothing is left in `waiting` ({queue})",
+        timeout=recovery)
+    check(f"[auth] after the fix nothing is left in `waiting` ({queue})", ok, detail)
 
 
 # ==== scenarios: 4. attention pair (repeated off_contract) =====================
