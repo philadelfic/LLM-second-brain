@@ -338,27 +338,6 @@ def test_the_paused_describe_does_not_stop_the_classify_path(
     assert _paused(worker, "classify") is False
 
 
-def test_the_legacy_describe_is_not_gated_by_the_operation(legacy_settings) -> None:
-    """The `legacy` mode: the pause of the slot group is not a path check.
-
-    The gate of the job is the mechanism there (the whole job stops); the
-    path itself is not gated by the operation (as before).
-    """
-    describer = FixedDescriber("Заметки о СУБО 2020.")
-    worker = _worker(
-        legacy_settings,
-        promoter=_promoter(legacy_settings, describer),
-        classifier=FixedClassifier(Classification("work/subo", 0.7)),
-    )
-    worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
-
-    _candidate_group(legacy_settings)
-    worker.process_summary_pending()
-
-    assert describer.calls, "the legacy path is not gated by the operation"
-
-
-# --- criterion 3: the work is not lost ---------------------------------------
 
 
 def test_the_describe_failure_keeps_the_candidate(operation_settings) -> None:
@@ -538,8 +517,3 @@ def _legacy_contour(settings, caplog) -> dict:
     return snapshot
 
 
-def test_legacy_describe_contour_snapshot_is_unchanged(
-    legacy_settings, caplog
-) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    assert _legacy_contour(legacy_settings, caplog) == LEGACY_DESCRIBE_CONTOUR

@@ -32,10 +32,9 @@ from app.services.migration import build_migration_job
 from app.services.slot_outcome import SlotOutcome
 from app.services.warnings import build_warnings_job
 from app.services.worker import (
-    SLOT_EMBEDDING,
     BackgroundWorker,
     build_areas_job,
-    build_summary_job,
+    build_summarize_job,
 )
 from app.storage.db import init_db, session, transaction
 
@@ -70,9 +69,13 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return delays
 
 
-def _open_summary_break(worker: BackgroundWorker) -> None:
-    """Открыть разрыв слота summary вручную (auth — разрыв сразу, arch §13.2)."""
-    worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
+def _open_break(worker: BackgroundWorker, operation: str) -> None:
+    """Открыть разрыв операции вручную (auth — разрыв сразу, arch §13.2).
+
+    LSBN-S-21 (3.10.0): разрыв операции — по имени ОПЕРАЦИИ (ключ breaker'а),
+    а не по имени группы слота.
+    """
+    worker._breakers[operation].note_failure(SlotOutcome.AUTH)
 
 
 # --- (а) разрыв summary останавливает migration и warnings ---------------------
@@ -131,7 +134,7 @@ def test_summary_break_stops_migration(settings, monkeypatch, caplog) -> None:
     worker = BackgroundWorker(settings, HashEmbedder(8), FixedSummarizer("Ф."))
     spec = build_migration_job(worker, settings)
     service = _CountingSplitService.instances[-1]
-    _open_summary_break(worker)
+    _open_break(worker, "split")
     assert spec.gate is not None and spec.gate() is False
 
     delays = patch_sleep(monkeypatch)
@@ -167,7 +170,7 @@ def test_summary_break_stops_warnings(settings, monkeypatch) -> None:
     )
     spec = build_warnings_job(worker, settings)
     service = _CountingWarningsService.instances[-1]
-    _open_summary_break(worker)
+    _open_break(worker, "classify")
     assert spec.gate is not None and spec.gate() is False
 
     delays = patch_sleep(monkeypatch)
@@ -205,8 +208,8 @@ async def test_embedding_break_stops_areas(settings, monkeypatch, caplog) -> Non
 
     monkeypatch.setattr(worker, "_process_areas", counting_process)
     spec = build_areas_job(worker, settings)  # захватывает подменённый прогон
-    assert spec.slot == SLOT_EMBEDDING
-    worker._breakers["embedding"].note_failure(SlotOutcome.AUTH)
+    assert spec.slot == "embed"  # LSBN-S-21: ключ breaker'а — операция
+    worker._breakers["embed"].note_failure(SlotOutcome.AUTH)
     assert spec.gate is not None and spec.gate() is False
     # Обёртка каркаса (ровно та, что в обоих вызовах `run_loop`):
     assert await jobs._gated_process(spec) == 0
@@ -267,8 +270,8 @@ def test_is_gated_has_no_side_effects(settings, monkeypatch) -> None:
     clock = _freeze(monkeypatch)
     summarizer = _ProbeSummarizer()
     worker = BackgroundWorker(settings, HashEmbedder(8), summarizer)
-    spec = build_summary_job(worker, settings)
-    _open_summary_break(worker)
+    spec = build_summarize_job(worker, settings)
+    _open_break(worker, "summarize")
 
     assert spec.is_gated is not None and spec.is_gated() is True
     assert summarizer.probe_calls == 0  # снимок молчит
@@ -276,9 +279,9 @@ def test_is_gated_has_no_side_effects(settings, monkeypatch) -> None:
     clock["t"] += settings.slot_pause_sec + 1  # пауза истекла — стук «пора»
     assert spec.is_gated() is False
     assert summarizer.probe_calls == 0  # probe НЕ звался
-    assert worker._breakers["summary"].probe_due() is True  # пауза не переставлена
+    assert worker._breakers["summarize"].probe_due() is True  # пауза не переставлена
 
     assert spec.gate() is False  # путь run_loop: один стук
     assert summarizer.probe_calls == 1
-    assert worker._breakers["summary"].is_paused() is True  # auth переставил
+    assert worker._breakers["summarize"].is_paused() is True  # auth переставил
     assert spec.is_gated() is True

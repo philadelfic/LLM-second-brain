@@ -306,7 +306,7 @@ def _merge_job_id(settings) -> int:
     Release 3.9.0 (LSBN-S-14): the slot value of the task is the OPERATION
     name in the `operation` mode and the slot group in the `legacy` mode.
     """
-    slot = "merge" if settings.slot_model == "operation" else "summary"
+    slot = "merge"  # LSBN-S-21: the breaker key is the operation name
     with session(settings) as conn:
         return int(
             conn.execute(
@@ -508,22 +508,6 @@ def test_the_failure_of_the_vectorization_goes_to_the_embed_breaker(
     assert _paused(worker, "summarize") is False
 
 
-def test_the_legacy_vectorization_does_not_touch_the_breaker(tmp_path, monkeypatch):
-    """The `legacy` mode: the vectorization path is as it was (no breaker).
-
-    The pilot's decision 1: the `legacy` mode changes in nothing.
-    """
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    worker = _worker(settings, embedder=FailingEmbedder())
-    _notes(settings).save(TEXT_C)
-
-    assert worker.process_pending() == 0
-
-    assert _paused(worker, "embedding") is False
-    assert worker._breakers["embedding"].snapshot()["last_outcome"] is None
-
-
-# --- criterion 4: the back-off is independent --------------------------------
 
 
 def test_the_failure_series_is_per_operation(tmp_path, monkeypatch):
@@ -625,21 +609,6 @@ def test_the_decision_operation_has_its_own_thresholds(tmp_path, monkeypatch):
     assert service.breaker.open_after == 2
 
 
-def test_the_legacy_decision_breaker_keeps_the_base(tmp_path, monkeypatch):
-    """The `legacy` mode: the decision slot's thresholds are the base's."""
-    settings = _settings(
-        tmp_path,
-        monkeypatch,
-        mode="legacy",
-        DECISION_ENABLED="true",
-        DECISION_MODEL="test-decision-model",
-        DECISION_BASE_URL="http://127.0.0.1:1",
-        DECISION_PAUSE_SEC="60",
-        DECISION_PAUSE_AFTER="2",
-    )
-    service = DecisionService(settings)
-    assert service.breaker.pause_sec == settings.slot_pause_sec
-    assert service.breaker.open_after == settings.slot_pause_after
 
 
 def test_the_decision_env_prefix_is_unchanged(tmp_path, monkeypatch):
@@ -680,21 +649,6 @@ def test_the_decision_operation_is_in_the_operations_health_block(
     assert entry["paused_until"] is not None
 
 
-def test_the_legacy_decision_slot_form_is_unchanged(tmp_path, monkeypatch):
-    """The `legacy` mode: the `decision` slot keeps its old form."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    worker = _worker(settings)
-    entry = worker.slots_health()["decision"]
-    assert set(entry) == {
-        "ok",
-        "last_outcome",
-        "paused_until",
-        "attention",
-        "enabled",
-    }
-
-
-# --- criterion 7: the `legacy` mode did not change ----------------------------
 
 
 def _legacy_contour(settings) -> dict:
@@ -763,7 +717,3 @@ def _legacy_contour(settings) -> dict:
     return contour
 
 
-def test_the_legacy_contour_snapshot_is_unchanged(tmp_path, monkeypatch):
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert _legacy_contour(settings) == LEGACY_BREAKER_CONTOUR

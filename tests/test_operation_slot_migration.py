@@ -326,20 +326,6 @@ def test_the_reverse_does_not_touch_the_rows_that_were_not_moved(
 # --- criterion 5: the flag decides when the migration runs --------------------
 
 
-def test_in_the_legacy_mode_the_migration_does_not_run(
-    tmp_path, monkeypatch
-) -> None:
-    """The `legacy` mode: the values in the DB stay the old ones."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    _add_job(settings, "summary", "merge", 1)
-    _add_job(settings, "nodes", "reclass", 2)
-
-    counters = migrate_slots(settings)
-
-    assert counters["skipped"] is True
-    assert counters["reason"] == "legacy_mode"
-    assert counters["migrated"] == 0
-    assert [row["slot"] for row in _rows(settings)] == ["summary", "nodes"]
 
 
 def test_in_the_operation_mode_the_migration_runs_on_an_explicit_call(
@@ -477,19 +463,6 @@ def test_a_new_task_carries_the_operation_name_in_the_operation_mode(
     assert slots == {"merge": "merge", "reclass": "classify", "dedup": "judge"}
 
 
-def test_a_new_task_carries_the_slot_group_in_the_legacy_mode(
-    tmp_path, monkeypatch
-) -> None:
-    """In the `legacy` mode the new row carries the slot group, as before."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    worker = _worker(settings)
-
-    worker._create_job("summary", "merge", 1)
-    worker._create_job("nodes", "reclass", 2)
-    worker._create_job("judge", "dedup", 3)
-
-    slots = {row["kind"]: row["slot"] for row in _rows(settings)}
-    assert slots == {"merge": "summary", "reclass": "nodes", "dedup": "judge"}
 
 
 def test_a_pair_that_is_not_in_the_map_keeps_the_previous_value(
@@ -511,79 +484,3 @@ def test_a_pair_that_is_not_in_the_map_keeps_the_previous_value(
 # --- the `legacy` contour did not change -------------------------------------
 
 
-def test_the_legacy_contour_is_unchanged(tmp_path, monkeypatch) -> None:
-    """The `legacy` contour: the snapshot of the base commit `94b55cf`.
-
-    The values the worker writes, the queues it reads, the attention counters
-    and the schema of the table — the same as before the step.
-    """
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    worker = _worker(settings)
-
-    worker._create_job("judge", "dedup", 1)
-    worker._create_job("summary", "merge", 2)
-    worker._ensure_job("nodes", "reclass", 3)
-    with session(settings) as conn, transaction(conn):
-        conn.execute(
-            "UPDATE worker_jobs SET attention_at = '2026-01-01T00:00:00Z' "
-            "WHERE kind = 'dedup'"
-        )
-
-    with session(settings) as conn:
-        columns = [
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(worker_jobs)").fetchall()
-        ]
-        indexes = sorted(
-            row["name"]
-            for row in conn.execute("PRAGMA index_list(worker_jobs)").fetchall()
-            if row["name"] != "idx_worker_jobs_slot_attention"
-        )
-
-    contour = {
-        "rows": [
-            {
-                "slot": row["slot"],
-                "kind": row["kind"],
-                "note_id": row["note_id"],
-                "status": row["status"],
-                "attention": row["attention_at"] is not None,
-            }
-            for row in _rows(settings)
-        ],
-        "queues": {
-            "judge_dedup": [
-                int(job["note_id"])
-                for job in worker._pending_jobs("judge", "dedup", 10)
-            ],
-            "summary_merge": [
-                int(job["note_id"])
-                for job in worker._pending_jobs("summary", "merge", 10)
-            ],
-            "nodes_reclass": [
-                int(job["note_id"])
-                for job in worker._pending_jobs("nodes", "reclass", 10)
-            ],
-        },
-        "queue_empty": {
-            "summary": worker._summary_queue_empty(),
-            "merge": worker._merge_queue_empty(),
-            "judge": worker._judge_queue_empty(),
-        },
-        "attention_by_slot": worker._attention_by_slot(),
-        "attention_count": worker.attention_count(),
-        "attention_jobs": [
-            {
-                "job": job["job"],
-                "slot": job["slot"],
-                "note_id": job["note_id"],
-                "outcome": job["outcome"],
-            }
-            for job in worker.attention_jobs()
-        ],
-        "columns": columns,
-        "indexes": indexes,
-        "jobs": sorted(worker.queues_health()),
-    }
-
-    assert contour == LEGACY_SLOT_CONTOUR

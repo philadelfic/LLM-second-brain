@@ -103,33 +103,36 @@ def test_unknown_operation_name_is_rejected(monkeypatch) -> None:
 # --- наследование по каждому полю -------------------------------------------
 
 
-def test_unset_operation_inherits_slot(monkeypatch) -> None:
-    """Без переопределения операция наследует слот по КАЖДОМУ полю."""
+def test_the_unset_operation_takes_the_default(monkeypatch) -> None:
+    """Операция без своего env — слой слотов вне цепочки (LSBN-S-21).
+
+    В единственном режиме цепочка «операция -> умолчание»: значение слота
+    (например, `SUMMARY_MODEL`) операции не достаётся.
+    """
     settings = load(monkeypatch)
     spec, sources = SlotSpec.for_operation("title", settings)
-    assert spec.name == "summary"
-    assert spec.model == "slot-summary-model"
-    assert spec.base_url == "http://localhost:11434"
-    assert spec.read_timeout == 900.0
-    assert spec.model_source == "slot"
+    assert spec.name == "title"
+    assert spec.model == ""
+    assert spec.base_url == ""
+    assert spec.model_source == "default"
     assert set(sources) == set(OPERATION_FIELDS)
-    assert sources["model"] == "slot"
-    assert sources["provider"] == "default"  # SUMMARY_PROVIDER не задан
+    assert sources["model"] == "default"
+    assert sources["provider"] == "default"
 
 
-def test_partial_override_keeps_slot_fields(monkeypatch) -> None:
-    """Частичное переопределение (только MERGE_MODEL) — норма: остальные
-    поля цепочки берутся у слота (решение брифа «частичное — норма»)."""
+def test_partial_override_takes_the_defaults_elsewhere(monkeypatch) -> None:
+    """Частичное переопределение (только MERGE_MODEL): остальные поля —
+    умолчания операции (слой слотов вне цепочки, LSBN-S-21)."""
     settings = load(
         monkeypatch, MERGE_MODEL="merge-only-model", SUMMARY_TIMEOUT_SEC="850"
     )
     spec, sources = SlotSpec.for_operation("merge", settings)
     assert spec.model == "merge-only-model"
     assert sources["model"] == "op"
-    assert spec.base_url == "http://localhost:11434"  # слот, не операция
-    assert sources["base_url"] == "slot"
-    assert spec.read_timeout == 850.0
-    assert sources["timeout_sec"] == "slot"
+    assert spec.base_url == ""  # не слот, не операция — умолчание
+    assert sources["base_url"] == "default"
+    assert spec.read_timeout == 900.0
+    assert sources["timeout_sec"] == "default"
 
 
 def test_every_field_is_resolved_from_operation_env(monkeypatch) -> None:
@@ -163,25 +166,20 @@ def test_every_field_is_resolved_from_operation_env(monkeypatch) -> None:
     assert spec.model_source == "op"
 
 
-def test_slot_env_is_second_in_the_chain(monkeypatch) -> None:
-    """Поле, не заданное операцией, берётся у слота: TITLE_MODEL нет —
-    модель слота; TITLE_TIMEOUT_SEC нет — таймаут слота."""
+def test_the_slot_env_is_not_in_the_chain(monkeypatch) -> None:
+    """Поле, не заданное операцией, НЕ берётся у слота (LSBN-S-21)."""
     settings = load(monkeypatch, SUMMARY_TIMEOUT_SEC="777")
     _spec, sources = SlotSpec.for_operation("title", settings)
-    assert sources["model"] == "slot"
-    assert sources["timeout_sec"] == "slot"
-    assert SlotSpec.for_operation("title", settings)[0].read_timeout == 777.0
+    assert sources["model"] == "default"
+    assert sources["timeout_sec"] == "default"
+    assert SlotSpec.for_operation("title", settings)[0].read_timeout == 900.0
 
 
 def test_operations_are_independent(monkeypatch) -> None:
     """MERGE_MODEL не меняет summarize/title (независимость операций)."""
     settings = load(monkeypatch, MERGE_MODEL="merge-only-model")
-    assert SlotSpec.for_operation("summarize", settings)[0].model == (
-        "slot-summary-model"
-    )
-    assert SlotSpec.for_operation("title", settings)[0].model == (
-        "slot-summary-model"
-    )
+    assert SlotSpec.for_operation("summarize", settings)[0].model == ""
+    assert SlotSpec.for_operation("title", settings)[0].model == ""
     assert SlotSpec.for_operation("merge", settings)[0].model == "merge-only-model"
 
 
@@ -208,14 +206,14 @@ def test_describe_code_defaults_apply(monkeypatch) -> None:
     assert over.num_predict == 64
 
 
-def test_judge_operation_env_is_the_slot_env(monkeypatch) -> None:
-    """Операция `judge` не имеет отдельного слоя: JUDGE_* — env слота,
-    источники честно слот-слоя (решение №1 брифа: конфликта нет)."""
+def test_the_judge_operation_reads_its_own_env(monkeypatch) -> None:
+    """Операция `judge`: `JUDGE_*` — её собственное env (источник `op`)."""
     settings = load(monkeypatch)
     spec, sources = SlotSpec.for_operation("judge", settings)
     assert spec.model == "slot-judge-model"
-    assert sources["model"] == "slot"
-    assert all(sources[field] != "op" for field in OPERATION_FIELDS)
+    # `JUDGE_*` — env САМОЙ операции `judge`, поэтому источник `op`.
+    assert sources["model"] == "op"
+    assert sources["provider"] == "op"
 
 
 def test_structure_judge_operation_overrides(monkeypatch) -> None:
@@ -365,8 +363,8 @@ def test_operations_health_block_hides_addresses(monkeypatch) -> None:
     assert block["merge"]["answer_budget"] == 35000
     assert block["merge"]["reasoning_budget"] == 0
     assert block["merge"]["sent_budget"] == 35000
-    assert block["title"]["source"] == "slot"
-    assert block["embed"]["source"] == "default"  # EMBEDDING_MODEL не задан
+    assert block["title"]["source"] == "default"  # слой слотов вне цепочки
+    assert block["embed"]["source"] == "default"  # EMBED_MODEL не задан
     for snapshot in block.values():
         assert set(snapshot) == {
             "model",
