@@ -40,10 +40,8 @@ from app.config import get_settings
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
-from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
     CONTRACT_DELIMITER,
-    CONTRACT_JSON,
     MERGE_COVERAGE_MIN,
     SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,

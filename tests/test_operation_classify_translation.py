@@ -62,7 +62,6 @@ from app.services.worker import (
     NODES_JOB,
     NODES_RECLASS_KIND,
     BackgroundWorker,
-    build_summary_job,
 )
 from app.storage.db import init_db, session, transaction
 

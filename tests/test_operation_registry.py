@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import json
 
 import pytest
 from fakes import FixedSummarizer, HashEmbedder, RecordingDedup
@@ -23,7 +22,6 @@ from app.services.operations import (
     breaker_key,
     operation_enabled,
     operation_mode,
-    operations_health,
     pause_after,
     pause_sec,
     resolve_operation,

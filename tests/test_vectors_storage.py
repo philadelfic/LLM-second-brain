@@ -113,9 +113,11 @@ def test_dim_mismatch_reindexes_trash_too(tmp_path, monkeypatch) -> None:
 
 
 def test_model_change_reindexes_same_dim(tmp_path, monkeypatch) -> None:
-    """Смена EMBEDDING_MODEL при той же размерности — тоже автореиндексация:
+    """Смена EMBED_MODEL при той же размерности — тоже автореиндексация:
     вычисления другой модели живут в другом векторном пространстве, старые
     вектора несовместимы с новыми даже при равной размерности.
+
+    LSBN-S-21: модель векторизации — env операции `embed` (`EMBED_MODEL`).
     """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     make_settings(monkeypatch, dim=4)
@@ -123,7 +125,7 @@ def test_model_change_reindexes_same_dim(tmp_path, monkeypatch) -> None:
     init_db(settings)
     _insert_note_with_vector(settings, 1, [1.0, 0.0, 0.0, 0.0])
 
-    monkeypatch.setenv("EMBEDDING_MODEL", "bge-m3:other")
+    monkeypatch.setenv("EMBED_MODEL", "bge-m3:other")
     get_settings.cache_clear()
     init_db(get_settings())
     with session(get_settings()) as conn:
@@ -155,16 +157,19 @@ def test_meta_initialized_on_legacy_db_without_reindex(tmp_path, monkeypatch) ->
 
 
 def test_provider_change_reindexes_same_model(tmp_path, monkeypatch) -> None:
-    """Смена EMBEDDING_PROVIDER при том же имени модели — автореиндексация:
+    """Смена EMBED_PROVIDER при том же имени модели — автореиндексация:
     вектора другого провайдера несовместимы даже при равной модели/размерности
-    (Фаза 11, решение №4)."""
+    (Фаза 11, решение №4).
+
+    LSBN-S-21: провайдер векторизации — env операции `embed`.
+    """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     make_settings(monkeypatch, dim=4)
     settings = get_settings()
     init_db(settings)
     _insert_note_with_vector(settings, 1, [1.0, 0.0, 0.0, 0.0])
 
-    monkeypatch.setenv("EMBEDDING_PROVIDER", "openai")
+    monkeypatch.setenv("EMBED_PROVIDER", "openai")
     get_settings.cache_clear()
     init_db(get_settings())
     with session(get_settings()) as conn:
@@ -206,8 +211,8 @@ def test_reindex_logs_from_to_for_all_three_fields(
     init_db(settings)
     _insert_note_with_vector(settings, 1, [1.0, 0.0, 0.0, 0.0])
 
-    monkeypatch.setenv("EMBEDDING_PROVIDER", "openai")
-    monkeypatch.setenv("EMBEDDING_MODEL", "bge-m3:other")
+    monkeypatch.setenv("EMBED_PROVIDER", "openai")
+    monkeypatch.setenv("EMBED_MODEL", "bge-m3:other")
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     get_settings.cache_clear()
     with caplog.at_level(logging.WARNING, logger="app"):

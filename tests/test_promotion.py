@@ -392,8 +392,9 @@ class TestJudgeThinkFlag:
             judge.close()
         return captured["payload"]
 
-    def test_namespace_judge_think_false_sends_think_false(self, settings, monkeypatch) -> None:
-        monkeypatch.setenv("NAMESPACE_JUDGE_THINK", "false")
+    def test_structure_judge_think_false_sends_think_false(self, settings, monkeypatch) -> None:
+        """Флаг think операции `structure_judge` (режим один, LSBN-S-21)."""
+        monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "false")
         get_settings.cache_clear()
         settings = get_settings()
         assert self._payload(settings).get("think") is False
@@ -403,13 +404,13 @@ class TestJudgeThinkFlag:
         поле think в payload НЕ отправляется — модель думает по умолчанию)."""
         monkeypatch.setenv("JUDGE_THINK", "true")
         monkeypatch.setenv("JUDGE_NUM_PREDICT", "4096")
-        monkeypatch.delenv("NAMESPACE_JUDGE_THINK", raising=False)
+        monkeypatch.delenv("STRUCTURE_JUDGE_THINK", raising=False)
         get_settings.cache_clear()
         payload = self._payload(get_settings())
         assert "think" not in payload
 
-    def test_namespace_judge_think_true_inherits(self, settings, monkeypatch) -> None:
-        monkeypatch.setenv("NAMESPACE_JUDGE_THINK", "true")
+    def test_structure_judge_think_true_inherits(self, settings, monkeypatch) -> None:
+        monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "true")
         get_settings.cache_clear()
         assert "think" not in self._payload(get_settings())
 

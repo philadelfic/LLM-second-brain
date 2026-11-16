@@ -628,6 +628,10 @@ class TestSplitOperationHealth:
         достаётся — источник `default`.
         """
         _env(monkeypatch, 1500)
+        # Общее тестовое окружение ставит имена операций — здесь `SPLIT_*`
+        # не заданы (слой слота вне цепочки, LSBN-S-21).
+        monkeypatch.delenv("SPLIT_MODEL", raising=False)
+        monkeypatch.delenv("SPLIT_BASE_URL", raising=False)
         get_settings.cache_clear()
         init_db(get_settings())
         with TestClient(create_app()) as client:

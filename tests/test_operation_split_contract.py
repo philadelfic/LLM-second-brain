@@ -48,7 +48,6 @@ from app.services.summary import (
     SPLIT_FACTS_MIN,
     SPLIT_PART_MIN_CHARS,
     SPLIT_CONTRACT_DELIMITER,
-    SPLIT_CONTRACT_JSON,
     SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
     SummaryError,

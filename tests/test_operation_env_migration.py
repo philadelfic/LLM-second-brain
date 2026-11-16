@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import hashlib
 import logging
 import os
 from pathlib import Path
@@ -33,7 +32,7 @@ import httpx
 import pytest
 
 from app.config import Settings, get_settings
-from app.main import _operations_config_warnings, _provider_startup_check
+from app.main import _provider_startup_check
 from app.services import Services, build_services
 from app.services.llm_client import LLMClient, SlotSpec
 from app.services.operations import (
@@ -44,7 +43,6 @@ from app.services.operations import (
     env_name,
     legacy_slot_env_plan,
     legacy_slot_env_warnings,
-    resolve_operation,
 )
 
 DEV_ROOT = Path(__file__).resolve().parents[1]
