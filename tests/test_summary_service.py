@@ -136,9 +136,10 @@ def test_request_url_path_and_model(monkeypatch) -> None:
     service.summarize(NOTE)
     request = recorder.requests[0]
     assert request.url.path == "/api/chat"
-    assert str(request.url).startswith(settings.summary_base_url)
+    # LSBN-S-21: адрес и модель операции summarize (env SUMMARIZE_*).
+    assert str(request.url).startswith(settings.summarize_base_url)
     payload = last_payload(recorder)
-    assert payload["model"] == settings.summary_model
+    assert payload["model"] == settings.summarize_model
 
 
 def test_messages_system_prompt_has_new_wording(monkeypatch) -> None:
@@ -162,7 +163,7 @@ def test_stream_disabled_and_generation_params(monkeypatch) -> None:
     assert payload["stream"] is False
     # №49: дефолт кода — авто (0); при неизвестном контексте действует прежний
     # потолок v3.1.0 (legacy 35000) — поведение не изменилось.
-    assert settings.summary_num_predict == 0
+    assert settings.summarize_num_predict is None
     assert payload["options"]["num_predict"] == 35000
     assert payload["options"]["temperature"] == 0.1
     assert "keep_alive" not in payload  # решение №6: моделью управляет сервер
@@ -172,14 +173,14 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
     """Ollama-пейлоад прежний МИНУС keep_alive — байт-в-байт (решение №6).
 
     Ключи и их порядок ровно как в v2.0 (model, messages, stream,
-    num_predict, temperature), поле keep_alive снято; think при дефолтном
-    SUMMARY_THINK=true не отправляется.
+    num_predict, temperature), поле keep_alive снято; think при незаданном
+    флаге операции не отправляется.
     """
     settings = make_settings(monkeypatch)
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     expected = {
-        "model": settings.summary_model,
+        "model": settings.summarize_model,
         "messages": [
             {"role": "system", "content": PromptRegistry().summary_system},
             {"role": "user", "content": NOTE},
@@ -201,7 +202,7 @@ def test_think_false_payload_bytes_minus_keep_alive(monkeypatch) -> None:
     assert settings.summarize_think is False
     service.summarize(NOTE)
     expected = {
-        "model": settings.summary_model,
+        "model": settings.summarize_model,
         "messages": [
             {"role": "system", "content": PromptRegistry().summary_system},
             {"role": "user", "content": NOTE},
@@ -232,9 +233,9 @@ def test_system_prompt_taken_from_registry(tmp_path, monkeypatch) -> None:
 
 
 def test_think_absent_by_default(monkeypatch) -> None:
-    """SUMMARY_THINK=true (дефолт): поля think в запросе нет вовсе (§5.5)."""
+    """Флаг think не задан (дефолт операции): поля think в запросе нет (§5.5)."""
     settings = make_settings(monkeypatch)
-    assert settings.summary_think is True
+    assert settings.summarize_think is None
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     assert "think" not in last_payload(recorder)
@@ -494,7 +495,7 @@ def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
     assert "SIZE:" in messages[1]["content"]
     assert f"at least {expected_parts} part" in messages[1]["content"]
     # rest — как у summarize (та же модель и параметры, ARCH §4.7)
-    assert payload["model"] == settings.summary_model
+    assert payload["model"] == settings.merge_model
     assert payload["stream"] is False
     assert settings.merge_num_predict == 0  # №49: дефолт кода — авто
     assert payload["options"]["num_predict"] == 35000  # legacy-потолок слияния

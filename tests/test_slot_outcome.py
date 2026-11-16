@@ -96,7 +96,8 @@ def test_client_timeout_is_classified_as_timeout() -> None:
         raise httpx.ReadTimeout("timed out", request=request)
 
     client = LLMClient(
-        SlotSpec.for_summary(get_settings()), transport=httpx.MockTransport(handler)
+        SlotSpec.for_operation("summarize", get_settings())[0],
+        transport=httpx.MockTransport(handler),
     )
     try:
         client.chat("system", "user", num_predict=10)

@@ -125,7 +125,8 @@ def test_payload_small_num_predict_and_think_false(monkeypatch) -> None:
     payload = last_payload(recorder)
     assert payload["options"]["num_predict"] == CLASSIFIER_NUM_PREDICT
     assert payload["think"] is False
-    assert payload["model"] == settings.summary_model  # та же модель, что суммаризация
+    # LSBN-S-21: у операции classify своя модель (env CLASSIFY_MODEL).
+    assert payload["model"] == settings.classify_model
     # Фаза 11: температура — уровень клиента слота (0.1, как у суммаризации;
     # отдельная нулевая у классификатора осталась в v2.0).
     assert payload["options"]["temperature"] == 0.1

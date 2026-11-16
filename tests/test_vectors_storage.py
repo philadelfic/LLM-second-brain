@@ -12,10 +12,17 @@ import logging
 import pytest
 
 from app.config import get_settings
+from app.services.llm_client import SlotSpec
 from app.storage import vectors
 from app.storage.db import StorageError, init_db, session, transaction
 
 DDL_SQL = "SELECT sql FROM sqlite_master WHERE type='table' AND name='notes_vec'"
+
+
+def _embed_spec():
+    """The spec of the `embed` operation (LSBN-S-21): the vectorization model
+    and provider are the env of the operation, not of a slot group."""
+    return SlotSpec.for_operation("embed", get_settings())[0]
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, dim: int | None = None):
@@ -153,7 +160,7 @@ def test_meta_initialized_on_legacy_db_without_reindex(tmp_path, monkeypatch) ->
         assert vectors.count(conn) == 1  # вектора целы
         assert conn.execute(
             "SELECT value FROM meta WHERE key = 'embedding_model'"
-        ).fetchone()[0] == get_settings().embedding_model
+        ).fetchone()[0] == _embed_spec().model
 
 
 def test_provider_change_reindexes_same_model(tmp_path, monkeypatch) -> None:
@@ -197,7 +204,7 @@ def test_provider_zero_migration_without_meta_key(tmp_path, monkeypatch) -> None
         assert vectors.count(conn) == 1  # вектора целы — без реиндексации
         assert conn.execute(
             "SELECT value FROM meta WHERE key = 'embedding_provider'"
-        ).fetchone()[0] == get_settings().embedding_provider
+        ).fetchone()[0] == _embed_spec().provider
 
 
 def test_reindex_logs_from_to_for_all_three_fields(

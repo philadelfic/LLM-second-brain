@@ -5,16 +5,25 @@
 ключе, 401/403 — LLMAuthError с hint без ретрая, 429/5xx — transient-флаг
 (ретрай решает вызывающий), reasoning-поля отброшены, check() — все
 четыре исхода + модель не в /api/tags, параметры таймаутов.
+
+LSBN-S-21 (3.10.0): у клиента один источник конфигурации — операция.
+Фабрики слотов-групп (`for_summary`/`for_judge`/`for_embedding`) вырезаны
+из кода, поэтому каждый тест берёт спецификацию операции
+(`SlotSpec.for_operation`): адрес, модель и ключ — из env операции
+(`SUMMARIZE_*`, `JUDGE_*`, `EMBED_*`).
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from pathlib import Path
 
 import httpx
 import pytest
 
-from app.config import get_settings
+from app.config import Settings, get_settings
+from app.services import build_services
 from app.services.llm_client import (
     CHECK_AUTH_FAILED,
     CHECK_MODEL_MISSING,
@@ -22,7 +31,7 @@ from app.services.llm_client import (
     CHECK_UNREACHABLE,
     CONNECT_TIMEOUT_SEC_OLLAMA,
     CONNECT_TIMEOUT_SEC_OPENAI,
-    EMBEDDING_READ_TIMEOUT_SEC,
+    OPERATION_READ_TIMEOUT_SEC,
     TEMPERATURE,
     LLMClient,
     LLMError,
@@ -30,6 +39,7 @@ from app.services.llm_client import (
     LLMReasoningBudgetError,
     SlotSpec,
 )
+from app.services.operations import OPERATION_REGISTRY
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
 from app.services.splitter import count_tokens
 
@@ -48,6 +58,12 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
     settings = get_settings()
     get_settings.cache_clear()
     return settings
+
+
+def op_spec(operation: str, settings: Settings) -> SlotSpec:
+    """The spec of an operation (LSBN-S-21: the only source of a client)."""
+    spec, _sources = SlotSpec.for_operation(operation, settings)
+    return spec
 
 
 class Recorder:
@@ -137,10 +153,10 @@ class TestOllamaChatPayload:
         """Байт-в-байт: model, messages system+user, stream:false,
         num_predict, temperature; БЕЗ keep_alive и без think при флаге true."""
         settings = make_settings(
-            monkeypatch, SUMMARY_THINK="true", SUMMARY_NUM_PREDICT="777"
+            monkeypatch, SUMMARIZE_THINK="true", SUMMARIZE_NUM_PREDICT="777"
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok()]
+            op_spec("summarize", settings), [ollama_chat_ok()]
         )
         content = client.chat(SYSTEM, USER, num_predict=777)
         assert content == "Ответ модели."
@@ -161,10 +177,10 @@ class TestOllamaChatPayload:
         }
 
     def test_think_false_sends_explicit_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """SUMMARY_THINK=false → в теле явный «think»: false (как в v2.0)."""
-        settings = make_settings(monkeypatch, SUMMARY_THINK="false")
+        """SUMMARIZE_THINK=false → в теле явный «think»: false (как в v2.0)."""
+        settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok()]
+            op_spec("summarize", settings), [ollama_chat_ok()]
         )
         client.chat(SYSTEM, USER, num_predict=10)
         payload = last_payload(recorder)
@@ -174,7 +190,7 @@ class TestOllamaChatPayload:
     def test_judge_slot_think_false_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Слот judge: дефолт JUDGE_THINK=false → явный запрет рассуждений."""
         settings = make_settings(monkeypatch)
-        client, recorder = make_client(SlotSpec.for_judge(settings), [ollama_chat_ok()])
+        client, recorder = make_client(op_spec("judge", settings), [ollama_chat_ok()])
         client.chat(SYSTEM, USER, num_predict=256)
         assert last_payload(recorder)["think"] is False
 
@@ -182,15 +198,15 @@ class TestOllamaChatPayload:
         """think=bool в вызове переопределяет флаг слота (судья структуры:
         NAMESPACE_JUDGE_THINK поверх JUDGE_THINK)."""
         settings = make_settings(monkeypatch, JUDGE_THINK="true", JUDGE_NUM_PREDICT="4096")
-        client, recorder = make_client(SlotSpec.for_judge(settings), [ollama_chat_ok()])
+        client, recorder = make_client(op_spec("judge", settings), [ollama_chat_ok()])
         client.chat(SYSTEM, USER, num_predict=8, think=False)
         assert last_payload(recorder)["think"] is False
 
     def test_keep_alive_never_sent(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Решение №6: keep_alive не уходит никому (в v2.0 слался «15m»)."""
-        settings = make_settings(monkeypatch, SUMMARY_THINK="false")
+        settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok()]
+            op_spec("summarize", settings), [ollama_chat_ok()]
         )
         client.chat(SYSTEM, USER, num_predict=5, think=True)
         assert "keep_alive" not in last_payload(recorder)
@@ -202,9 +218,9 @@ class TestOllamaChatPayload:
 class TestOpenaiChatPayload:
     def make_openai_summary(self, monkeypatch: pytest.MonkeyPatch, key: str):
         settings = make_settings(
-            monkeypatch, SUMMARY_PROVIDER="openai", SUMMARY_API_KEY=key
+            monkeypatch, SUMMARIZE_PROVIDER="openai", SUMMARIZE_API_KEY=key
         )
-        return SlotSpec.for_summary(settings)
+        return op_spec("summarize", settings)
 
     def test_payload_exact_contract_with_bearer(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Байт-в-байт: max_tokens = num_predict, temperature, Bearer-заголовок;
@@ -243,7 +259,7 @@ class TestOpenaiChatPayload:
         settings = make_settings(
             monkeypatch, JUDGE_PROVIDER="openai", JUDGE_API_KEY="sk-judge"
         )
-        client, recorder = make_client(SlotSpec.for_judge(settings), [openai_chat_ok()])
+        client, recorder = make_client(op_spec("judge", settings), [openai_chat_ok()])
         client.chat(SYSTEM, USER, num_predict=256)
         assert recorder.requests[0].headers["Authorization"] == "Bearer sk-judge"
         assert last_payload(recorder)["max_tokens"] == 256
@@ -254,20 +270,20 @@ class TestOpenaiChatPayload:
 
 class TestAuthErrors:
     def test_401_empty_key_hint_and_no_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """401 с пустым ключом: LLMAuthError с hint «задай {SLOT}_API_KEY…»,
+        """401 с пустым ключом: LLMAuthError с hint «задай {OP}_API_KEY…»,
         одна попытка — ретрая нет."""
         settings = make_settings(
-            monkeypatch, SUMMARY_PROVIDER="openai", SUMMARY_API_KEY=""
+            monkeypatch, SUMMARIZE_PROVIDER="openai", SUMMARIZE_API_KEY=""
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(401, json={"error": "no key"})]
+            op_spec("summarize", settings), [httpx.Response(401, json={"error": "no key"})]
         )
         with pytest.raises(LLMAuthError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
         message = str(exc_info.value)
-        assert "провайдер openai слота summary" in message
+        assert "провайдер openai слота summarize" in message
         assert "(401)" in message
-        assert "SUMMARY_API_KEY" in message
+        assert "SUMMARIZE_API_KEY" in message
         assert "docker-compose" in message
         assert exc_info.value.transient is False
         assert exc_info.value.auth is True
@@ -280,7 +296,7 @@ class TestAuthErrors:
             monkeypatch, JUDGE_PROVIDER="openai", JUDGE_API_KEY="sk-wrong"
         )
         client, recorder = make_client(
-            SlotSpec.for_judge(settings), [httpx.Response(403, json={"error": "denied"})]
+            op_spec("judge", settings), [httpx.Response(403, json={"error": "denied"})]
         )
         with pytest.raises(LLMAuthError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -290,17 +306,17 @@ class TestAuthErrors:
         assert recorder.calls == 1
 
     def test_401_embedding_slot_hint_names_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Hint использует имя слота: EMBEDDING_API_KEY."""
+        """Hint использует имя слота: EMBED_API_KEY."""
         settings = make_settings(
-            monkeypatch, EMBEDDING_PROVIDER="openai", EMBEDDING_API_KEY=""
+            monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY=""
         )
         client, recorder = make_client(
-            SlotSpec.for_embedding(settings),
+            op_spec("embed", settings),
             [httpx.Response(401, json={"error": "no key"})],
         )
         with pytest.raises(LLMAuthError) as exc_info:
             client.embed(["текст"])
-        assert "EMBEDDING_API_KEY" in str(exc_info.value)
+        assert "EMBED_API_KEY" in str(exc_info.value)
         assert recorder.calls == 1
 
     def test_401_ollama_is_plain_error_without_key_hint(
@@ -311,9 +327,9 @@ class TestAuthErrors:
         AUTH (arch §6.1 «401/403 — ждать бессмысленно»; приёмка 13.10.2026,
         ветвь auth сценария 3).
         """
-        settings = make_settings(monkeypatch, SUMMARY_PROVIDER="ollama")
+        settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="ollama")
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(401, text="denied")]
+            op_spec("summarize", settings), [httpx.Response(401, text="denied")]
         )
         with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -332,7 +348,7 @@ class TestAuthErrors:
         """
         settings = make_settings(monkeypatch, JUDGE_PROVIDER="ollama")
         client, recorder = make_client(
-            SlotSpec.for_judge(settings), [httpx.Response(403, text="denied")]
+            op_spec("judge", settings), [httpx.Response(403, text="denied")]
         )
         with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -351,7 +367,7 @@ class TestTransientErrors:
         """429 (перегрузка) и 5xx — transient: сигнал для ретрая эмбеддера."""
         settings = make_settings(monkeypatch)
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(status, text="busy")]
+            op_spec("summarize", settings), [httpx.Response(status, text="busy")]
         )
         with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -364,7 +380,7 @@ class TestTransientErrors:
         """Прочие 4xx — не транзиент (ошибка запроса/конфига)."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(status, text="bad")]
+            op_spec("summarize", settings), [httpx.Response(status, text="bad")]
         )
         with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -377,7 +393,7 @@ class TestTransientErrors:
             httpx.ConnectError("connection refused"),
             httpx.ReadTimeout("timed out"),
         ):
-            client, recorder = make_client(SlotSpec.for_summary(settings), [exc])
+            client, recorder = make_client(op_spec("summarize", settings), [exc])
             with pytest.raises(LLMError) as exc_info:
                 client.chat(SYSTEM, USER, num_predict=10)
             assert exc_info.value.transient is True
@@ -389,7 +405,7 @@ class TestTransientErrors:
         и timeout, и transient — исход различается на границе клиента."""
         settings = make_settings(monkeypatch)
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [httpx.ReadTimeout("timed out")]
+            op_spec("summarize", settings), [httpx.ReadTimeout("timed out")]
         )
         with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -401,10 +417,10 @@ class TestTransientErrors:
     def test_openai_429_transient_no_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """429 у openai — транзиент (эмбеддер ретраит), ретрая в клиенте нет."""
         settings = make_settings(
-            monkeypatch, EMBEDDING_PROVIDER="openai", EMBEDDING_API_KEY="sk-e"
+            monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY="sk-e"
         )
         client, recorder = make_client(
-            SlotSpec.for_embedding(settings), [httpx.Response(429, json={})]
+            op_spec("embed", settings), [httpx.Response(429, json={})]
         )
         with pytest.raises(LLMError) as exc_info:
             client.embed(["текст"])
@@ -420,16 +436,16 @@ class TestChatParsing:
         """Поле `thinking` отбрасывается: читается только message.content."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok("**ДУБЛЬ**")]
+            op_spec("summarize", settings), [ollama_chat_ok("**ДУБЛЬ**")]
         )
         assert client.chat(SYSTEM, USER, num_predict=10) == "**ДУБЛЬ**"
 
     def test_openai_reasoning_fields_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """`reasoning_content`/`reasoning` игнорируются: читается только
         choices[0].message.content."""
-        settings = make_settings(monkeypatch, SUMMARY_PROVIDER="openai")
+        settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [openai_chat_ok("Итоговый ответ")]
+            op_spec("summarize", settings), [openai_chat_ok("Итоговый ответ")]
         )
         assert client.chat(SYSTEM, USER, num_predict=10) == "Итоговый ответ"
 
@@ -438,7 +454,7 @@ class TestChatParsing:
     ) -> None:
         """Ответ из одних рассуждений (content: null) — «съедено рассуждением»
         (LSBN-T-33): отдельный тип, не общий пустой ответ."""
-        settings = make_settings(monkeypatch, SUMMARY_PROVIDER="openai")
+        settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         body = {
             "choices": [
                 {
@@ -452,7 +468,7 @@ class TestChatParsing:
             ]
         }
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(200, json=body)]
+            op_spec("summarize", settings), [httpx.Response(200, json=body)]
         )
         with pytest.raises(LLMReasoningBudgetError, match="съеден рассуждением"):
             client.chat(SYSTEM, USER, num_predict=10)
@@ -465,7 +481,7 @@ class TestChatParsing:
         (LSBN-T-33, lsbdef-0008): рассуждение съело бюджет вывода."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok(content)]
+            op_spec("summarize", settings), [ollama_chat_ok(content)]
         )
         with pytest.raises(LLMReasoningBudgetError, match="съеден рассуждением"):
             client.chat(SYSTEM, USER, num_predict=10)
@@ -482,7 +498,7 @@ class TestChatParsing:
             "done": True,
         }
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(200, json=body)]
+            op_spec("summarize", settings), [httpx.Response(200, json=body)]
         )
         with pytest.raises(LLMError, match="пустой content") as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -495,7 +511,7 @@ class TestChatParsing:
         → исход TRUNCATED (задание ждёт внимания, не back-off)."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok("   ")]
+            op_spec("summarize", settings), [ollama_chat_ok("   ")]
         )
         with pytest.raises(LLMReasoningBudgetError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
@@ -507,14 +523,14 @@ class TestChatParsing:
     def test_content_stripped(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok("  ответ с пробелами  ")]
+            op_spec("summarize", settings), [ollama_chat_ok("  ответ с пробелами  ")]
         )
         assert client.chat(SYSTEM, USER, num_predict=10) == "ответ с пробелами"
 
     def test_openai_missing_choices_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        settings = make_settings(monkeypatch, SUMMARY_PROVIDER="openai")
+        settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(200, json={"object": "chat.completion"})]
+            op_spec("summarize", settings), [httpx.Response(200, json={"object": "chat.completion"})]
         )
         with pytest.raises(LLMError, match="пустой content"):
             client.chat(SYSTEM, USER, num_predict=10)
@@ -522,7 +538,7 @@ class TestChatParsing:
     def test_non_json_answer_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(200, text="не json")]
+            op_spec("summarize", settings), [httpx.Response(200, text="не json")]
         )
         with pytest.raises(LLMError, match="не-JSON"):
             client.chat(SYSTEM, USER, num_predict=10)
@@ -555,12 +571,12 @@ class TestSplitBudgets:
         (ответ + резерв рассуждения), а не только ответ."""
         settings = make_settings(
             monkeypatch,
-            SUMMARY_CONTEXT_TOKENS="32768",
-            SUMMARY_THINK="true",
-            SUMMARY_NUM_PREDICT="12000",
+            SUMMARIZE_CONTEXT_TOKENS="32768",
+            SUMMARIZE_THINK="true",
+            SUMMARIZE_NUM_PREDICT="12000",
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok()]
+            op_spec("summarize", settings), [ollama_chat_ok()]
         )
         result = client.chat_result(SYSTEM, USER)
         prompt = count_tokens(SYSTEM) + count_tokens(USER)
@@ -580,12 +596,12 @@ class TestSplitBudgets:
         """think=false: рассуждение не резервируется, sent = ответ."""
         settings = make_settings(
             monkeypatch,
-            SUMMARY_CONTEXT_TOKENS="32768",
-            SUMMARY_THINK="false",
-            SUMMARY_NUM_PREDICT="12000",
+            SUMMARIZE_CONTEXT_TOKENS="32768",
+            SUMMARIZE_THINK="false",
+            SUMMARIZE_NUM_PREDICT="12000",
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok()]
+            op_spec("summarize", settings), [ollama_chat_ok()]
         )
         client.chat_result(SYSTEM, USER)
         assert last_payload(recorder)["options"]["num_predict"] == 12000
@@ -593,10 +609,10 @@ class TestSplitBudgets:
     def test_unknown_context_degrades(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Контекст неизвестен: деградация — sent = ответ, reasoning = 0."""
         settings = make_settings(
-            monkeypatch, SUMMARY_THINK="true", SUMMARY_NUM_PREDICT="12000"
+            monkeypatch, SUMMARIZE_THINK="true", SUMMARIZE_NUM_PREDICT="12000"
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_ok()]
+            op_spec("summarize", settings), [ollama_chat_ok()]
         )
         result = client.chat_result(SYSTEM, USER)
         assert last_payload(recorder)["options"]["num_predict"] == 12000
@@ -610,13 +626,13 @@ class TestSplitBudgets:
         sent (до окна); в meta — escalated_from и бюджеты ВТОРОГО вызова."""
         settings = make_settings(
             monkeypatch,
-            SUMMARY_CONTEXT_TOKENS="32768",
-            SUMMARY_THINK="true",
-            SUMMARY_NUM_PREDICT="12000",
+            SUMMARIZE_CONTEXT_TOKENS="32768",
+            SUMMARIZE_THINK="true",
+            SUMMARIZE_NUM_PREDICT="12000",
             SLOT_REASONING_NUM_PREDICT="4000",
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings),
+            op_spec("summarize", settings),
             [ollama_chat_thinking_empty(), ollama_chat_ok("спасённый ответ")],
         )
         result = client.chat_result(SYSTEM, USER)
@@ -637,11 +653,11 @@ class TestSplitBudgets:
         наверх (задание ждёт внимания, не back-off)."""
         settings = make_settings(
             monkeypatch,
-            SUMMARY_CONTEXT_TOKENS="32768",
-            SUMMARY_THINK="true",
+            SUMMARIZE_CONTEXT_TOKENS="32768",
+            SUMMARIZE_THINK="true",
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_thinking_empty()]
+            op_spec("summarize", settings), [ollama_chat_thinking_empty()]
         )
         with pytest.raises(LLMReasoningBudgetError, match="съеден рассуждением"):
             client.chat_result(SYSTEM, USER)
@@ -652,9 +668,9 @@ class TestSplitBudgets:
     ) -> None:
         """Контекст неизвестен: деградация (reasoning=0) — ретрая нет, одна
         попытка, отказ «съедено рассуждением»."""
-        settings = make_settings(monkeypatch, SUMMARY_THINK="true")
+        settings = make_settings(monkeypatch, SUMMARIZE_THINK="true")
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [ollama_chat_thinking_empty()]
+            op_spec("summarize", settings), [ollama_chat_thinking_empty()]
         )
         with pytest.raises(LLMReasoningBudgetError, match="съеден рассуждением"):
             client.chat_result(SYSTEM, USER)
@@ -671,7 +687,7 @@ class TestEmbed:
         settings = make_settings(monkeypatch)
         vectors = [[0.1, 0.2], [0.3, 0.4]]
         client, recorder = make_client(
-            SlotSpec.for_embedding(settings),
+            op_spec("embed", settings),
             [httpx.Response(200, json={"embeddings": vectors})],
         )
         result = client.embed(["текст один", "текст два"])
@@ -690,7 +706,7 @@ class TestEmbed:
         """POST /v1/embeddings: model + input, Bearer; элементы ответа
         упорядочиваются по index (порядок результата = порядку входа)."""
         settings = make_settings(
-            monkeypatch, EMBEDDING_PROVIDER="openai", EMBEDDING_API_KEY="sk-e"
+            monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY="sk-e"
         )
         body = {
             "data": [
@@ -699,7 +715,7 @@ class TestEmbed:
             ]
         }
         client, recorder = make_client(
-            SlotSpec.for_embedding(settings), [httpx.Response(200, json=body)]
+            op_spec("embed", settings), [httpx.Response(200, json=body)]
         )
         result = client.embed(["а", "б"])
         assert result == [[0.1, 0.2], [0.3, 0.4]]
@@ -712,10 +728,10 @@ class TestEmbed:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         settings = make_settings(
-            monkeypatch, EMBEDDING_PROVIDER="openai", EMBEDDING_API_KEY=""
+            monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY=""
         )
         client, recorder = make_client(
-            SlotSpec.for_embedding(settings),
+            op_spec("embed", settings),
             [httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0]}]})],
         )
         client.embed(["текст"])
@@ -724,10 +740,10 @@ class TestEmbed:
     def test_openai_embed_item_without_embedding_rejected(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        settings = make_settings(monkeypatch, EMBEDDING_PROVIDER="openai")
+        settings = make_settings(monkeypatch, EMBED_PROVIDER="openai")
         body = {"data": [{"index": 0, "object": "embedding"}]}
         client, _ = make_client(
-            SlotSpec.for_embedding(settings), [httpx.Response(200, json=body)]
+            op_spec("embed", settings), [httpx.Response(200, json=body)]
         )
         with pytest.raises(LLMError, match="без embedding"):
             client.embed(["текст"])
@@ -735,14 +751,14 @@ class TestEmbed:
     def test_unexpected_embed_format_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_embedding(settings), [httpx.Response(200, json={"nope": True})]
+            op_spec("embed", settings), [httpx.Response(200, json={"nope": True})]
         )
         with pytest.raises(LLMError, match="неожиданный формат"):
             client.embed(["текст"])
 
     def test_embed_empty_input_valueerror(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch)
-        client, _ = make_client(SlotSpec.for_embedding(settings), [])
+        client, _ = make_client(op_spec("embed", settings), [])
         with pytest.raises(ValueError, match="пустой список"):
             client.embed([])
 
@@ -754,7 +770,7 @@ class TestCheck:
     def test_ollama_ok_when_model_listed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch, JUDGE_MODEL="lfm2.5:latest")
         client, recorder = make_client(
-            SlotSpec.for_judge(settings), [tags_body("lfm2.5:latest", "qwen3:32b")]
+            op_spec("judge", settings), [tags_body("lfm2.5:latest", "qwen3:32b")]
         )
         assert client.check() == CHECK_OK
         request = recorder.requests[0]
@@ -766,14 +782,14 @@ class TestCheck:
         """Модели слота нет в /api/tags → model_missing."""
         settings = make_settings(monkeypatch, JUDGE_MODEL="lfm2.5:latest")
         client, _ = make_client(
-            SlotSpec.for_judge(settings), [tags_body("qwen3:32b", "llama3:8b")]
+            op_spec("judge", settings), [tags_body("qwen3:32b", "llama3:8b")]
         )
         assert client.check() == CHECK_MODEL_MISSING
 
     def test_ollama_unreachable_on_transport_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch)
         client, recorder = make_client(
-            SlotSpec.for_summary(settings),
+            op_spec("summarize", settings),
             [httpx.ConnectError("connection refused")],
         )
         assert client.check() == CHECK_UNREACHABLE
@@ -786,26 +802,26 @@ class TestCheck:
         """5xx/404 — unreachable (WARN + деградация), не бросает."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(status, text="oops")]
+            op_spec("summarize", settings), [httpx.Response(status, text="oops")]
         )
         assert client.check() == CHECK_UNREACHABLE
 
     def test_ollama_non_json_unreachable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [httpx.Response(200, text="мусор")]
+            op_spec("summarize", settings), [httpx.Response(200, text="мусор")]
         )
         assert client.check() == CHECK_UNREACHABLE
 
     def test_openai_ok_and_get_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(
             monkeypatch,
-            SUMMARY_PROVIDER="openai",
-            SUMMARY_MODEL="text-embedding-3",
-            SUMMARY_API_KEY="sk-test",
+            SUMMARIZE_PROVIDER="openai",
+            SUMMARIZE_MODEL="text-embedding-3",
+            SUMMARIZE_API_KEY="sk-test",
         )
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [models_body("text-embedding-3", "gpt-x")]
+            op_spec("summarize", settings), [models_body("text-embedding-3", "gpt-x")]
         )
         assert client.check() == CHECK_OK
         assert recorder.requests[0].url.path == "/v1/models"
@@ -813,9 +829,9 @@ class TestCheck:
         assert recorder.calls == 1
 
     def test_openai_model_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        settings = make_settings(monkeypatch, SUMMARY_PROVIDER="openai")
+        settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         client, _ = make_client(
-            SlotSpec.for_summary(settings), [models_body("some-other-model")]
+            op_spec("summarize", settings), [models_body("some-other-model")]
         )
         assert client.check() == CHECK_MODEL_MISSING
 
@@ -823,16 +839,16 @@ class TestCheck:
         """401 у openai-check → auth_failed: фатальность решает main.py."""
         settings = make_settings(monkeypatch, JUDGE_PROVIDER="openai", JUDGE_API_KEY="sk-wrong")
         client, _ = make_client(
-            SlotSpec.for_judge(settings), [httpx.Response(401, json={"error": "bad key"})]
+            op_spec("judge", settings), [httpx.Response(401, json={"error": "bad key"})]
         )
         assert client.check() == CHECK_AUTH_FAILED
 
     def test_openai_check_empty_key_sends_no_bearer(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        settings = make_settings(monkeypatch, SUMMARY_PROVIDER="openai", SUMMARY_API_KEY="")
+        settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai", SUMMARIZE_API_KEY="")
         client, recorder = make_client(
-            SlotSpec.for_summary(settings), [models_body("test-summary-model")]
+            op_spec("summarize", settings), [models_body("test-summary-model")]
         )
         assert client.check() == CHECK_OK
         assert "Authorization" not in recorder.requests[0].headers
@@ -842,50 +858,67 @@ class TestCheck:
 
 
 class TestSlotsAndTimeouts:
-    def test_embedding_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_embed_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The spec of the `embed` operation: its own env, no think."""
         settings = make_settings(
-            monkeypatch, EMBEDDING_API_KEY="sk-e", EMBEDDING_PROVIDER="openai"
+            monkeypatch, EMBED_API_KEY="sk-e", EMBED_PROVIDER="openai"
         )
-        spec = SlotSpec.for_embedding(settings)
-        assert spec.name == "embedding"
+        spec = op_spec("embed", settings)
+        assert spec.name == "embed"
         assert spec.provider == "openai"
         assert spec.base_url == "http://127.0.0.1:1"
         assert spec.model == "qwen3-embedding:8b"
         assert spec.api_key == "sk-e"
-        assert spec.read_timeout == EMBEDDING_READ_TIMEOUT_SEC == 720.0
+        assert spec.read_timeout == OPERATION_READ_TIMEOUT_SEC == 900.0
         assert spec.think is None
 
-    def test_summary_spec_timeouts_and_think(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_summarize_spec_timeouts_and_think(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(
-            monkeypatch, SUMMARY_TIMEOUT_SEC="750", SUMMARY_THINK="true"
+            monkeypatch, SUMMARIZE_TIMEOUT_SEC="750", SUMMARIZE_THINK="true"
         )
-        spec = SlotSpec.for_summary(settings)
+        spec = op_spec("summarize", settings)
         assert spec.read_timeout == 750.0
         assert spec.think is True
 
     def test_judge_spec_timeouts_and_think(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = make_settings(monkeypatch, JUDGE_TIMEOUT_SEC="300")
-        spec = SlotSpec.for_judge(settings)
+        spec = op_spec("judge", settings)
         assert spec.read_timeout == 300.0
         assert spec.think is False  # дефолт JUDGE_THINK
 
+    def test_the_operation_env_is_the_only_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """LSBN-S-21 (3.10.0): у операции нет слота-группы — адрес и модель
+        берутся из env операции; групповое имя не читается вовсе."""
+        settings = make_settings(
+            monkeypatch,
+            SUMMARY_BASE_URL="http://legacy.test:9",
+            SUMMARY_MODEL="legacy-model",
+            SUMMARIZE_BASE_URL="http://op.test:9",
+            SUMMARIZE_MODEL="op-model",
+        )
+        spec = op_spec("summarize", settings)
+        assert spec.base_url == "http://op.test:9"
+        assert spec.model == "op-model"
+        assert "summary_base_url" not in type(settings).model_fields
+        assert "summary_model" not in type(settings).model_fields
+
     def test_connect_timeout_per_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """connect: ollama 2 с (LAN), openai 10 с (облако); read — per-slot."""
+        """connect: ollama 2 с (LAN), openai 10 с (облако); read — операции."""
         ollama_client, _ = make_client(
-            SlotSpec.for_summary(make_settings(monkeypatch)), []
+            op_spec("summarize", make_settings(monkeypatch)), []
         )
         assert ollama_client._client.timeout.connect == CONNECT_TIMEOUT_SEC_OLLAMA == 2.0
         openai_client, _ = make_client(
-            SlotSpec.for_summary(
-                make_settings(monkeypatch, SUMMARY_PROVIDER="openai")
+            op_spec("summarize",
+                make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
             ),
             [],
         )
         assert openai_client._client.timeout.connect == CONNECT_TIMEOUT_SEC_OPENAI == 10.0
-        assert ollama_client._client.timeout.read == 900.0  # SUMMARY_TIMEOUT_SEC дефолт (№49: было 60)
+        assert ollama_client._client.timeout.read == OPERATION_READ_TIMEOUT_SEC == 900.0
 
     def test_close_is_idempotent_enough(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        client, _ = make_client(SlotSpec.for_summary(make_settings(monkeypatch)), [])
+        client, _ = make_client(op_spec("summarize", make_settings(monkeypatch)), [])
         client.close()
         client.close()  # повторный close не падает
 
@@ -896,8 +929,8 @@ def test_options_carry_num_ctx_from_declared_context(monkeypatch) -> None:
     Без него сервер берёт свой дефолт (262 144 на ИИ-сервере), модель не влезает
     в видеопамять и генерация проседает в разы — живой случай 11.11.2026.
     """
-    settings = make_settings(monkeypatch, SUMMARY_CONTEXT_TOKENS="32768")
-    client, recorder = make_client(SlotSpec.for_summary(settings), [ollama_chat_ok()])
+    settings = make_settings(monkeypatch, SUMMARIZE_CONTEXT_TOKENS="32768")
+    client, recorder = make_client(op_spec("summarize", settings), [ollama_chat_ok()])
     client.chat(SYSTEM, USER, num_predict=100)
     options = last_payload(recorder)["options"]
     assert options["num_ctx"] == 32768
@@ -907,20 +940,74 @@ def test_options_carry_num_ctx_from_declared_context(monkeypatch) -> None:
 
 def test_no_num_ctx_when_context_unknown(monkeypatch) -> None:
     """Контекст не заявлен (0) — num_ctx не выдумываем, сервер решает сам."""
-    settings = make_settings(monkeypatch, SUMMARY_CONTEXT_TOKENS="0")
-    client, recorder = make_client(SlotSpec.for_summary(settings), [ollama_chat_ok()])
+    settings = make_settings(monkeypatch, SUMMARIZE_CONTEXT_TOKENS="0")
+    client, recorder = make_client(op_spec("summarize", settings), [ollama_chat_ok()])
     client.chat(SYSTEM, USER, num_predict=100)
     assert "num_ctx" not in last_payload(recorder)["options"]
 
 
-def test_no_output_limits_omits_options(monkeypatch) -> None:
-    """12.11.2026: слот с no_output_limits не отправляет ни options, ни num_ctx."""
+def test_no_output_limits_is_not_an_operation_env(monkeypatch) -> None:
+    """LSBN-S-21 (3.10.0): флаг `*_NO_OUTPUT_LIMITS` жил в слотах-группах — а
+    группы вырезаны: у операции такого env нет, и запрос несёт свои лимиты."""
     settings = make_settings(
-        monkeypatch, SUMMARY_NO_OUTPUT_LIMITS="true", SUMMARY_CONTEXT_TOKENS="65536"
+        monkeypatch, SUMMARIZE_NO_OUTPUT_LIMITS="true", SUMMARIZE_CONTEXT_TOKENS="65536"
     )
-    client, recorder = make_client(SlotSpec.for_summary(settings), [ollama_chat_ok()])
+    assert "summarize_no_output_limits" not in type(settings).model_fields
+    spec = op_spec("summarize", settings)
+    assert spec.no_output_limits is False
+    client, recorder = make_client(spec, [ollama_chat_ok()])
+    client.chat(SYSTEM, USER, num_predict=100)
+    payload = last_payload(recorder)
+    assert payload["options"]["num_predict"] > 0  # лимит ответа на месте
+    assert payload.get("options", {}).get("num_ctx") == 65536  # окно осталось
+    assert payload["stream"] is False
+
+
+def test_the_client_honours_the_flag_on_a_spec(monkeypatch) -> None:
+    """Сам клиент (не конфигурация) умеет снять лимиты: 12.11.2026 — облачные
+    модели ollama.com их не принимают. Спецификация собирается вручную."""
+    settings = make_settings(monkeypatch)
+    spec = op_spec("summarize", settings)
+    client, recorder = make_client(
+        replace(spec, no_output_limits=True),
+        [ollama_chat_ok()],
+    )
     client.chat(SYSTEM, USER, num_predict=100)
     payload = last_payload(recorder)
     assert "num_predict" not in payload  # лимита ответа нет
-    assert payload.get("options", {}).get("num_ctx") == 65536  # окно осталось
     assert payload["stream"] is False
+
+
+# --- сторож: слой групп вырезан из кода (LSBN-S-21) ------------------------
+
+
+def test_there_is_no_group_factory_or_client_in_the_code() -> None:
+    """Сторож П3: в `app/` нет ни одной фабрики и ни одного клиента слота-ГРУППЫ.
+
+    `for_summary` / `for_judge` / `for_embedding` / `llm_summary` / `llm_judge`
+    / `llm_embedding` — ноль вхождений в коде приложения.
+    """
+    app_root = Path(__file__).resolve().parents[1] / "app"
+    forbidden = (
+        "for_summary",
+        "for_judge",
+        "for_embedding",
+        "llm_summary",
+        "llm_judge",
+        "llm_embedding",
+    )
+    hits = []
+    for path in sorted(app_root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for name in forbidden:
+            if name in text:
+                hits.append(f"{path.relative_to(app_root)}: {name}")
+    assert hits == []
+
+
+def test_the_services_hold_the_client_of_every_operation(monkeypatch) -> None:
+    """`Services.operation_clients` заполнен для всех операций реестра."""
+    settings = make_settings(monkeypatch)
+    services = build_services(settings)
+    assert set(services.operation_clients) == set(OPERATION_REGISTRY) - {"decision"}
+    assert services.llm_decision is None  # the reserve slot is off by default
