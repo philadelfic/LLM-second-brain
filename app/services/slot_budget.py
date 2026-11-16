@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, NamedTuple
 
+from app.config import SLOT_MODEL_OPERATION
+
 if TYPE_CHECKING:  # annotation only - the module stays pure (no domain)
     from app.config import Settings
 
@@ -286,8 +288,53 @@ def slot_config_fingerprint(settings: Settings) -> str:
             slot's jobs (`attention_at=NULL, attempts=0`): a slot configuration change
             itself returns "hopeless" jobs to work.
 
+            LSBN-S-19 (3.10.0): the composition follows the mode - see
+            `fingerprint_fields`. In the `legacy` mode it is exactly as before.
+
     """
     return "|".join(
         str(getattr(settings, name, FINGERPRINT_DEFAULTS.get(name, "")))
-        for name in FINGERPRINT_FIELDS
+        for name in fingerprint_fields(settings)
     )
+
+
+# LSBN-S-19 (3.10.0): the composition of the fingerprint depends on the mode.
+# In the `legacy` mode the group values act (the middle layer of the chain) -
+# the composition is exactly as before (`FINGERPRINT_FIELDS`). In the
+# `operation` mode the slot layer is out of the chain: the group values of the
+# `summary` group do NOT act, so a change of an inert `SUMMARY_MODEL` must not
+# reset the attention of the jobs ("the cause went away" is a change of what
+# acts, not of what is written in the env).
+# The `judge` group stays in the composition: `JUDGE_*` is the env name of the
+# `judge` operation, so those values act in every mode. The global `SLOT_*`
+# knobs and the decision parameters stay too (they act in every mode).
+LEGACY_ONLY_FINGERPRINT_FIELDS: frozenset[str] = frozenset(
+    {
+        "summary_model",
+        "summary_provider",
+        "summary_model_type",
+        "summary_think",
+        "summary_num_predict",
+        "summary_context_tokens",
+        "summary_timeout_sec",
+    }
+)
+
+# The composition of the `operation` mode: the same order, without the values
+# that do not act there.
+OPERATION_FINGERPRINT_FIELDS: tuple[str, ...] = tuple(
+    name for name in FINGERPRINT_FIELDS if name not in LEGACY_ONLY_FINGERPRINT_FIELDS
+)
+
+
+def fingerprint_fields(settings: Settings) -> tuple[str, ...]:
+    """The composition of the fingerprint in THIS mode (LSBN-S-19).
+
+            `legacy` — the group values act: the full composition (as before).
+            `operation` — the group layer is out of the chain: the values that
+            do not act there are out of the composition.
+
+    """
+    if getattr(settings, "slot_model", None) == SLOT_MODEL_OPERATION:
+        return OPERATION_FINGERPRINT_FIELDS
+    return FINGERPRINT_FIELDS

@@ -490,11 +490,16 @@ def _resolve_operation_mode(
     values: dict[str, object] = {}
     for field in OPERATION_FIELDS:
         value = getattr(settings, _settings_field(operation, field), None)
-        if value is not None:
-            values[field] = value
-            sources[field] = "op"
-        else:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            # LSBN-S-19: an empty value is "not set" (the rule of the config
+            # validator). The group fields of the `judge` operation fall back
+            # to "" in the `operation` mode, and the source of an unset value
+            # must be `default` — not `op` (an empty model with the source
+            # `op` is a lie).
             sources[field] = "default"
+            continue
+        values[field] = value
+        sources[field] = "op"
     return values, sources
 
 
@@ -567,21 +572,39 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             without Bearer; the address lives in the journal (`slot_call`) and the job
             error event.
 
+            LSBN-S-19 (3.10.0): the block shows the EFFECTIVE value of the
+            operation, not the value of the slot group. In the `operation` mode
+            the group value does not act, so it is not shown: an operation
+            without its own model is visible as an empty model with the source
+            `default` ("not configured"). The `legacy` mode is byte-for-byte as
+            before (the group value is the effective one there).
+
     """
     block: dict[str, dict[str, object]] = {}
     for operation in OPERATIONS:
-        _values, sources = resolve_operation(operation, settings)
-        entry: dict[str, object] = {
-            "model": str(
+        values, sources = resolve_operation(operation, settings)
+        if operation_mode(settings):
+            # The slot layer is out of the chain: the value of the operation
+            # is the value that acts. An unset model is "" (with the source
+            # `default`) — the group model must not be shown here.
+            model = str(values.get("model") or "")
+            provider = str(values.get("provider") or DEFAULT_PROVIDER)
+        else:
+            model = str(
                 getattr(settings, _settings_field(operation, "model"), None)
-                or getattr(settings, _slot_settings_field(OPERATIONS[operation], "model"))
-            ),
-            "provider": str(
+                or getattr(
+                    settings, _slot_settings_field(OPERATIONS[operation], "model")
+                )
+            )
+            provider = str(
                 getattr(settings, _settings_field(operation, "provider"), None)
                 or getattr(
                     settings, _slot_settings_field(OPERATIONS[operation], "provider")
                 )
-            ),
+            )
+        entry: dict[str, object] = {
+            "model": model,
+            "provider": provider,
             "source": sources["model"],
         }
         entry.update(_operation_budgets(operation, settings))
@@ -683,6 +706,58 @@ def legacy_slot_env_plan(settings: "Settings") -> list[tuple[str, tuple[str, ...
     return plan
 
 
+# The slot-group flags that have NO per-operation equivalent (LSBN-S-19): in the
+# `operation` mode the slot layer is out of the chain, so the flag does not act
+# — and there is nothing to replace it with (the operation env has no
+# NO_OUTPUT_LIMITS field; the env surface of the release is fixed).
+NO_OUTPUT_LIMITS_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "SUMMARY_NO_OUTPUT_LIMITS",
+        "summary_no_output_limits",
+        LEGACY_SLOT_GROUP_OPERATIONS["summary"],
+    ),
+    (
+        "JUDGE_NO_OUTPUT_LIMITS",
+        "judge_no_output_limits",
+        ("judge", "structure_judge"),
+    ),
+)
+
+
+def no_output_limits_warnings(settings: "Settings") -> list[tuple[str, str]]:
+    """The WARN about a `*_NO_OUTPUT_LIMITS` flag in the `operation` mode.
+
+            LSBN-S-19 (3.10.0): the flag belongs to the slot layer. In the
+            `operation` mode the layer is out of the chain, so the flag is
+            IGNORED — and there is no per-operation equivalent (the operation
+            env has no NO_OUTPUT_LIMITS field), so the operator cannot replace
+            it. The warning is NOT fatal: the service starts, but the operator
+            sees that the output limits stay in force.
+
+            The `legacy` mode is SILENT (the flag acts there).
+
+    """
+    if not operation_mode(settings):
+        return []
+    warnings: list[tuple[str, str]] = []
+    for name, field, operations in NO_OUTPUT_LIMITS_FLAGS:
+        if not bool(getattr(settings, field, False)):
+            continue
+        warnings.append(
+            (
+                "no_output_limits_not_applicable",
+                f"{name} does not act in the `operation` mode "
+                "(SLOT_MODEL=operation) - the slot layer is out of the chain, "
+                "so the flag is ignored; there is no per-operation equivalent "
+                "(the operation env has no NO_OUTPUT_LIMITS field), so the "
+                "output limits stay in force for: "
+                + ", ".join(operations)
+                + ".",
+            )
+        )
+    return warnings
+
+
 def legacy_slot_env_warnings(settings: "Settings") -> list[tuple[str, str]]:
     """The WARN about a legacy slot-group env in the `operation` mode.
 
@@ -706,7 +781,7 @@ def legacy_slot_env_warnings(settings: "Settings") -> list[tuple[str, str]]:
                 "mode (SLOT_MODEL=operation) - the slot layer is out of the "
                 "chain; use the operation env names instead: "
                 + ", ".join(equivalents)
-                + ". The old group names are removed in 3.10.0.",
+                + ". In the `legacy` mode the old group names stay in force.",
             )
         )
     return warnings

@@ -302,3 +302,54 @@ def test_fingerprint_has_no_secrets(tmp_path, monkeypatch) -> None:
     fingerprint = slot_config_fingerprint(settings)
     assert "sk-secret" not in fingerprint
     assert not [name for name in FINGERPRINT_FIELDS if name.endswith("api_key")]
+
+
+# --- the composition of the `operation` mode (LSBN-S-19, fix cycle 1) -------
+
+
+def test_the_fingerprint_composition_follows_the_mode(tmp_path, monkeypatch) -> None:
+    """В режиме `operation` в отпечатке только то, что реально действует.
+
+    Смена НЕДЕЙСТВУЮЩЕГО `SUMMARY_MODEL` (слой слотов вне цепочки) не должна
+    сбрасывать внимание заданий — «причиной ушла» считается смена того, что
+    действует.
+    """
+    from app.services.slot_budget import (
+        OPERATION_FINGERPRINT_FIELDS,
+        fingerprint_fields,
+    )
+
+    operation = _settings(tmp_path, monkeypatch, SLOT_MODEL="operation")
+    legacy = _settings(tmp_path, monkeypatch, SLOT_MODEL="legacy")
+    # Состав по режиму.
+    assert fingerprint_fields(operation) == OPERATION_FINGERPRINT_FIELDS
+    assert fingerprint_fields(legacy) == FINGERPRINT_FIELDS
+    # Недействующие групповые поля вне состава; действующие — внутри.
+    assert "summary_model" not in OPERATION_FINGERPRINT_FIELDS
+    assert "judge_model" in OPERATION_FINGERPRINT_FIELDS  # JUDGE_* — это операция
+    assert "summarize_model" in OPERATION_FINGERPRINT_FIELDS
+    assert "slot_max_output_tokens" in OPERATION_FINGERPRINT_FIELDS
+    # Смена недействующего значения отпечатка НЕ меняет.
+    inert = _settings(
+        tmp_path, monkeypatch, SLOT_MODEL="operation", SUMMARY_MODEL="other-model"
+    )
+    assert slot_config_fingerprint(inert) == slot_config_fingerprint(operation)
+    # Смена действующего (операции) — меняет.
+    active = _settings(
+        tmp_path, monkeypatch, SLOT_MODEL="operation", MERGE_MODEL="merge-x"
+    )
+    assert slot_config_fingerprint(active) != slot_config_fingerprint(operation)
+
+
+def test_the_legacy_fingerprint_is_unchanged(tmp_path, monkeypatch) -> None:
+    """В режиме `legacy` состав отпечатка — байт в байт как было."""
+    from app.services.slot_budget import fingerprint_fields
+
+    legacy = _settings(tmp_path, monkeypatch)
+    assert fingerprint_fields(legacy) == FINGERPRINT_FIELDS
+    base = slot_config_fingerprint(legacy)
+    changed = slot_config_fingerprint(
+        _settings(tmp_path, monkeypatch, SUMMARY_MODEL="other-model")
+    )
+    assert changed != base  # в legacy групповое значение действует
+

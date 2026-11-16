@@ -42,7 +42,11 @@ from app.services.llm_client import (
 )
 from app.services.operations import (
     OPERATIONS,
+    OPERATION_REGISTRY,
     legacy_slot_env_warnings,
+    no_output_limits_warnings,
+    operation_enabled,
+    operation_mode,
     unknown_operation_warnings,
 )
 from app.services.backup import BackupService
@@ -68,14 +72,24 @@ from app.transport.rest import build_rest_router
 OPEN_PATHS = frozenset({"/health"})
 
 
-def _startup_slots(services: Services) -> list[tuple[str, LLMClient, object]]:
-    """The three LLM slots of the startup check: (name, client, service).
+def _startup_slots(
+    services: Services, settings: Settings
+) -> list[tuple[str, LLMClient, object]]:
+    """The LLM slots of the startup check: (name, client, service).
 
     The service carries `last_attempt_ok` (/health): the check result
     initializes it before the first real call. Test DI builds without slot
     clients (llm_* = None, services replaced by fakes) are skipped: for fakes
     the startup check is a stubbed ok (brief §3).
+
+    LSBN-S-19 (3.10.0): the `operation` mode walks the OPERATIONS (their own
+    clients, `SlotSpec.for_operation`) — the group addresses and models do not
+    act in that mode, so the group clients are not checked there. The
+    `legacy` mode is exactly as before (the three group clients, the same
+    order and the same set).
     """
+    if operation_mode(settings):
+        return _operation_startup_slots(services, settings) + _decision_slot(services)
     return [
         (slot, client, service)
         for slot, client, service in (
@@ -85,6 +99,72 @@ def _startup_slots(services: Services) -> list[tuple[str, LLMClient, object]]:
         )
         if client is not None
     ] + _decision_slot(services)
+
+
+# The PRIMARY operation of a slot group: its check initializes the health
+# flag of the group (`last_attempt_ok`). The other operations of the group
+# are checked, but the flag is not touched — the flag is about the service,
+# not about every operation of it.
+_OPERATION_PRIMARY: dict[str, str] = {
+    "summary": "summarize",
+    "judge": "judge",
+    "embedding": "embed",
+}
+
+
+def _operation_in_use(operation: str, spec: SlotSpec, settings: Settings) -> bool:
+    """Whether the operation is a part of the contour: on AND with an address.
+
+    LSBN-S-19 (fix cycle 2): an operation that the operator switched off
+    (`<OP>_ENABLED`) or that has no address (`<OP>_BASE_URL` is not set) is
+    not used by the contour. The startup check does not touch it, and the
+    configuration warnings do not speak about it either — only a noise WARN
+    about an operation nobody calls.
+
+    """
+    if not operation_enabled(operation, settings):
+        return False
+    return bool(spec.base_url.strip())
+
+
+def _operation_startup_slots(
+    services: Services, settings: Settings
+) -> list[tuple[str, LLMClient, object]]:
+    """The startup check of the `operation` mode: one entry per operation.
+
+    LSBN-S-19 (3.10.0): the operations of the registry are checked with their
+    OWN clients (built by `SlotSpec.for_operation` — the operation env and
+    the operation address). The `decision` operation is not here: the
+    decision slot is a separate slot with its own client and its own check
+    (`check_decision`) — see `_decision_slot`.
+
+    An operation that is NOT in use is not checked (LSBN-S-19, fix cycle 2):
+    the operator switched it off, or it has no address — the effective
+    address of the operation is empty, so a check would only produce a noise
+    WARN ("unreachable") about an operation that the contour does not use.
+    A skipped operation produces no warning at all: neither the "check failed"
+    WARN nor the slot configuration warning.
+    """
+    slots: list[tuple[str, LLMClient, object]] = []
+    health_services = {
+        "summary": services.summary,
+        "judge": services.judge,
+        "embedding": services.embedding,
+    }
+    for operation in OPERATION_REGISTRY:
+        if operation == "decision":
+            continue
+        client = services.operation_clients.get(operation)
+        if client is None:
+            continue
+        if not _operation_in_use(operation, client.spec, settings):
+            continue
+        group = OPERATIONS.get(operation)
+        service: object | None = None
+        if group is not None and _OPERATION_PRIMARY.get(group) == operation:
+            service = health_services.get(group)
+        slots.append((operation, client, service))
+    return slots
 
 
 def _decision_slot(services: Services) -> list[tuple[str, LLMClient, DecisionService]]:
@@ -184,10 +264,18 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
     (`SUMMARY_MODEL`, `EMBEDDING_MODEL`, ...) in the `operation` mode — such a
     name does not act there, so the startup names the equivalent operation env
     names. Not fatal; the `legacy` mode is silent.
+
+    LSBN-S-19 (fix cycle 2): in the `operation` mode an operation that is
+    NOT in use (switched off, or without an address) is silent here too — a
+    warning about an operation the contour does not call is noise.
     """
     for operation in OPERATIONS:
         spec, sources = SlotSpec.for_operation(operation, settings)
         if "op" not in sources.values():
+            continue
+        if operation_mode(settings) and not _operation_in_use(
+            operation, spec, settings
+        ):
             continue
         for code, text in LLMClient.slot_config_warnings(spec):
             _log_operation_config_warning(
@@ -219,6 +307,19 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
             extra={
                 "event": "legacy_slot_env_warning",
                 "code": "legacy_slot_env",
+                "text": text,
+            },
+        )
+    # LSBN-S-19: a `*_NO_OUTPUT_LIMITS` flag of the slot layer does not act in
+    # the `operation` mode — and there is no per-operation equivalent, so the
+    # operator has to know that the flag is ignored. The `legacy` mode is
+    # silent (the flag acts there).
+    for _code, text in no_output_limits_warnings(settings):
+        logger.warning(
+            text,
+            extra={
+                "event": "operation_flag_warning",
+                "code": _code,
                 "text": text,
             },
         )
@@ -313,7 +414,7 @@ async def _provider_startup_check(
     logger = logging.getLogger("app")
     if settings is None:
         settings = get_settings()
-    slots = _startup_slots(services)
+    slots = _startup_slots(services, settings)
     if not slots:
         # A DI build without slot clients (fakes instead of services): the
         # check is a stubbed ok (brief §3), the service starts with no network
@@ -350,7 +451,11 @@ async def _provider_startup_check(
             "api_key": bool(client.spec.api_key.strip()),
         }
         if outcome == CHECK_OK:
-            service.last_attempt_ok = True
+            if service is not None:
+                # LSBN-S-19: in the `operation` mode only the primary
+                # operation of a group carries the health flag; the other
+                # operations are checked, but the flag is the service's.
+                service.last_attempt_ok = True
             logger.info("стартовая проверка LLM-слота пройдена", extra=extra)
         elif outcome == CHECK_AUTH_FAILED:
             logger.error(
@@ -379,8 +484,9 @@ async def _provider_startup_check(
         # continues (only auth_failed is fatal, see above); they are written
         # for unreachable/model_missing too — they are about configuration, not
         # the network. The embedding slot has no output budget and no
-        # *_CONTEXT_TOKENS; decision has neither (LSBN-F-12).
-        if slot == "embedding":
+        # *_CONTEXT_TOKENS; decision has neither (LSBN-F-12). LSBN-S-19: in the
+        # `operation` mode the embedding operation is `embed`.
+        if slot in ("embedding", "embed"):
             continue
         warnings = LLMClient.slot_config_warnings(client.spec)
         if warnings:
