@@ -129,12 +129,17 @@ are global settings: they act in every mode and never warn.
 
 - Example: `SUMMARY_MODEL` → `SUMMARIZE_MODEL` / `TITLE_MODEL` /
   `MERGE_MODEL` / `SPLIT_MODEL` / `CLASSIFY_MODEL` / `DESCRIBE_MODEL`.
-- **The old group names are removed in 3.10.0.** Until then they are in
-  force in the `legacy` mode.
+- **The old group names do not act in the `operation` mode** (since v3.9.0);
+  in the `legacy` mode they stay in force until the flag is switched. The
+  release that removes them entirely is a separate one.
 - The required values (`SUMMARY_MODEL`, `SUMMARY_BASE_URL`, `JUDGE_MODEL`,
   `JUDGE_BASE_URL`, `EMBEDDING_BASE_URL`) are required by the validator in
-  every mode — in the `operation` mode they do not act, so set the operation
-  names as well.
+  the `legacy` mode. Since v3.10.0 they are **not required** in the
+  `operation` mode: the layer is out of the chain there, so a contour that
+  stands entirely on the operation names starts without them (they do not act).
+- `SUMMARY_NO_OUTPUT_LIMITS` and `JUDGE_NO_OUTPUT_LIMITS` are flags of the
+  slot layer: in the `operation` mode they **do not act** and there is no
+  per-operation equivalent — the startup warns about every such flag.
 - The global `SLOT_*` knobs (`SLOT_PAUSE_AFTER`, `SLOT_PAUSE_SEC`,
   `SLOT_PROMPT_RESERVE_TOKENS`, `SLOT_MAX_OUTPUT_TOKENS`, ...) are **not**
   old names: they are the safeguards and the base of the per-operation
@@ -197,9 +202,11 @@ code defect; give such operations a larger budget or a generation model.
 | `JUDGE_MODEL` | dedup judge model |
 | `MCP_AUTH_TOKEN` | Bearer token for all endpoints except `/health` |
 
-The slot values above are required in every mode; in the `operation` mode they
-do not act — the operation env names (`SUMMARIZE_MODEL`, ...) take their place
-(«Migration of the env names» above).
+`MCP_AUTH_TOKEN` is required in every mode. The five slot values above are
+required in the `legacy` mode; since v3.10.0 they are **not required** in the
+`operation` mode — there they do not act either, and the operation env names
+(`SUMMARIZE_MODEL`, ...) take their place («Migration of the env names»
+above).
 
 ### Providers & keys
 
