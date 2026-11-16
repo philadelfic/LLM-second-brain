@@ -1076,7 +1076,10 @@ class Settings(BaseSettings):
             context_tokens = getattr(self, f"{prefix}_context_tokens")
             if context_tokens is not None:
                 need_low(f"{prefix}_context_tokens", context_tokens, 0)
-                if self.slot_prompt_reserve_tokens >= context_tokens:
+                # LSBN-S-21 (3.10.0): a context of 0 means "unknown" (the
+                # degradation of the auto-budget) — the reserve is not compared
+                # with it (the same rule as the group check above).
+                if context_tokens > 0 and self.slot_prompt_reserve_tokens >= context_tokens:
                     errors.append(
                         f"  - slot_prompt_reserve_tokens: запас "
                         f"{self.slot_prompt_reserve_tokens} не меньше контекста "
