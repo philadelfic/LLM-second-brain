@@ -53,6 +53,18 @@ def test_reserve_above_context_fatal(monkeypatch) -> None:
         )
 
 
+def test_a_context_of_zero_of_an_operation_starts(monkeypatch) -> None:
+    """Контекст 0 у операции — «неизвестен», старт проходит (LSBN-S-21).
+
+    Регресс к фиксу 0879932: явный 0 в env операции (`MERGE_CONTEXT_TOKENS=0`)
+    — законное значение («контекст неизвестен», деградация авто-бюджета). Он
+    не должен убивать старт сравнением запаса с нулём.
+    """
+    monkeypatch.delenv("DB_PATH", raising=False)
+    settings = load(monkeypatch, MERGE_CONTEXT_TOKENS="0")
+    assert settings.merge_context_tokens == 0
+
+
 def test_thinking_judge_without_budget_is_fatal(monkeypatch) -> None:
     """Думающий судья с авто-бюджетом и неизвестным контекстом — фатальный старт.
 

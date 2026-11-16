@@ -46,7 +46,6 @@ from app.services.operations import (
     OPERATION_REGISTRY,
     SLOT_MODEL_OPERATION,
     operation_enabled,
-    operation_mode,
     unknown_operation_warnings,
 )
 from app.services.backup import BackupService
@@ -293,9 +292,7 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
         spec, sources = SlotSpec.for_operation(operation, settings)
         if "op" not in sources.values():
             continue
-        if operation_mode(settings) and not _operation_in_use(
-            operation, spec, settings
-        ):
+        if not _operation_in_use(operation, spec, settings):
             continue
         for code, text in LLMClient.slot_config_warnings(spec):
             _log_operation_config_warning(

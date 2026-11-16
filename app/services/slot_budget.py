@@ -179,13 +179,6 @@ def resolve_budgets(
 # case showed the price of their absence - slots on the
 # `JUDGE_THINK=false` + small budget bypass never unfroze pairs after a reasoning change.
 FINGERPRINT_FIELDS: tuple[str, ...] = (
-    "summary_model",
-    "summary_provider",
-    "summary_model_type",
-    "summary_think",
-    "summary_num_predict",
-    "summary_context_tokens",
-    "summary_timeout_sec",
     "slot_max_output_tokens",
     "slot_prompt_reserve_tokens",
     # LSBN-T-33: the reasoning budget (the global slot level) - changing it
@@ -309,26 +302,14 @@ def slot_config_fingerprint(settings: Settings) -> str:
 # `summary` group do NOT act, so a change of an inert `SUMMARY_MODEL` must not
 # reset the attention of the jobs ("the cause went away" is a change of what
 # acts, not of what is written in the env).
-# The `judge` group stays in the composition: `JUDGE_*` is the env name of the
-# `judge` operation, so those values act in every mode. The global `SLOT_*`
-# knobs and the decision parameters stay too (they act in every mode).
-LEGACY_ONLY_FINGERPRINT_FIELDS: frozenset[str] = frozenset(
-    {
-        "summary_model",
-        "summary_provider",
-        "summary_model_type",
-        "summary_think",
-        "summary_num_predict",
-        "summary_context_tokens",
-        "summary_timeout_sec",
-    }
-)
-
-# The composition of the `operation` mode: the same order, without the values
-# that do not act there.
-OPERATION_FINGERPRINT_FIELDS: tuple[str, ...] = tuple(
-    name for name in FINGERPRINT_FIELDS if name not in LEGACY_ONLY_FINGERPRINT_FIELDS
-)
+# LSBN-S-21 (3.10.0): the group values are GONE with the group layer — the
+# composition of the only mode is the whole list below (the same fields in the
+# same order as the `operation` mode of 3.9.0 had: the behaviour of the
+# fingerprint does not change).
+# The `judge` values stay in the composition: `JUDGE_*` is the env name of the
+# `judge` operation, so those values act. The global `SLOT_*` knobs and the
+# decision parameters stay too (they act as well).
+OPERATION_FINGERPRINT_FIELDS: tuple[str, ...] = FINGERPRINT_FIELDS
 
 
 def fingerprint_fields(settings: Settings) -> tuple[str, ...]:
@@ -336,9 +317,7 @@ def fingerprint_fields(settings: Settings) -> tuple[str, ...]:
 
             LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is
             one mode (`operation`), where the group layer is out of the chain:
-            the values that do not act are out of the composition. The
-            behaviour of the `operation` mode of 3.9.0 is kept as is (the
-            composition is rewritten for the one mode in the step S-19d7).
+            the values that do not act are out of the composition.
 
     """
     return OPERATION_FINGERPRINT_FIELDS

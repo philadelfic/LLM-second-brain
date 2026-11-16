@@ -565,8 +565,8 @@ def _forward_slots(conn: sqlite3.Connection) -> dict:
         unknown.append(int(row["id"]))
     migrated = 0
     moved_ids: list[int] = []
-    for (legacy_slot, kind), operation in SLOT_MIGRATION_MAP.items():
-        if operation == legacy_slot:
+    for (old_slot, kind), operation in SLOT_MIGRATION_MAP.items():
+        if operation == old_slot:
             # The identity mapping ('judge','dedup' -> 'judge'): the rows
             # already carry the operation name — there is nothing to move.
             continue
@@ -576,12 +576,12 @@ def _forward_slots(conn: sqlite3.Connection) -> dict:
             int(row["id"])
             for row in conn.execute(
                 "SELECT id FROM worker_jobs WHERE slot = ? AND kind = ?",
-                (legacy_slot, kind),
+                (old_slot, kind),
             ).fetchall()
         ]
         cursor = conn.execute(
             "UPDATE worker_jobs SET slot = ? WHERE slot = ? AND kind = ?",
-            (operation, legacy_slot, kind),
+            (operation, old_slot, kind),
         )
         migrated += int(cursor.rowcount or 0)
         moved_ids.extend(ids)
@@ -616,11 +616,11 @@ def _restore_slot_row(conn: sqlite3.Connection, job_id: int) -> int:
     ).fetchone()
     if row is None:
         return 0
-    legacy_slot = SLOT_MIGRATION_REVERSE.get(row["kind"])
+    old_slot = SLOT_MIGRATION_REVERSE.get(row["kind"])
     operation = _OPERATION_BY_KIND.get(row["kind"])
-    if legacy_slot is None or operation is None:
+    if old_slot is None or operation is None:
         return 0
-    if legacy_slot == operation:
+    if old_slot == operation:
         return 0  # the identity mapping — nothing to restore
     if row["slot"] != operation:
         return 0  # the row does not carry the operation name
@@ -628,7 +628,7 @@ def _restore_slot_row(conn: sqlite3.Connection, job_id: int) -> int:
         return 0  # a frozen row is not touched
     cursor = conn.execute(
         "UPDATE worker_jobs SET slot = ? WHERE id = ? AND attention_at IS NULL",
-        (legacy_slot, job_id),
+        (old_slot, job_id),
     )
     return int(cursor.rowcount or 0)
 
@@ -1532,13 +1532,13 @@ class BackgroundWorker:
             self._ensure_job_table()
             with session(self._settings) as conn:
                 total = 0
-                for (legacy_slot, kind), operation in SLOT_MIGRATION_MAP.items():
-                    if operation == legacy_slot:
+                for (old_slot, kind), operation in SLOT_MIGRATION_MAP.items():
+                    if operation == old_slot:
                         continue  # the identity pair — nothing to move
                     row = conn.execute(
                         "SELECT COUNT(*) AS c FROM worker_jobs "
                         "WHERE slot = ? AND kind = ?",
-                        (legacy_slot, kind),
+                        (old_slot, kind),
                     ).fetchone()
                     total += int(row["c"])
             return total

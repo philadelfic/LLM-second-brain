@@ -1747,12 +1747,9 @@ def _effective_embedding_values(settings: Settings) -> tuple[str, str]:
             layer at import time (app.services imports app.storage - a cycle).
     """
     from app.services.llm_client import SlotSpec  # local, no import cycle
-    from app.services.operations import operation_mode
 
-    if operation_mode(settings):
-        spec, _sources = SlotSpec.for_operation("embed", settings)
-        return spec.model, spec.provider
-    return settings.embedding_model, settings.embedding_provider
+    spec, _sources = SlotSpec.for_operation("embed", settings)
+    return spec.model, spec.provider
 
 
 def _sync_embedding_meta(conn: sqlite3.Connection, settings: Settings) -> None:
