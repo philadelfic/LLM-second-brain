@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.config import Settings
 from app.services.backup import BackupService
@@ -124,6 +124,12 @@ class Services:
     llm_embedding: LLMClient | None = None  # embedding slot client (Phase 11, decision #5)
     llm_summary: LLMClient | None = None  # summary slot client (summarize/merge/classify/describe)
     llm_judge: LLMClient | None = None  # judge slot client (dedup + structure judge)
+    # LSBN-S-19 (3.10.0): the clients of the OPERATIONS (the registry of the
+    # release 3.9.0) — the startup check of the `operation` mode walks them
+    # (the group clients above do not act in that mode). Empty in the legacy
+    # mode and in the test DI builds without clients (the startup check of
+    # such a build is a stub, brief §3).
+    operation_clients: dict[str, LLMClient] = field(default_factory=dict)
     # LSBN-F-12 (3.2.0): the decision slot — client (/v1/systemone) and decision service.
     # The pair is built ONLY when settings.decision_enabled is on (symmetric with the area
     # flags): a disabled slot is None, consumers fall back to the generative path.
@@ -259,6 +265,9 @@ def build_services(
         llm_embedding=llm_embedding,
         llm_summary=llm_summary,
         llm_judge=llm_judge,
+        # LSBN-S-19: the startup check of the `operation` mode walks the
+        # clients of the operations (their own env, their own address).
+        operation_clients=operation_clients,
         llm_decision=llm_decision,
         decision=decision,
         # 3.0.0 substrate: skills area service (lsb-0007-01); embedding — shared
