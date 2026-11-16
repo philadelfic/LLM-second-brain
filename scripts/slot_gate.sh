@@ -87,6 +87,17 @@
 #                    (`SUMMARIZE_BASE_URL`, `TITLE_BASE_URL`, `MERGE_BASE_URL`,
 #                    `EMBED_BASE_URL`, ...) is read FIRST — the `operation` mode
 #                    does not read the slot-group env at all.
+#   SLOT_MODEL   the mode of the slot layer of the CONTOUR (`legacy`|`operation`):
+#                    `legacy` — the address of a slot is the env of its GROUP
+#                    (`SUMMARY_BASE_URL`), the env of the operation is read
+#                    first (the chain of that mode: "operation -> group");
+#                    `operation` — the address of a slot is the env of its
+#                    OPERATION (`SUMMARIZE_BASE_URL`); the env of the group
+#                    does not act there, and a leftover group value must not
+#                    send the gate to an address the contour does not use.
+#                    The flag is read from the environment, then from the env
+#                    file, then from the running container; a contour that says
+#                    nothing — the `legacy` default (the historical behaviour).
 #   SLOT_GATE_IPTABLES  (iptables only) iptables binary (default: iptables) — a stub
 #                    may be used to rehearse the logic without touching a real
 #                    firewall
@@ -122,6 +133,23 @@ declare -A SLOT_KEY=(
     [decision]=DECISION_BASE_URL
 )
 
+# The mode of the slot layer of the CONTOUR (`SLOT_MODEL`). It is read ONCE —
+# the gate addresses what the contour really uses: the env of the operation in
+# the `operation` mode, the env of the slot group in the `legacy` mode.
+CONTOUR_MODE=""
+
+# The OPERATIONS of a legacy slot group: in the `operation` mode the name of
+# the group means ALL the operations of the group (they share one channel, as
+# the slots did).
+group_operations() {
+    case "$1" in
+        summary)   printf 'SUMMARIZE TITLE MERGE SPLIT CLASSIFY DESCRIBE\n' ;;
+        judge)     printf 'JUDGE STRUCTURE_JUDGE\n' ;;
+        embedding) printf 'EMBED\n' ;;
+        decision)  printf 'DECISION\n' ;;
+    esac
+}
+
 # The legacy slot-group names: accepted (the `legacy` mode lives until the
 # acceptance), with a hint about the operation name that replaced them.
 legacy_hint() {
@@ -147,19 +175,32 @@ group_of() {
     esac
 }
 
-# The env keys of a target (the iptables backend): the operation's own env
-# first (the `operation` mode reads it), then the slot group's env (the
-# `legacy` mode reads it). The first key that resolves to an address wins.
+# The env keys of a target (the iptables backend) — the env that ACTS in the
+# mode of the contour:
+#   `legacy`    — the env of the operation first, then the env of the slot
+#                 group (the chain of that mode: "operation -> group");
+#   `operation` — the env of the operation ONLY: the env of the group does not
+#                 act there, and a leftover group value must not send the gate
+#                 to an address the contour does not use. A group name means
+#                 all the operations of the group (one channel, as the slots).
 env_keys_for() {
-    local name="$1" group
+    local name="$1" group op
     case "$name" in
         summarize|title|merge|split|classify|describe|judge|structure_judge|embed|decision)
             printf '%s_BASE_URL\n' "${name^^}"
-            group="$(group_of "$name")"
-            printf '%s\n' "${SLOT_KEY[$group]}" ;;
+            if [[ "$CONTOUR_MODE" != "operation" ]]; then
+                group="$(group_of "$name")"
+                printf '%s\n' "${SLOT_KEY[$group]}"
+            fi ;;
         *)
-            group="$(group_of "$name")"
-            printf '%s\n' "${SLOT_KEY[$group]:-}" ;;
+            if [[ "$CONTOUR_MODE" == "operation" ]]; then
+                for op in $(group_operations "$name"); do
+                    printf '%s_BASE_URL\n' "$op"
+                done
+            else
+                group="$(group_of "$name")"
+                printf '%s\n' "${SLOT_KEY[$group]:-}"
+            fi ;;
     esac
 }
 
@@ -276,6 +317,26 @@ env_value() {
     fi
     [[ -n "$value" ]] || return 1
     printf '%s' "$value"
+}
+
+# The mode of the slot layer of the CONTOUR (`SLOT_MODEL`). The sources, in
+# order: the explicit SLOT_MODEL of the environment, the SLOT_MODEL of the
+# contour's env file, the flag of the running container; a contour that says
+# nothing — the `legacy` default (the historical behaviour).
+contour_slot_model() {
+    local value=""
+    if [[ -n "${SLOT_MODEL:-}" ]]; then
+        value="$SLOT_MODEL"
+    else
+        value="$(env_value SLOT_MODEL || true)"
+        if [[ -z "$value" ]]; then
+            value="$(docker exec "$CONTAINER" printenv SLOT_MODEL 2>/dev/null || true)"
+        fi
+    fi
+    case "$value" in
+        legacy|operation) printf '%s' "$value" ;;
+        *)                printf '%s' "legacy" ;;
+    esac
 }
 
 # URL слота → «host port». Порт обязателен (правило адресует порт).
@@ -573,12 +634,31 @@ gate_docker() {
     echo "done: $MODE $TARGET (action=$ACTION) — ${#changed[@]} container(s) changed, ${#containers[@]} container(s) checked"
 }
 
+# The addresses of a target (the iptables backend): the lines "<key> <url>".
+# The `legacy` mode: the FIRST address that resolves wins (the chain of that
+# mode: the env of the operation, then the env of the group). The `operation`
+# mode: EVERY env of the target that resolves is a channel of its own — all of
+# them are cut (the operations of a group share the channel).
+resolve_addresses() {
+    local name="$1" candidate value
+    while IFS= read -r candidate; do
+        [[ -n "$candidate" ]] || continue
+        value="$(env_value "$candidate" || true)"
+        [[ -n "$value" ]] || continue
+        printf '%s %s\n' "$candidate" "$value"
+        if [[ "$CONTOUR_MODE" != "operation" ]]; then
+            break
+        fi
+    done < <(env_keys_for "$name")
+}
+
 # =============================================================================
 # Запасной бэкенд: правила DROP в DOCKER-USER (SLOT_GATE_MODE=iptables)
 # =============================================================================
 
 gate_iptables() {
     local slot key url parsed host port target_name value candidate
+    local found=0
     local -a errors=()
     local -a notes=()
     local -a slots=()               # «slot host port»
@@ -589,33 +669,30 @@ gate_iptables() {
     local running="" ip_out="" ipt_err="" _slot=""
     local -a RULE=()
 
+    # The mode of the slot layer of the contour — it decides which env the
+    # addresses are read from (the operation or the slot group).
+    CONTOUR_MODE="$(contour_slot_model)"
+
     for slot in "${WANTED[@]}"; do
         # The name of the target: a single target - the name of the operation
         # (its env matters more than the env of the group), `all` - the name of
         # the slot group.
         target_name="$slot"
         [[ "$TARGET" != "all" ]] && target_name="$TARGET"
-        url=""
-        key=""
-        while IFS= read -r candidate; do
-            [[ -n "$candidate" ]] || continue
-            value="$(env_value "$candidate" || true)"
-            if [[ -n "$value" ]]; then
-                url="$value"
-                key="$candidate"
-                break
+        found=0
+        while IFS=' ' read -r key url; do
+            [[ -n "$key" && -n "$url" ]] || continue
+            found=1
+            if ! parsed="$(parse_url "$url" 2>&1)"; then
+                errors+=("the $slot slot address is unusable ($key): $parsed")
+                continue
             fi
-        done < <(env_keys_for "$target_name")
-        if [[ -z "$url" ]]; then
+            read -r host port <<<"$parsed"
+            slots+=("$slot $host $port")
+        done < <(resolve_addresses "$target_name")
+        if [[ "$found" -eq 0 ]]; then
             errors+=("the $slot slot address is not found: export one of ($(env_keys_for "$target_name" | tr '\n' ' '))or put it into $ENV_FILE")
-            continue
         fi
-        if ! parsed="$(parse_url "$url" 2>&1)"; then
-            errors+=("the $slot slot address is unusable ($key): $parsed")
-            continue
-        fi
-        read -r host port <<<"$parsed"
-        slots+=("$slot $host $port")
     done
 
     # Контейнер только читаем (docker inspect) — не поднимаем и не перезапускаем.

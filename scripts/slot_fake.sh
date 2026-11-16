@@ -84,6 +84,14 @@
 #                            DECISION_* of the decision branches
 #                            (default: fake-decision / 0.5 / 0.05)
 #   SLOT_FAKE_WAIT_SEC       how long to wait for the contour /health (default: 180)
+#   SLOT_MODEL               the mode of the slot layer of the contour
+#                            (`legacy`|`operation`): the env of the branch
+#                            follows it — the env of the operation
+#                            (`<OP>_BASE_URL`) in the `operation` mode, the env
+#                            of the slot group (`<SLOT>_BASE_URL`) in the
+#                            `legacy` one. The flag is read from the
+#                            environment, then from the running container; a
+#                            contour that says nothing — the `legacy` default.
 #
 # Exit codes: 0 — done; 2 — usage error; 3 — the contour is not in a state this
 # hook can work with, nothing was changed; 4 — the change failed half-way.
@@ -259,11 +267,20 @@ branch_env_prefixes() {
 
 # The mode of the slot layer of the contour (`SLOT_MODEL`): the `operation` mode
 # reads the env of the operation, the `legacy` mode — the env of the group.
-# The contour is not up (a dry run on a foreign host) — the `legacy` default.
+# The sources, in order: the explicit SLOT_MODEL of the environment (the
+# acceptance runner lives inside the contour container — its env IS the
+# contour's flag), the flag of the running container; a contour that says
+# nothing — the `legacy` default.
 contour_slot_model() {
     local value=""
-    value="$(docker exec "$APP_CONTAINER" printenv SLOT_MODEL 2>/dev/null || true)"
-    printf '%s' "${value:-legacy}"
+    value="${SLOT_MODEL:-}"
+    if [[ -z "$value" ]]; then
+        value="$(docker exec "$APP_CONTAINER" printenv SLOT_MODEL 2>/dev/null || true)"
+    fi
+    case "$value" in
+        legacy|operation) printf '%s' "$value" ;;
+        *)                printf '%s' "legacy" ;;
+    esac
 }
 
 if [[ "$ACTION" == "on" ]]; then
