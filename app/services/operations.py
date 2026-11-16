@@ -490,11 +490,16 @@ def _resolve_operation_mode(
     values: dict[str, object] = {}
     for field in OPERATION_FIELDS:
         value = getattr(settings, _settings_field(operation, field), None)
-        if value is not None:
-            values[field] = value
-            sources[field] = "op"
-        else:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            # LSBN-S-19: an empty value is "not set" (the rule of the config
+            # validator). The group fields of the `judge` operation fall back
+            # to "" in the `operation` mode, and the source of an unset value
+            # must be `default` — not `op` (an empty model with the source
+            # `op` is a lie).
             sources[field] = "default"
+            continue
+        values[field] = value
+        sources[field] = "op"
     return values, sources
 
 
