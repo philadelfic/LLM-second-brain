@@ -226,11 +226,11 @@ EXPIRATION_JOB = "expiration"
 # The "node order" job (lsb-0011-01): sweeping the accumulated `default`.
 NODES_JOB = "nodes"
 
-# The split jobs of the summary cycle (release 3.9.0, LSBN-S-6): in the
-# `operation` mode the single `summary` job (title-gen → summarize → merge)
-# is cut into three jobs — one per operation. Each job has its own queue,
-# its own signal and its own breaker; in the `legacy` mode (the default)
-# the whole cycle stays in the `summary` job, as before.
+# The split jobs of the summary cycle (release 3.9.0, LSBN-S-6): the single
+# `summary` job (title-gen → summarize → merge) is cut into three jobs — one
+# per operation. Each job has its own queue, its own signal and its own
+# breaker. The mode of the slot layer is ONE (release 3.10.0, LSBN-S-21) —
+# there is no other form of the cycle.
 TITLE_JOB = "title"
 SUMMARIZE_JOB = "summarize"
 MERGE_JOB = "merge"
@@ -831,10 +831,10 @@ def _nodes_queue_stat_sql(slot_values: tuple[str, ...] = (NODES_JOB,)) -> str:
             too. The `:threshold` parameter — the auto-move threshold
             (`NAMESPACE_AUTO_MOVE_MIN_CONFIDENCE`).
 
-            Release 3.9.0 (LSBN-S-14): the `reclass` tasks are read under the slot
-            values of the mode — the legacy value and the operation name in the
-            `operation` mode (the migration of `worker_jobs.slot` moves the rows
-            from one to the other; the reader covers both). The slot values are
+            Release 3.9.0 (LSBN-S-14): the `reclass` tasks are read under BOTH
+            slot values — the old value and the operation name (the migration of
+            `worker_jobs.slot` moves the rows from one to the other; the reader
+            covers both). The slot values are
             bound as `:slot0`, `:slot1`, ... — the caller passes them.
     """
     slot_bindings = ", ".join(f":slot{index}" for index in range(len(slot_values)))
@@ -997,11 +997,9 @@ class BackgroundWorker:
         # SLOT_PAUSE_AFTER (auth opens immediately). The state is in process
         # memory: no restart survival needed (the slot configuration
         # is re-evaluated by the startup check, arch §13.2).
-        # Release 3.9.0 (LSBN-S-5): the KEY of the breaker is the operation in
-        # the `operation` mode (`SLOT_MODEL=operation`) — one breaker per
-        # operation; in the `legacy` mode the key stays the slot group (the
-        # historical behaviour). The mode is read through the ONE switch
-        # (`_mode`), never inlined.
+        # Release 3.9.0 (LSBN-S-5): the KEY of the breaker is the operation —
+        # one breaker per operation. Release 3.10.0 (LSBN-S-21): the mode of
+        # the slot layer is ONE — there is no other form of the key.
         self._breakers: dict[str, SlotBreaker] = self._build_breakers(settings)
         self._stopping = False
         # The "a note with a pending vector appeared" signal — wakes the embedding loop
@@ -1223,12 +1221,11 @@ class BackgroundWorker:
     def _operation_blocked(self, operation: str) -> bool:
         """Is the operation's work blocked for its loop?
 
-                The breaker of the operation (its own key in the `operation`
-                mode) plus the decision rule (no39-05): with the decision slot
-                unavailable and the fallback off, the operations whose path
-                goes through the decision slot wait — the classifier walks
-                into the decision slot. The `legacy` mode keeps the whole
-                summary cycle under one rule (as before the split).
+                The breaker of the operation (its own key) plus the decision
+                rule (no39-05): with the decision slot unavailable and the
+                fallback off, the operations whose path goes through the
+                decision slot wait — the classifier walks into the decision
+                slot.
 
         """
         return self._slot_blocked(self._operation_slot(operation))
@@ -1470,10 +1467,10 @@ class BackgroundWorker:
     def _operations_health(self) -> dict[str, dict]:
         """`/health.slots` in the `operation` mode: one entry per OPERATION.
 
-                    The breakers are keyed by operation there, so the entries are
-                    the operations: every breaker of the mode gets an entry (no
-                    operation is lost) and the block never falls over (the
-                    legacy slot keys are not looked up — LSBN-S-7).
+                    The breakers are keyed by operation, so the entries are the
+                    operations: every breaker gets an entry (no operation is
+                    lost) and the block never falls over (the slot keys of the
+                    removed groups are never looked up — LSBN-S-7).
 
                     Release 3.9.0 (LSBN-S-13): the `decision` operation's entry
                     comes from the SERVICE — the breaker of the operation lives
@@ -1685,8 +1682,7 @@ class BackgroundWorker:
     def _probe_slot(self, slot: str) -> str:
         """One cheap probe call of a slot (no generation, #39 §6.2).
 
-                    By breaker key: the SLOT name in the `legacy` mode, the
-                    OPERATION name in the `operation` mode (release 3.9.0,
+                    By breaker key: the OPERATION name (release 3.9.0,
                     LSBN-S-7) — the service behind the key is resolved by
                     `_operation_service`. A missing service or a fake without
                     `probe` (a test mode) — the `CHECK_OK` stub (the
@@ -1772,13 +1768,10 @@ class BackgroundWorker:
     def _note_classify_failure(self, job: str, outcome: SlotOutcome) -> None:
         """A classifier failure of a job → the breaker of the `classify` operation.
 
-                Release 3.9.0 (LSBN-S-9): in the `operation` mode the failure
-                of the classifier of the `warnings` job is recorded at the
-                breaker of the `classify` operation — the operation owns the
-                failure, its own breaker (the design, B4). The `legacy` mode:
-                nothing — the `warnings` job never touched the breaker (the
-                failure stayed in the journal, the `warnings_classifier_failed`
-                event).
+                Release 3.9.0 (LSBN-S-9): the failure of the classifier of the
+                `warnings` job is recorded at the breaker of the `classify`
+                operation — the operation owns the failure, its own breaker
+                (the design, B4).
 
                 The job name stays the factual one (`warnings`); the operation
                 is visible by the breaker key.
@@ -1788,12 +1781,10 @@ class BackgroundWorker:
     def _note_split_failure(self, job: str, outcome: SlotOutcome) -> None:
         """A splitting failure of a job → the breaker of the `split` operation.
 
-                Release 3.9.0 (LSBN-S-11): in the `operation` mode the failure
-                of the splitting of the `migration` job is recorded at the
-                breaker of the `split` operation — the operation owns the
-                failure, its own breaker (the design, B4). The `legacy` mode:
-                nothing — the job never touched the breaker (the failure stayed
-                in the journal, the `migration_split_failed` event).
+                Release 3.9.0 (LSBN-S-11): the failure of the splitting of the
+                `migration` job is recorded at the breaker of the `split`
+                operation — the operation owns the failure, its own breaker
+                (the design, B4).
 
                 The failure of the title generation INSIDE the split is a
                 failure of the split too (the unit of work is the split): it
@@ -1815,16 +1806,11 @@ class BackgroundWorker:
     ) -> None:
         """A vectorization failure → the breaker of the `embed` operation.
 
-                Release 3.9.0 (LSBN-S-13): in the `operation` mode the failure
-                of the vectorization (the notes queue and the chunk queue) is a
-                failure of the `embed` OPERATION — it goes to the breaker of
-                that operation (its own pause, its own counter). The areas
-                path writes there through `_log_slot_failure` (as before).
-
-                The `legacy` mode keeps the path exactly as it was: the
-                vectorization failure was not a slot failure there (no event,
-                no breaker) — the `legacy` mode changes in nothing (the pilot's
-                decision 1).
+                Release 3.9.0 (LSBN-S-13): the failure of the vectorization
+                (the notes queue and the chunk queue) is a failure of the
+                `embed` OPERATION — it goes to the breaker of that operation
+                (its own pause, its own counter). The areas path writes there
+                through `_log_slot_failure` (as before).
 
         """
         self._log_slot_failure(
@@ -1978,12 +1964,11 @@ class BackgroundWorker:
     def _job_for_slot(self, slot: str) -> str:
         """The owning job's name of a slot's queue (for events and /jobs/attention).
 
-                The `operation` mode: the owner of a task row is an OPERATION,
-                not a slot group — the job of the operation comes from
-                `_OPERATION_JOB_NAMES` (the factual job: the reclass tasks
-                belong to the `nodes` job, the merge tasks — to the `merge`
-                job; the journal never names a job that does not exist).
-                The `legacy` mode: the slot group → its job, as before.
+                The owner of a task row is an OPERATION, not a slot group —
+                the job of the operation comes from `_OPERATION_JOB_NAMES`
+                (the factual job: the reclass tasks belong to the `nodes` job,
+                the merge tasks — to the `merge` job; the journal never names
+                a job that does not exist).
         """
         job = _OPERATION_JOB_NAMES.get(slot)
         if job is not None:
@@ -2075,8 +2060,7 @@ class BackgroundWorker:
             note_id = row["note_id"]
             older_id = pair.get("older_id")
         if nontransient and attention:
-            # The owner of the pair: the operation in the `operation` mode, the
-            # slot group in the `legacy` mode (LSBN-S-7).
+            # The owner of the pair: the operation (LSBN-S-7).
             owner = self._task_operation(slot, row["kind"])
             self._log_attention_event(
                 "job_attention",
@@ -2118,8 +2102,7 @@ class BackgroundWorker:
             slot = row["slot"]
             note_id = row["note_id"]
             older_id = self._load_payload(row["payload"]).get("older_id")
-        # The owner of the pair: the operation in the `operation` mode, the slot
-        # group in the `legacy` mode (LSBN-S-7).
+        # The owner of the pair: the operation (LSBN-S-7).
         owner = self._task_operation(slot, row["kind"])
         self._log_attention_event(
             "job_attention_released",
@@ -2161,8 +2144,7 @@ class BackgroundWorker:
                     MORE (no39-04): "the slot revived" is not "the pair's reason is
                     gone".
 
-                    The key is the breaker key: the SLOT group in the `legacy`
-                    mode, the OPERATION in the `operation` mode (release 3.9.0,
+                    The key is the breaker key: the OPERATION (release 3.9.0,
                     LSBN-S-7) — the neighbour operation keeps its attention.
 
         """
@@ -2249,10 +2231,10 @@ class BackgroundWorker:
                     SQL and vector reads only — no models called. Returns the unfrozen
                     count.
 
-                    Release 3.9.0 (LSBN-S-14): the queue is read under the slot values
-                    of the mode — the legacy value and the operation name in the
-                    `operation` mode (the migration of `worker_jobs.slot` moves the rows
-                    from one to the other; the reader covers both).
+                    Release 3.9.0 (LSBN-S-14): the queue is read under BOTH slot
+                    values — the old value and the operation name (the migration
+                    of `worker_jobs.slot` moves the rows from one to the other;
+                    the reader covers both).
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(slot, kind)
@@ -2433,7 +2415,7 @@ class BackgroundWorker:
     async def _run_embedding_single(self) -> None:
         """Serve the embedding job with the framework loop (a single-job run).
 
-                    See `_run_summary`: one job's isolation — for the pool-6 tests
+                    See `_run_summarize`: one job's isolation — for the pool-6 tests
                     (lost wakeup) over the vectorization queue (LSBN-T-30: the
                     `_embedding_queue_empty` recheck against an erased `clear()` signal).
         """
@@ -2479,12 +2461,12 @@ class BackgroundWorker:
     async def _run_title(self) -> None:
         """Serve the `title` job with the framework loop (a single-job run).
 
-                    See `_run_summary`: an isolated run of one job of the split
-                    summary cycle (the `operation` mode).
+                    See `_run_summarize`: an isolated run of one job of the split
+                    summary cycle.
         """
         spec = build_title_job(self, self._settings)
         if spec is None:
-            return  # the `legacy` mode (or a test mode without a summarizer)
+            return  # a test mode without a summarizer
         await run_loop(spec, self._is_stopping, self._job_backoff(spec))
 
     async def _run_summarize(self) -> None:
@@ -2494,7 +2476,7 @@ class BackgroundWorker:
         """
         spec = build_summarize_job(self, self._settings)
         if spec is None:
-            return  # the `legacy` mode (or a test mode without a summarizer)
+            return  # a test mode without a summarizer
         await run_loop(spec, self._is_stopping, self._job_backoff(spec))
 
     async def _run_merge(self) -> None:
@@ -2504,7 +2486,7 @@ class BackgroundWorker:
         """
         spec = build_merge_job(self, self._settings)
         if spec is None:
-            return  # the `legacy` mode (or a test mode without a summarizer)
+            return  # a test mode without a summarizer
         await run_loop(spec, self._is_stopping, self._job_backoff(spec))
 
     async def _process_judge(self) -> int:
@@ -2521,7 +2503,7 @@ class BackgroundWorker:
     async def _run_judge(self) -> None:
         """Serve the judge job with the framework loop (a single-job run).
 
-                    See `_run_summary`: one job's isolation — for the pool-6 tests
+                    See `_run_summarize`: one job's isolation — for the pool-6 tests
                     (lost wakeup) over the judge queue.
         """
         spec = build_judge_job(self, self._settings)
@@ -2666,9 +2648,8 @@ class BackgroundWorker:
         """Place a job into a slot's queue (the dependency dispatcher).
 
                 Release 3.9.0 (LSBN-S-14): the row carries the OPERATION name
-                in the `operation` mode (`worker_jobs.slot` = the operation) and
-                the slot group in the `legacy` mode (as before — the legacy mode
-                changes in nothing).
+                (`worker_jobs.slot` = the operation). The reader covers the old
+                slot values too — a row of the live base is not orphaned.
         """
         self._ensure_job_table()
         written = self._task_slot(slot, kind)
@@ -2679,13 +2660,13 @@ class BackgroundWorker:
                 (written, kind, note_id, payload),
             )
         if kind == "merge" and written in (SLOT_SUMMARY, self._operation_slot("merge")):
-            # A merge job appeared (release 3.9.0, LSBN-S-6): the merge loop of
-            # the `operation` mode has its own signal — the job is taken at
-            # once, not after the grown back-off. The signal is set HERE — at
-            # the creation of the merge task — so every path that creates one
-            # wakes the loop. Release 3.9.0 (LSBN-S-14): the value of the task
-            # is the operation name in the `operation` mode (the legacy one in
-            # the `legacy` mode) — the check answers both.
+            # A merge job appeared (release 3.9.0, LSBN-S-6): the merge loop
+            # has its own signal — the job is taken at once, not after the
+            # grown back-off. The signal is set HERE — at the creation of the
+            # merge task — so every path that creates one wakes the loop.
+            # Release 3.9.0 (LSBN-S-14): the value of the task is the operation
+            # name (the old slot value is read as its operation too) — the
+            # check answers both.
             self.notify_merge_pending()
 
     def _ensure_job(
@@ -2700,12 +2681,11 @@ class BackgroundWorker:
                     there — the "later ↔ earlier" pair and the judge's verdict give their
                     own invariants.
 
-                    Release 3.9.0 (LSBN-S-14): the row carries the OPERATION name in
-                    the `operation` mode; the "already there" check covers BOTH forms
-                    (the legacy value and the operation name) — the task is not
-                    multiplied in the window between the migration of the values and
-                    the switch of the flag. The `legacy` mode writes and checks the
-                    slot group, as before.
+                    Release 3.9.0 (LSBN-S-14): the row carries the OPERATION name;
+                    the "already there" check covers BOTH forms (the old slot
+                    value and the operation name) — the task is not multiplied in
+                    the window between the migration of the values and the
+                    switch of the flag.
         """
         self._ensure_job_table()
         written = self._task_slot(slot, kind)
@@ -2729,11 +2709,10 @@ class BackgroundWorker:
                     repeating non-transient failure stops burning model calls until the
                     reason is gone (the job stays `pending`).
 
-                    Release 3.9.0 (LSBN-S-14): the queue is read under the slot values
-                    of the mode — the legacy value and the operation name in the
-                    `operation` mode (the migration of `worker_jobs.slot` moves the
-                    rows from one to the other; the reader covers both, so no task is
-                    orphaned).
+                    Release 3.9.0 (LSBN-S-14): the queue is read under BOTH slot
+                    values — the old value and the operation name (the migration
+                    of `worker_jobs.slot` moves the rows from one to the other;
+                    the reader covers both, so no task is orphaned).
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(slot, kind)
@@ -2812,11 +2791,10 @@ class BackgroundWorker:
         # The same — with decision unavailable and fallback off: there is
         # nowhere to get a decision; the work waits (no39-05, `_decision_blocks_work`).
         # Release 3.9.0 (LSBN-S-6): the breaker is read through the operation's
-        # key — the operation itself in the `operation` mode, the slot group in
-        # the `legacy` mode (the slot name `summary` has no breaker there —
+        # key — the operation itself (the slot name `summary` has no breaker —
         # the S-5 finding M1: a direct lookup raised `KeyError`).
-        # Release 3.9.0 (LSBN-S-7): the decision rule is per operation — in the
-        # `operation` mode the summary family goes (only `judge`/`classify` wait).
+        # Release 3.9.0 (LSBN-S-7): the decision rule is per operation — the
+        # summary family goes (only `judge`/`classify` wait).
         return (
             int(row["c"]) == 0
             or self._breaker_paused(self._operation_slot("summarize"))
@@ -2862,12 +2840,12 @@ class BackgroundWorker:
 
                     The merge queue of the split summary cycle (release 3.9.0,
                     LSBN-S-6): the merge jobs live in `worker_jobs` — under the
-                    slot value `summary` (the legacy slot group) until the
+                    slot value `summary` (the old slot group) until the
                     migration of the slot values (release 3.9.0, LSBN-S-14), and
-                    under the operation name `merge` after it. The `operation`
-                    mode reads BOTH values (the migration moves the rows from one
-                    to the other; the reader covers both) — no work is orphaned
-                    by the migration.
+                    under the operation name `merge` after it. BOTH values are
+                    read (the migration moves the rows from one to the other;
+                    the reader covers both) — no work is orphaned by the
+                    migration.
 
                     #39 (arch §6.9/§13.9): only TAKEABLE work is counted — a
                     frozen job (`attention_at`) cannot be taken by the loop.
@@ -2903,9 +2881,8 @@ class BackgroundWorker:
         # #39 (arch §6.9): with the judge breaker open no batch is taken —
         # the queue is empty for the loop (no busy-loop); the same with decision
         # unavailable and fallback off (no39-05). Release 3.9.0 (LSBN-S-7): the
-        # breaker is read through the operation's key (the operation itself in
-        # the `operation` mode, the slot group in the `legacy` mode) and the
-        # decision rule is per operation there.
+        # breaker is read through the operation's key (the operation itself)
+        # and the decision rule is per operation there.
         return (
             int(row[0]) == 0
             or self._breaker_paused(self._operation_slot("judge"))
@@ -2971,8 +2948,7 @@ class BackgroundWorker:
                     `gate`'s concern, i.e. `worker._slot_gate`, in the framework
                     `run_loop`).
 
-                    The key is the breaker key: the SLOT group in the `legacy`
-                    mode, the OPERATION in the `operation` mode (release 3.9.0,
+                    The key is the breaker key: the OPERATION (release 3.9.0,
                     LSBN-S-7) — the decision rule is per operation there (the
                     design, B4): only `judge` and `classify` wait for the
                     decision slot.
@@ -2991,9 +2967,7 @@ class BackgroundWorker:
                     only the operations whose path goes through the decision
                     slot wait — `judge` and `classify` (the classifier walks
                     into the decision slot). The `summarize`/`title`/`merge`/
-                    `describe`/`embed` operations go. The `legacy` mode keeps
-                    the historical rule: the whole `summary` slot family and
-                    the `judge` slot wait.
+                    `describe`/`embed` operations go.
 
         """
         if not self._decision_blocks_work():
@@ -3019,8 +2993,7 @@ class BackgroundWorker:
                     `warnings` — the consumers of the old form must not break) and
                     the keys of the OPERATIONS are added (`title`/`summarize`/
                     `merge`/`judge`/`embed`/`classify` — the counters of a key are
-                    the counters of its operation). The `legacy` mode keeps the
-                    registry's form in every respect.
+                    the counters of its operation).
 
         """
         queues: dict[str, dict] = {}
@@ -3048,13 +3021,13 @@ class BackgroundWorker:
                     vectorization (the `vector` key) and the area records (the
                     `areas` key) — the sum of the two;
                     `classify` — the `reclass` tasks of `worker_jobs` (the
-                    classifier's own tasks), read under the slot values of the
-                    mode (`nodes` legacy / `classify` migrated — LSBN-S-14).
+                    classifier's own tasks), read under BOTH slot values
+                    (`nodes` legacy / `classify` migrated — LSBN-S-14).
 
                     The legacy `summary` key — the summary cycle's aggregate — is
-                    restored here: in the `operation` mode the `summary` job does
-                    not exist (the cycle is cut into three jobs), but the old key
-                    must stay (the consumers of the old form). Its value is the
+                    restored here: the `summary` job does not exist (the cycle is
+                    cut into three jobs), but the old key must stay (the
+                    consumers of the old form). Its value is the
                     historical one — the notes awaiting a title or a summary plus
                     the merge jobs.
 
@@ -3082,7 +3055,7 @@ class BackgroundWorker:
 
                     The classifier's own tasks — the `reclass` rows of
                     `worker_jobs` (the reclassification after stitching) — read
-                    under the slot values of the mode (`nodes` legacy /
+                    under BOTH slot values (`nodes` legacy /
                     `classify` migrated — the migration of LSBN-S-14). The sweep
                     pools of the `nodes` job are NOT counted here: they are the
                     nodes job's work (its own key `nodes`).
@@ -3141,12 +3114,10 @@ class BackgroundWorker:
                     LSBN-T-29) — the method's own waiting/attention computation is
                     untouched.
 
-                    Release 3.9.0 (LSBN-S-15): the merge jobs are read under the slot
-                    values of the MODE — the legacy value `summary` and the operation
-                    name `merge` in the `operation` mode (the migration of
-                    `worker_jobs.slot` — LSBN-S-14). The `legacy` mode reads the
-                    legacy value only (as before — the same rows, the same
-                    counters).
+                    Release 3.9.0 (LSBN-S-15): the merge jobs are read under BOTH
+                    slot values — the old value `summary` and the operation name
+                    `merge` (the migration of `worker_jobs.slot` — LSBN-S-14):
+                    the same rows, the same counters.
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(SLOT_SUMMARY, "merge")
@@ -3482,8 +3453,7 @@ class BackgroundWorker:
         except EmbeddingError as exc:
             # #39: an embedding slot failure carries the outcome type (the records — pending).
             # Release 3.9.0 (LSBN-S-7): the breaker key is the operation — the
-            # `embed` operation in the `operation` mode, the `embedding` slot in
-            # the `legacy` mode.
+            # `embed` operation.
             self._log_slot_failure(
                 AREAS_JOB,
                 self._operation_slot("embed"),
@@ -3753,7 +3723,6 @@ class BackgroundWorker:
                     the earlier note (the decision O. Q1 of 15.11.2026 — a merge
                     does not create a new entity, no model call is made), the other
                     parts are written with a NULL title and go to the `title` queue.
-                    The `legacy` mode is unchanged.
         """
         if self._summarizer is None:
             return 0  # a test mode without a summarizer: merging is impossible
@@ -4513,8 +4482,7 @@ class BackgroundWorker:
             result = self._classifier.classify(text, known)
         except ClassificationError as exc:
             # Release 3.9.0 (LSBN-S-7): the breaker key is the operation — the
-            # `classify` operation in the `operation` mode, the `summary` slot
-            # in the `legacy` mode.
+            # `classify` operation.
             self._log_slot_failure(
                 SUMMARY_JOB,
                 self._operation_slot("classify"),
@@ -4580,9 +4548,7 @@ class BackgroundWorker:
                     operation — its own breaker: while it is closed the
                     description model is not called (the candidate waits), and
                     its failure is recorded at that breaker (the neighbours —
-                    `classify`, `summarize`, `judge` — are not touched). The
-                    `legacy` mode is unchanged: the description is attempted as
-                    before (the pause of the slot group stops the job).
+                    `classify`, `summarize`, `judge` — are not touched).
         """
         if self._promoter is None:
             return  # a test mode without the trigger
@@ -5109,9 +5075,8 @@ class BackgroundWorker:
         written = 0
         for batch, result in zip(batches, results):
             if isinstance(result, EmbeddingError):
-                # Release 3.9.0 (LSBN-S-13): in the `operation` mode the failure
-                # is a failure of the `embed` operation (its own breaker); the
-                # `legacy` mode keeps the path as it was.
+                # Release 3.9.0 (LSBN-S-13): the failure is a failure of the
+                # `embed` operation (its own breaker).
                 self._note_embed_failure(
                     EMBEDDING_JOB,
                     result,
@@ -5219,9 +5184,6 @@ def build_title_job(
                 `_slot_gate` with the operation's breaker (with a probe knock),
                 `is_gated` — the same condition without models.
 
-                The `operation` mode only: in the `legacy` mode the whole cycle
-                is the `summary` job (as before) — the builder returns None and
-                the job does not enter the registry.
     """
     if worker._summarizer is None:
         return None
@@ -5251,7 +5213,7 @@ def build_summarize_job(
                 LSBN-S-6): its own queue (`summary_status='pending'`), its own
                 signal, its own breaker (the `summarize` operation).
 
-                The `operation` mode only — see `build_title_job`.
+                See `build_title_job`.
     """
     if worker._summarizer is None:
         return None
@@ -5282,7 +5244,7 @@ def build_merge_job(worker: BackgroundWorker, settings: Settings) -> JobSpec | N
                 own signal (set at the merge job's creation), its own breaker
                 (the `merge` operation).
 
-                The `operation` mode only — see `build_title_job`.
+                See `build_title_job`.
     """
     if worker._summarizer is None:
         return None
@@ -5319,9 +5281,8 @@ def build_judge_job(worker: BackgroundWorker, settings: Settings) -> JobSpec:
                 Release 3.9.0 (LSBN-S-8): the judge operation goes through the
                 operation API (`_operation_slot`/`_operation_blocked`): the gate
                 and the blocked check are read from the breaker of the
-                `judge` operation — in the `operation` mode its own breaker
-                (the dedup judge and the structural judge do not share one),
-                in the `legacy` mode the `judge` slot group (as before).
+                `judge` operation — its own breaker (the dedup judge and the
+                structural judge do not share one).
     """
     return JobSpec(
         name=JUDGE_JOB,

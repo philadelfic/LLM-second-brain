@@ -376,14 +376,6 @@ def resolve_operation(
     return values, sources
 
 
-def operation_overrides_active(settings: "Settings") -> bool:
-    """At least one operation is overridden by flat env (the `op` layer)."""
-    return any(
-        resolve_operation(operation, settings)[1].get("op")
-        for operation in OPERATION_NAMES
-    )
-
-
 def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object]:
     """The operation budgets for /health.operations (LSBN-T-33, the brief 3.7).
 
