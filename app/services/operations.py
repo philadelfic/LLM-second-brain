@@ -567,21 +567,39 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             without Bearer; the address lives in the journal (`slot_call`) and the job
             error event.
 
+            LSBN-S-19 (3.10.0): the block shows the EFFECTIVE value of the
+            operation, not the value of the slot group. In the `operation` mode
+            the group value does not act, so it is not shown: an operation
+            without its own model is visible as an empty model with the source
+            `default` ("not configured"). The `legacy` mode is byte-for-byte as
+            before (the group value is the effective one there).
+
     """
     block: dict[str, dict[str, object]] = {}
     for operation in OPERATIONS:
-        _values, sources = resolve_operation(operation, settings)
-        entry: dict[str, object] = {
-            "model": str(
+        values, sources = resolve_operation(operation, settings)
+        if operation_mode(settings):
+            # The slot layer is out of the chain: the value of the operation
+            # is the value that acts. An unset model is "" (with the source
+            # `default`) — the group model must not be shown here.
+            model = str(values.get("model") or "")
+            provider = str(values.get("provider") or DEFAULT_PROVIDER)
+        else:
+            model = str(
                 getattr(settings, _settings_field(operation, "model"), None)
-                or getattr(settings, _slot_settings_field(OPERATIONS[operation], "model"))
-            ),
-            "provider": str(
+                or getattr(
+                    settings, _slot_settings_field(OPERATIONS[operation], "model")
+                )
+            )
+            provider = str(
                 getattr(settings, _settings_field(operation, "provider"), None)
                 or getattr(
                     settings, _slot_settings_field(OPERATIONS[operation], "provider")
                 )
-            ),
+            )
+        entry: dict[str, object] = {
+            "model": model,
+            "provider": provider,
             "source": sources["model"],
         }
         entry.update(_operation_budgets(operation, settings))
