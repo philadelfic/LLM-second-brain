@@ -150,3 +150,122 @@ def test_db_live_notes_count_counts_only_live_notes(tmp_path: Path) -> None:
     conn.close()
     out = _run_bash(f'db_live_notes_count "{db_file}"')
     assert out == "2"
+
+
+# ==== fix cycle 1 (LSBN-D-22) =================================================
+
+
+def _fake_curl(tmp_path: Path, *, body: str = "", rc: int = 0) -> tuple[str, dict[str, str]]:
+    """A PATH stub for curl: prints the body file, exits with rc."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    body_file = tmp_path / "health.json"
+    body_file.write_text(body, encoding="utf-8")
+    stub = bin_dir / "curl"
+    stub.write_text(
+        '#!/usr/bin/env bash\ncat "$FAKE_CURL_BODY"\nexit "$FAKE_CURL_RC"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return str(bin_dir), {"FAKE_CURL_BODY": str(body_file), "FAKE_CURL_RC": str(rc)}
+
+
+def _notes_db(tmp_path: Path, *, live: int) -> str:
+    """A notes table with `live` live notes and one deleted one."""
+    db_file = tmp_path / "notes.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, deleted_at TEXT)")
+    conn.executemany(
+        "INSERT INTO notes (id, deleted_at) VALUES (?, ?)",
+        [(i, None) for i in range(live)] + [(live + 1, "2026-11-16 10:00:00")],
+    )
+    conn.commit()
+    conn.close()
+    return str(db_file)
+
+
+def test_a_direct_run_with_lib_only_is_refused() -> None:
+    """A direct run must not be a silent green no-op (the gate would pass on nothing)."""
+    environment = dict(os.environ)
+    environment["LSB_ACCEPTANCE_LIB_ONLY"] = "1"
+    result = subprocess.run(
+        [BASH, str(SCRIPT)],
+        capture_output=True,
+        text=True,
+        env=environment,
+        cwd=str(ROOT),
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "LSB_ACCEPTANCE_LIB_ONLY" in result.stderr
+
+
+def test_sourcing_the_runner_keeps_the_functions(tmp_path: Path) -> None:
+    """The library mode still works: the functions are defined and callable."""
+    out = _run_bash('select_data_root "" "/contour" "/default"')
+    assert out == "/contour"
+
+
+def test_health_notes_count_survives_a_line_break() -> None:
+    """A pretty-printed answer (the key and the number on different lines) is parsed."""
+    payload = '{\n  "status": "ok",\n  "notes_count":\n    186,\n  "queues": {}\n}'
+    assert _run_bash(f'health_notes_count \'{payload}\'') == "186"
+
+
+def test_the_db_name_comes_from_db_path() -> None:
+    assert _run_bash('db_name_from_path "/data/lsb.db"') == "lsb.db"
+    assert _run_bash('db_name_from_path "notes.db"') == "notes.db"
+
+
+def test_the_contour_db_name_falls_back_to_db_path(tmp_path: Path) -> None:
+    path, env = _fake_docker(tmp_path, exec_out="/data/lsb.db")
+    assert _run_bash("resolve_contour_db_name", extra_env=env, path=path) == "lsb.db"
+
+
+def test_the_contour_db_name_defaults_to_notes_db(tmp_path: Path) -> None:
+    path, env = _fake_docker(tmp_path)
+    assert _run_bash("resolve_contour_db_name", extra_env=env, path=path) == "notes.db"
+
+
+def test_the_early_cross_check_warns_when_health_is_unreachable(tmp_path: Path) -> None:
+    """An unreachable /health must say so plainly — the cross-check did NOT run."""
+    _path, env = _fake_docker(tmp_path)
+    curl_path, curl_env = _fake_curl(tmp_path, rc=1)
+    env.update(curl_env)
+    out = _run_bash(
+        'rc=0; check_contour_data_root "/data" "/data" "/data/notes.db" 2>&1 || rc=$?; echo "rc=$rc"',
+        extra_env=env,
+        path=curl_path,
+    )
+    assert "НЕ ВЫПОЛНЕНА" in out
+    assert "LSB_ACCEPTANCE_HEALTH_URL" in out
+    assert "rc=0" in out
+
+
+def test_the_early_cross_check_passes_on_equal_counts(tmp_path: Path) -> None:
+    db_file = _notes_db(tmp_path, live=2)
+    _path, env = _fake_docker(tmp_path)
+    curl_path, curl_env = _fake_curl(tmp_path, body='{"status":"ok","notes_count":2}')
+    env.update(curl_env)
+    out = _run_bash(
+        f'rc=0; check_contour_data_root "{tmp_path}" "{tmp_path}" "{db_file}" 2>&1 || rc=$?; echo "rc=$rc"',
+        extra_env=env,
+        path=curl_path,
+    )
+    assert "ok:" in out
+    assert "rc=0" in out
+
+
+def test_the_early_cross_check_stops_on_a_mismatch(tmp_path: Path) -> None:
+    db_file = _notes_db(tmp_path, live=2)
+    _path, env = _fake_docker(tmp_path)
+    curl_path, curl_env = _fake_curl(tmp_path, body='{"status":"ok","notes_count":186}')
+    env.update(curl_env)
+    out = _run_bash(
+        f'rc=0; check_contour_data_root "{tmp_path}" "{tmp_path}" "{db_file}" 2>&1 || rc=$?; echo "rc=$rc"',
+        extra_env=env,
+        path=curl_path,
+    )
+    assert "FAIL: расхождение notes_count" in out
+    assert "/health=186" in out
+    assert "rc=1" in out
