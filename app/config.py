@@ -1,15 +1,22 @@
 """Env parser — every environment variable of REQUIREMENTS §8.
 
-Required variables (`EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`, `SUMMARY_MODEL`,
-`JUDGE_BASE_URL`, `JUDGE_MODEL`, `MCP_AUTH_TOKEN`) carry no defaults: a
-missing or empty value is a fatal startup error (NFR-2). Everything else
-defaults to the REQUIREMENTS §8 table.
+The required variables carry no defaults: a missing or empty value is a fatal
+startup error (NFR-2). Which variables are required depends on the mode of
+the slot layer (`SLOT_MODEL`):
 
-LSBN-S-19 (3.10.0): the slot-GROUP variables (`EMBEDDING_BASE_URL`,
-`SUMMARY_BASE_URL`, `SUMMARY_MODEL`, `JUDGE_BASE_URL`, `JUDGE_MODEL`) are
-required in the `legacy` mode only — in the `operation` mode (`SLOT_MODEL=operation`)
-the slot layer is out of the chain, so a contour that stands entirely on the
-`<OP>_*` names starts without them. `MCP_AUTH_TOKEN` is required in every mode.
+- `legacy` (the default) — `EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`,
+  `SUMMARY_MODEL`, `JUDGE_BASE_URL`, `JUDGE_MODEL` and `MCP_AUTH_TOKEN` are
+  required (REQUIREMENTS §8);
+- `operation` — the slot layer is out of the chain, so the group variables
+  `EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL` and `SUMMARY_MODEL` are NOT
+  required (a contour that stands entirely on the `<OP>_*` names starts
+  without them; they do not act there). `JUDGE_BASE_URL` and `JUDGE_MODEL`
+  stay required in EVERY mode: `JUDGE_*` is the env name of the `judge`
+  operation (not a group name), and the dedup judge without a model would be
+  silently dead — the `legacy` mode requires them, so the `operation` mode
+  must not be weaker. `MCP_AUTH_TOKEN` is required in every mode.
+
+Everything else defaults to the REQUIREMENTS §8 table.
 
 Phase 5 (NFR-6): every constraint is validated at startup — a bad value
 (out of range, wrong separators, garbage) kills the service with a readable
