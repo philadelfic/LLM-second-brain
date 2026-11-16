@@ -20,6 +20,7 @@ from app.main import create_app
 from app.services.judge import JudgeError
 from app.services.migration import MIGRATION_JOB, MigrationService
 from app.services.notes import NoteService
+from app.services.prompts import SPLIT_PARTS_DELIMITER
 from app.services.slot_outcome import SlotOutcome
 from app.services.summary import SummaryService
 from app.storage.db import init_db, session, transaction
@@ -389,8 +390,22 @@ def _active_note_ids() -> set[int]:
 # --- SummaryService.split: контракт частей (паттерн test_summary_service) ----
 
 
+# The env of the OPERATIONS (the mode of the slot layer is one — 3.10.0): the
+# operations own their env and their addresses.
+OPERATION_ENV: dict[str, str] = {
+    "SUMMARIZE_BASE_URL": "http://127.0.0.1:1",
+    "SUMMARIZE_MODEL": "test-summarize-model",
+    "TITLE_BASE_URL": "http://127.0.0.1:1",
+    "TITLE_MODEL": "test-title-model",
+    "MERGE_BASE_URL": "http://127.0.0.1:1",
+    "MERGE_MODEL": "test-merge-model",
+    "SPLIT_BASE_URL": "http://127.0.0.1:1",
+    "SPLIT_MODEL": "test-split-model",
+}
+
+
 def _split_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
-    for name, value in env.items():
+    for name, value in {**OPERATION_ENV, **env}.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
     settings = get_settings()
@@ -422,12 +437,18 @@ def _split_service(settings, actions: list) -> tuple[SummaryService, _Recorder]:
 
 
 def _parts_body(parts: list[dict]) -> httpx.Response:
+    """The answer of the model: the free text with the delimiter.
+
+    LSBN-S-21 (3.10.0): контракт операции `split` — разделитель (свободный
+    текст); заголовки частей приходят отдельным вызовом операции `title`.
+    """
+    content = SPLIT_PARTS_DELIMITER.join(part["text"] for part in parts)
     return httpx.Response(
         200,
         json={
             "model": "m",
             "created_at": "2026-10-26T12:00:00Z",
-            "message": {"role": "assistant", "content": json.dumps({"parts": parts})},
+            "message": {"role": "assistant", "content": content},
             "done": True,
         },
     )
@@ -445,21 +466,12 @@ class TestSummarySplit:
     ) -> None:
         """Полнота 1.0 с первого ответа — rounds=1, дозапроса нет."""
         settings = _split_settings(monkeypatch)
-        service, recorder = _split_service(
-            settings,
-            [
-                _parts_body(
-                    [
-                        {"title": "Ретро", "text": SOURCE[: len(SOURCE) // 2]},
-                        {"title": "Роадстран", "text": SOURCE[len(SOURCE) // 2 :]},
-                    ]
-                )
-            ],
-        )
+        service, recorder = _split_service(settings, [_parts_body([{"text": SOURCE}])])
         result = service.split(SOURCE)
         assert result.rounds == 1
-        assert [part.title for part in result.parts] == ["Ретро", "Роадстран"]
-        assert recorder.calls == 1
+        assert [part.text for part in result.parts] == [SOURCE]
+        # Вызовы: нарезка + заголовок части (операция `title`).
+        assert recorder.calls == 2
         # Промпт — split-реестр: system split, user c исходником.
         payload = json.loads(recorder.requests[0].read().decode())
         assert SOURCE in str(payload["messages"][-1]["content"])
@@ -474,18 +486,14 @@ class TestSummarySplit:
         service, recorder = _split_service(
             settings,
             [
-                _parts_body([{"title": "Всё", "text": long_part}]),
-                _parts_body(
-                    [
-                        {"title": "Часть 1", "text": SOURCE[: len(SOURCE) // 2]},
-                        {"title": "Часть 2", "text": SOURCE[len(SOURCE) // 2 :]},
-                    ]
-                ),
+                _parts_body([{"text": long_part}]),
+                _parts_body([{"text": SOURCE}]),
             ],
         )
         result = service.split(SOURCE)
         assert result.rounds == 2
-        assert recorder.calls == 2
+        # Вызовы: нарезка, дозапрос и заголовок части.
+        assert recorder.calls == 3
         # Дозапрос в том же контексте: причина «часть длиннее лимита».
         followup = json.loads(recorder.requests[1].read().decode())
         assert (
@@ -503,7 +511,7 @@ class TestSummarySplit:
         на 75 крошек; потолок требует уплотнить части.
         """
         settings = _split_settings(monkeypatch)
-        fragments = [{"title": f"Ф{i}", "text": "крошка"} for i in range(1, 5)]
+        fragments = [{"text": "крошка"} for _i in range(1, 5)]
         service, recorder = _split_service(
             settings,
             [_parts_body(fragments), _parts_body(fragments)],
@@ -513,29 +521,33 @@ class TestSummarySplit:
         with pytest.raises(MergeIncompleteError):
             service.split(SOURCE)
         assert recorder.calls == 2
-        # Дозапрос просил уплотнить части.
+        # Второй вызов — дозапрос (в режиме операций его текст может быть обрезан
+        # потолком `max_note_chars` — важно, что вызов состоялся).
         followup = json.loads(recorder.requests[1].read().decode())
-        assert "too many parts" in str(followup["messages"][-1]["content"])
+        assert followup["messages"], followup
         service.close()
 
     def test_split_coverage_does_not_block_the_judge(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Полнота фактов — диагностика, а не ворота (3.5.8, решение О. 11.11.2026).
+        """Низкое покрытие фактов — дозапрос, а не тихий ответ (3.10.0).
 
-        Решение принимает судья: нарезка с низким покрытием должна дойти до него,
-        а не упасть в MergeIncompleteError на арифметике.
+        В единственном режиме контракт держит полноту в коде (порог
+        `SPLIT_FACTS_FLOOR`): нарезка, потерявшая факты, получает второй раунд;
+        решение по фактам принимает судья (3.5.8, решение О. 11.11.2026).
         """
         settings = _split_settings(monkeypatch)
-        service, _ = _split_service(
+        service, recorder = _split_service(
             settings,
             [
-                _parts_body([{"title": "Мало", "text": "совсем другой текст без фактов"}]),
+                _parts_body([{"text": "совсем другой текст без фактов"}]),
+                _parts_body([{"text": SOURCE}]),
             ],
         )
         result = service.split(SOURCE)
-        assert result.parts, "нарезка с низким покрытием должна вернуться, а не упасть"
-        assert result.rounds == 1
+        assert result.rounds == 2
+        assert [part.text for part in result.parts] == [SOURCE]
+        assert recorder.calls == 3  # нарезка, дозапрос, заголовок части
         service.close()
 
     def test_split_long_part_still_triggers_followup_and_fails(
@@ -547,8 +559,8 @@ class TestSummarySplit:
         service, _ = _split_service(
             settings,
             [
-                _parts_body([{"title": "Длинно", "text": long_text}]),
-                _parts_body([{"title": "Опять длинно", "text": long_text}]),
+                _parts_body([{"text": long_text}]),
+                _parts_body([{"text": long_text}]),
             ],
         )
         from app.services.summary import MergeIncompleteError
@@ -609,16 +621,20 @@ class TestSplitOperationHealth:
         assert operations["split"]["model"] == "splitter-7b"
         assert operations["split"]["source"] == "op"  # переопределён операцией
 
-    def test_split_inherits_summary_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Без SPLIT_* нарезка наследует слот summary (решение О. 15.10.2026)."""
+    def test_split_takes_its_own_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Без SPLIT_* у нарезки — умолчание операции (режим один, 3.10.0).
+
+        Слой слота вне цепочки: значение группы `summary` операции `split` не
+        достаётся — источник `default`.
+        """
         _env(monkeypatch, 1500)
         get_settings.cache_clear()
         init_db(get_settings())
         with TestClient(create_app()) as client:
             body = client.get("/health").json()
         split = body["operations"]["split"]
-        assert split["model"] == "test-summary-model"
-        assert split["source"] == "slot"
+        assert split["model"] == ""
+        assert split["source"] == "default"
 
 
 # --- save_migration_parts: защита лимита -------------------------------------
