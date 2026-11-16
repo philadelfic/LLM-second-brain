@@ -444,6 +444,10 @@ def test_registry_contains_worker_jobs_and_links(settings) -> None:
     (lsb-0011-01, обход `default`) и джоба `migration` (M2 3.4.0,
     `migration.py` регистрирует себя сама) — порядок в реестре задаётся
     импортом (`app.services` → links, migration, затем worker).
+
+    Режим операций (LSBN-S-21): цикл выжимки нарезан на три джобы
+    (`title`/`summarize`/`merge`, 3.9.0 LSBN-S-6) — джобы `summary` в
+    реестре нет.
     """
     worker = BackgroundWorker(settings, HashEmbedder(8), FixedSummarizer("С."))
     specs = {spec.name: spec for spec in build_job_specs(worker, settings)}
@@ -451,7 +455,9 @@ def test_registry_contains_worker_jobs_and_links(settings) -> None:
         "links",
         "migration",
         "embedding",
-        "summary",
+        "title",
+        "summarize",
+        "merge",
         "judge",
         "areas",
         "expiration",
@@ -459,7 +465,9 @@ def test_registry_contains_worker_jobs_and_links(settings) -> None:
     ]
     retry = settings.pending_retry_sec
     assert specs["embedding"].queue == "vector"
-    assert specs["summary"].queue == "summary"
+    assert specs["title"].queue == "title"
+    assert specs["summarize"].queue == "summarize"
+    assert specs["merge"].queue == "merge"
     assert specs["judge"].queue == "judge"
     assert specs["areas"].queue == "areas"
     assert specs["expiration"].queue is None  # очередь не наблюдаемая
@@ -483,7 +491,9 @@ def test_registry_contains_worker_jobs_and_links(settings) -> None:
     assert specs["migration"].wait_event is None
     assert specs["migration"].queue_empty is not None
     assert specs["migration"].queue_stat is not None
-    assert specs["migration"].slot == "summary"
+    # Режим операций (LSBN-S-21): слот нарезки — операция `split`
+    # (в режиме `legacy` был слот `summary`).
+    assert specs["migration"].slot == "split"
     # Джоба обхода default (lsb-0011): своя очередь и расписание из env;
     # форма «по интервалу + событие + перепроверка очереди» — сигнал `nodes`
     # будит петлю сразу после сшивания (lsb-0012), а `queue_empty` закрывает
@@ -494,7 +504,7 @@ def test_registry_contains_worker_jobs_and_links(settings) -> None:
     assert specs["nodes"].wait_event is not None
     assert specs["nodes"].queue_empty is not None
     assert specs["nodes"].queue_stat is not None
-    for name in ("embedding", "summary", "judge", "areas"):
+    for name in ("embedding", "title", "summarize", "merge", "judge", "areas"):
         assert specs[name].interval_sec == retry  # как было (FR-1.5)
     assert specs["expiration"].interval_sec == EXPIRATION_CLEANUP_INTERVAL_SEC
     # Форма «по интервалу + событие `embedding` + перепроверка очереди»
@@ -507,7 +517,9 @@ def test_registry_contains_worker_jobs_and_links(settings) -> None:
     assert specs["embedding"].wait_event is worker._embedding_event
     assert specs["embedding"].queue_empty is not None
     assert specs["expiration"].wait_event is None
-    assert specs["summary"].wait_event is not None
+    assert specs["title"].wait_event is not None
+    assert specs["summarize"].wait_event is not None
+    assert specs["merge"].wait_event is not None
     assert specs["judge"].wait_event is not None
     assert specs["areas"].wait_event is not None
     # Гигиена worker_jobs — idle-ветка embedding-джобы (пул 5).

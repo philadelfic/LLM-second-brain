@@ -139,7 +139,9 @@ def test_warnings_job_is_registered(settings: Settings) -> None:
     assert spec.enabled is True
     assert spec.wait_event is None  # форма «по интервалу»
     assert spec.queue_empty is not None and spec.queue_stat is not None
-    assert spec.slot == "summary"  # та же модель, что у джобы `nodes`
+    # LSBN-S-21: джоба работает операцией `classify` (та же модель, что у
+    # джобы `nodes` — классификатор).
+    assert spec.slot == "classify"
 
 
 def test_warnings_job_absent_without_classifier(settings: Settings) -> None:

@@ -136,7 +136,8 @@ def test_vector_queue_waits_on_embedding_break(settings, monkeypatch) -> None:
     worker = make_worker(settings, FailingEmbedder())
 
     assert worker.queues_health()["vector"]["pending"] == 1
-    worker._breakers["embedding"].note_failure(SlotOutcome.AUTH)
+    # LSBN-S-21: breaker операции векторизации — `embed`.
+    worker._breakers["embed"].note_failure(SlotOutcome.AUTH)
     stat = worker.queues_health()["vector"]
     assert stat["pending"] == 0
     assert stat["waiting"] == 1
@@ -159,14 +160,14 @@ def test_vector_age_survives_embedding_break(settings, monkeypatch) -> None:
     _backdate(settings, "notes", 1, 120)  # старейшая ждёт 120 с
     worker = make_worker(settings, FailingEmbedder())
 
-    worker._breakers["embedding"].note_failure(SlotOutcome.AUTH)  # разрыв открыт
+    worker._breakers["embed"].note_failure(SlotOutcome.AUTH)  # разрыв открыт
     stat = worker.queues_health()["vector"]
     assert stat["pending"] == 0
     assert stat["waiting"] == 2
     assert isinstance(stat["oldest_pending_sec"], int)
     assert stat["oldest_pending_sec"] >= 119
 
-    worker._breakers["embedding"].note_success()  # разрыв закрыт
+    worker._breakers["embed"].note_success()  # разрыв закрыт
     stat = worker.queues_health()["vector"]
     assert stat["pending"] == 2
     assert stat["waiting"] == 0
@@ -185,8 +186,11 @@ def test_queues_health_empty_db_age_is_null(settings) -> None:
     """
     clear_seeded_skills(settings)
     queues = make_worker(settings).queues_health()
+    # LSBN-S-21: в единственном режиме у снимка очередей есть и ключи
+    # ОПЕРАЦИЙ (3.9.0, LSBN-S-15).
     assert set(queues) == {
         "vector", "summary", "judge", "areas", "links", "nodes", "migration",
+        "summarize", "title", "merge", "classify", "embed",
     }
     for name, stat in queues.items():
         assert stat == (

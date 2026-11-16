@@ -197,10 +197,15 @@ def test_queues_health_empty_queues_are_null(settings) -> None:
     наблюдаема. Снимок миграции — её собственная форма (3 ключа, без
     waiting: pending/oldest_pending_sec/attention): миграции не было, таблицы
     migration_notes нет.
+
+    Режим операций (LSBN-S-21: режим слота — константа) добавляет ключи
+    операций (3.9.0, LSBN-S-15): `summarize`/`title`/`merge`/`classify`/
+    `embed` — счётчики ключа равны счётчикам его операции.
     """
     queues = make_worker(settings).queues_health()
     assert set(queues) == {
         "vector", "summary", "judge", "areas", "links", "nodes", "migration",
+        "summarize", "title", "merge", "classify", "embed",
     }
     for name, stat in queues.items():
         assert stat == (
@@ -231,6 +236,7 @@ def test_queues_health_matches_direct_sql(settings) -> None:
 
     assert set(queues) == {
         "vector", "summary", "judge", "areas", "links", "nodes", "migration",
+        "summarize", "title", "merge", "classify", "embed",
     }
     _assert_stat(queues["vector"], _sql_note_stat(settings, "vector_status"))
     _assert_stat(queues["summary"], _sql_note_stat(settings, "summary_status"))
