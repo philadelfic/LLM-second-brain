@@ -100,6 +100,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1531,6 +1532,29 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
     missing = [field for field in HEALTH_LEGACY if field not in snapshot]
     check("the legacy /health fields are present", not missing,
           f"missing: {missing}" if missing else "all present")
+    # LSBN-D-22: the /health count must match the DB the runner is attached to.
+    # If the runner reads a foreign copy of the DB, the scenarios read someone
+    # else's notes and the reds are false (defect D-1 of the 3.9.0 acceptance).
+    # This check runs INSIDE the runner — it works in every mode, including the
+    # container one, where the host port of /health is not reachable.
+    live = db_live_notes_count()
+    reported = snapshot.get("notes_count")
+    if live is not None and isinstance(reported, int) and live != reported:
+        # A note written between the two reads looks like a mismatch — one more
+        # round separates a race from a foreign DB.
+        snapshot = await refresh_health(rest)
+        reported = snapshot.get("notes_count")
+        live = db_live_notes_count()
+    if live is None:
+        warn("the notes_count cross-check (the DB is not readable)",
+             f"DB {CFG['db']} — the cross-check did not run")
+    elif not isinstance(reported, int):
+        warn("the notes_count cross-check (/health does not report the count)",
+             f"notes_count={reported!r}")
+    else:
+        check("the /health notes_count matches the connected DB",
+              live == reported,
+              f"/health={reported}, live notes in {CFG['db']}={live}")
     check(f"/health.version == {CFG['expect_version']!r}",
           snapshot.get("version") == CFG["expect_version"],
           f"got {snapshot.get('version')!r}")
@@ -2427,6 +2451,40 @@ def db_count(sql: str, params: tuple = ()) -> int | None:
     """One integer out of the contour DB (`COUNT(*) AS c`); None — not readable."""
     rows, _err = db_try(sql, params)
     return int(rows[0]["c"]) if rows else None
+
+
+def db_live_notes_count() -> int | None:
+    """Live notes in the DB the runner is attached to (deleted_at IS NULL).
+
+    The runner container runs as a non-root user, and the contour DB is a
+    root-owned WAL database: sqlite refuses to open it read-only (it wants to
+    create the -shm file next to it). Then the count is taken from a copy in a
+    temp dir — the -wal is copied along, so the number is the current one.
+    """
+    rows, _err = db_try("SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL")
+    if rows:
+        return int(rows[0]["c"])
+    path = Path(CFG["db"])
+    if not path.exists():
+        return None
+    tmp_dir = tempfile.mkdtemp(prefix="lsb-accept-db-")
+    try:
+        copy = Path(tmp_dir) / path.name
+        shutil.copyfile(path, copy)
+        wal = Path(f"{path}-wal")
+        if wal.exists():
+            shutil.copyfile(wal, Path(f"{copy}-wal"))
+        conn = sqlite3.connect(str(copy))
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL").fetchone()
+            return int(row[0]) if row else None
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — an unreadable DB is a fact, not a crash
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def queue_numbers(snapshot: dict, queue: str) -> dict[str, Any]:
