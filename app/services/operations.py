@@ -776,7 +776,7 @@ def legacy_slot_env_warnings(settings: "Settings") -> list[tuple[str, str]]:
                 "mode (SLOT_MODEL=operation) - the slot layer is out of the "
                 "chain; use the operation env names instead: "
                 + ", ".join(equivalents)
-                + ". The old group names are removed in 3.10.0.",
+                + ". In the `legacy` mode the old group names stay in force.",
             )
         )
     return warnings
