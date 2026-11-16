@@ -3199,10 +3199,9 @@ class BackgroundWorker:
                     waiting for a human); `waiting = attention`. The age
                     (3.3.1, LSBN-S-3) — over ALL of the pending jobs (an
                     attention-only state must not give `null`). The jobs are
-                    read under the slot values of the mode — the legacy value
-                    `summary` and the operation name `merge` in the `operation`
-                    mode (the migration of the values is release 3.9.0,
-                    LSBN-S-14; the reader covers both).
+                    read under the operation name `merge`; the reader also
+                    covers the old value `summary` of the database (the
+                    migration of the values is release 3.9.0, LSBN-S-14).
 
         """
         self._ensure_job_table()
@@ -3367,9 +3366,8 @@ class BackgroundWorker:
                 [_embed_input(row["title"], row["text"]) for row in rows]
             )
         except EmbeddingError as exc:
-            # Release 3.9.0 (LSBN-S-13): in the `operation` mode the failure is
-            # a failure of the `embed` operation (its own breaker); the `legacy`
-            # mode keeps the path as it was (no event, no breaker).
+            # Release 3.9.0 (LSBN-S-13): the failure is a failure of the `embed`
+            # operation (its own breaker).
             self._note_embed_failure(
                 EMBEDDING_JOB,
                 exc,
@@ -4537,12 +4535,10 @@ class BackgroundWorker:
                     the next default-note classification or the next sweep run: groups are
                     not lost, they just reach the threshold later.
 
-                    Release 3.9.0 (LSBN-S-8): in the `operation` mode the structural
-                    judge has its OWN breaker — while it is closed the judge is not
-                    called (the candidate waits), and its failure is recorded at that
-                    breaker (the dedup judge's breaker is not touched). The `legacy`
-                    mode is unchanged: the failures stay inside the trigger and the
-                    whole slot group shares one breaker.
+                    Release 3.9.0 (LSBN-S-8): the structural judge has its OWN
+                    breaker — while it is closed the judge is not called (the
+                    candidate waits), and its failure is recorded at that
+                    breaker (the dedup judge's breaker is not touched).
 
                     Release 3.9.0 (LSBN-S-10): the same for the `describe`
                     operation — its own breaker: while it is closed the
