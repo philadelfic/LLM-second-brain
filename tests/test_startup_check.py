@@ -37,7 +37,7 @@ from app.services.llm_client import (
     LLMClient,
     SlotSpec,
 )
-from app.services.operations import OPERATIONS, OPERATION_FIELDS
+from app.services.operations import OPERATION_FIELDS, OPERATION_NAMES
 
 # The env of the OPERATIONS: the mode of the slot layer is one (3.10.0), so
 # the operations own their addresses. An operation without an address is not a
@@ -58,7 +58,7 @@ def operation_env_names() -> set[str]:
     в контур и не проверяется на старте.
     """
     names: set[str] = set()
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         for field in OPERATION_FIELDS:
             names.add(f"{operation.upper()}_{field.upper()}")
     return {name for name in names if not name.startswith("JUDGE_")}

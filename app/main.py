@@ -42,11 +42,9 @@ from app.services.llm_client import (
     SlotSpec,
 )
 from app.services.operations import (
-    OPERATIONS,
+    OPERATION_NAMES,
     OPERATION_REGISTRY,
     SLOT_MODEL_OPERATION,
-    legacy_slot_env_warnings,
-    no_output_limits_warnings,
     operation_enabled,
     operation_mode,
     unknown_operation_warnings,
@@ -122,14 +120,15 @@ def _startup_slots(
     return _operation_startup_slots(services, settings) + _decision_slot(services)
 
 
-# The PRIMARY operation of a slot group: its check initializes the health
-# flag of the group (`last_attempt_ok`). The other operations of the group
-# are checked, but the flag is not touched — the flag is about the service,
-# not about every operation of it.
-_OPERATION_PRIMARY: dict[str, str] = {
-    "summary": "summarize",
+# The service behind an operation: the health flag of the service is
+# initialized by the check of the PRIMARY operation of the group it replaced
+# (LSBN-S-21, 3.10.0: the groups are gone — the operation names the service
+# directly). The other operations are checked, but their flag is not touched —
+# the flag is about the service, not about every operation of it.
+_OPERATION_SERVICE: dict[str, str] = {
+    "summarize": "summary",
     "judge": "judge",
-    "embedding": "embed",
+    "embed": "embedding",
 }
 
 
@@ -180,10 +179,10 @@ def _operation_startup_slots(
             continue
         if not _operation_in_use(operation, client.spec, settings):
             continue
-        group = OPERATIONS.get(operation)
+        service_name = _OPERATION_SERVICE.get(operation)
         service: object | None = None
-        if group is not None and _OPERATION_PRIMARY.get(group) == operation:
-            service = health_services.get(group)
+        if service_name is not None:
+            service = health_services.get(service_name)
         slots.append((operation, client, service))
     return slots
 
@@ -281,16 +280,16 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
     like `MERG_MODEL`) — not fatal, the service starts. Called at startup
     (lifespan), after the slot checks.
 
-    Release 3.9.0 (LSBN-S-16): plus the WARN about a legacy slot-group env
-    (`SUMMARY_MODEL`, `EMBEDDING_MODEL`, ...) in the `operation` mode — such a
-    name does not act there, so the startup names the equivalent operation env
-    names. Not fatal; the `legacy` mode is silent.
+    LSBN-S-19 (fix cycle 2): an operation that is NOT in use (switched off, or
+    without an address) is silent here too — a warning about an operation the
+    contour does not call is noise.
 
-    LSBN-S-19 (fix cycle 2): in the `operation` mode an operation that is
-    NOT in use (switched off, or without an address) is silent here too — a
-    warning about an operation the contour does not call is noise.
+    LSBN-S-21 (3.10.0): the old slot-group names (`SUMMARY_MODEL`,
+    `EMBEDDING_MODEL`, ...) are not read by any branch of the code — there is
+    nothing to warn about them any more (the warning line is gone with the
+    group layer).
     """
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         spec, sources = SlotSpec.for_operation(operation, settings)
         if "op" not in sources.values():
             continue
@@ -316,31 +315,6 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
             extra={
                 "event": "unknown_operation_warning",
                 "code": "unknown_operation",
-                "text": text,
-            },
-        )
-    # LSBN-S-16: a legacy slot-group env (`SUMMARY_MODEL`, `EMBEDDING_MODEL`,
-    # ...) does not act in the `operation` mode — a WARN (not fatal) that names
-    # the equivalent operation env names. The `legacy` mode is silent.
-    for _code, text in legacy_slot_env_warnings(settings):
-        logger.warning(
-            text,
-            extra={
-                "event": "legacy_slot_env_warning",
-                "code": "legacy_slot_env",
-                "text": text,
-            },
-        )
-    # LSBN-S-19: a `*_NO_OUTPUT_LIMITS` flag of the slot layer does not act in
-    # the `operation` mode — and there is no per-operation equivalent, so the
-    # operator has to know that the flag is ignored. The `legacy` mode is
-    # silent (the flag acts there).
-    for _code, text in no_output_limits_warnings(settings):
-        logger.warning(
-            text,
-            extra={
-                "event": "operation_flag_warning",
-                "code": _code,
                 "text": text,
             },
         )

@@ -7,32 +7,19 @@
     impossible. The registry cuts slot groups into OPERATIONS: a flat env
     override `<OP>_<FIELD>` (no `OP_` prefix) acts over the slot env.
 
-    The resolution chain per field: operation env -> slot env -> default (the
-    existing Settings fields). `None` at an operation field = "not set" - the slot
-    is inherited, so a partial override (only `MERGE_MODEL`) is the norm.
-    Operations without overrides behave exactly as before.
-
     Release 3.9.0 (LSBN-S-5): the OPERATION REGISTRY - `OperationSpec` +
-    `OPERATION_REGISTRY` (ten operations with their contract) and the mode flag
-    `SLOT_MODEL` (`legacy` | `operation`). In the `operation` mode the slot
-    layer does not take part in the chain ("operation env -> default") and the
-    breaker of an operation is its own. The `legacy` mode keeps the historical
-    behaviour in every respect - the flag is the ONE switch (the design, B2).
+    `OPERATION_REGISTRY` (ten operations with their contract).
 
-    Release 3.10.0 (LSBN-S-21): the flag is GONE - there is ONE mode
-    (`operation`): the mode is a CONSTANT of the code (`slot_model()`), and the
-    `legacy` mode with its declaration is removed.
-
-    Release 3.9.0 (LSBN-S-16): the env NAMES of the operations (`<OP>_*`) and the
-    WARN about the old slot-group names (`SUMMARY_*`, `EMBEDDING_*`). In the
-    `operation` mode an old group name does not act (the slot layer is out of the
-    chain), so the startup warns and names the equivalent operation env names.
-    The old group names are removed in 3.10.0.
+    Release 3.10.0 (LSBN-S-21): the slot layer is GONE from the code - there is
+    ONE model, the operation. The resolution chain per field is
+    `operation env -> default` (the group layer does not take part), the
+    breaker of an operation is its own, and the flag `SLOT_MODEL` is not a
+    setting any more (`slot_model()` is a CONSTANT of the code).
 
     The boundaries (the brief decisions):
     - the `SPLIT_*` slot as a separate slot group stays retired - the registry
-      does not restore it; `split` remains an OPERATION of the summary slot
-      (registered ahead of use, like `describe` - not called today);
+      does not restore it; `split` remains an OPERATION (registered ahead of
+      use, like `describe` - not called today);
     - an operation override acts on the primary (generative) path only; the
       reserve slot (decision, the F-12 mechanics) is senior: switching to the
       reserve takes the `DECISION_*` settings with its model;
@@ -50,31 +37,15 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from pydantic_core import PydanticUndefined
-
 from app.services.slot_budget import resolve_budgets
 
 if TYPE_CHECKING:  # annotations only - the module stays pure
     from app.config import Settings
 
-# The "operation name -> slot group" registry (LSBN-F-34, brief decision No1). The order
-# is part of the contract (/health.operations lists operations in this order).
-OPERATIONS: dict[str, str] = {
-    "summarize": "summary",
-    "title": "summary",
-    "merge": "summary",
-    "split": "summary",
-    "classify": "summary",
-    "describe": "summary",
-    "judge": "judge",
-    "structure_judge": "judge",
-    "embed": "embedding",
-}
-
 # The override fields (the brief's decision No1): the flat env `<OP>_<FIELD>`.
 # The order is part of the contract (/health and the tests list the sources this way).
 # LSBN-T-33: `reasoning_num_predict` - the operation's REASONING budget (apart from
-# the answer budget `num_predict`); its slot layer is one for all slots - the global
+# the answer budget `num_predict`); its default layer is the global
 # `slot_reasoning_num_predict` (see resolve_operation).
 OPERATION_FIELDS: tuple[str, ...] = (
     "model",
@@ -119,13 +90,11 @@ class OperationSpec:
     """One operation of the registry (release 3.9.0, LSBN-S-5).
 
             name - the operation name: the env prefix `<OP>` and the breaker
-            key of the `operation` mode;
+            key of the operation;
             contract - the shape of the answer the operation expects (B7): a
             fact about the code, not an operator switch;
             enabled - the code state of the operation (the operator's switch
             is the per-operation env `<OP>_ENABLED`);
-            legacy_slot - the slot group the operation lives in today (the
-            `legacy` mode);
             fields - the flat env fields of the operation (`<OP>_<FIELD>`);
             pause_after / pause_sec - the code defaults of the operation's
             thresholds: None = "not set" -> the global base applies (the
@@ -137,7 +106,6 @@ class OperationSpec:
     name: str
     contract: str
     enabled: bool
-    legacy_slot: str | None
     fields: tuple[str, ...]
     pause_after: int | None = None
     pause_sec: int | None = None
@@ -145,63 +113,53 @@ class OperationSpec:
 
 # The registry of the ten operations (release 3.9.0, LSBN-S-5). The order is
 # part of the contract (the health block lists the operations this way).
-# `OPERATIONS` above stays the LEGACY layer (operation -> slot group) and is
-# not rewritten: the `legacy` mode keeps reading it.
 OPERATION_REGISTRY: dict[str, OperationSpec] = {
     "summarize": OperationSpec(
         name="summarize",
         contract="text",
         enabled=True,
-        legacy_slot="summary",
         fields=OPERATION_FIELDS,
     ),
     "title": OperationSpec(
         name="title",
         contract="text",
         enabled=True,
-        legacy_slot="summary",
         fields=OPERATION_FIELDS,
     ),
     "merge": OperationSpec(
         name="merge",
         contract="parts-by-delimiter",
         enabled=True,
-        legacy_slot="summary",
         fields=OPERATION_FIELDS,
     ),
     "split": OperationSpec(
         name="split",
         contract="parts-by-delimiter",
         enabled=True,
-        legacy_slot="summary",
         fields=OPERATION_FIELDS,
     ),
     "classify": OperationSpec(
         name="classify",
         contract="label",
         enabled=True,
-        legacy_slot="summary",
         fields=OPERATION_FIELDS,
     ),
     "describe": OperationSpec(
         name="describe",
         contract="text",
         enabled=True,
-        legacy_slot="summary",
         fields=OPERATION_FIELDS,
     ),
     "judge": OperationSpec(
         name="judge",
         contract="marker",
         enabled=True,
-        legacy_slot="judge",
         fields=OPERATION_FIELDS,
     ),
     "structure_judge": OperationSpec(
         name="structure_judge",
         contract="marker",
         enabled=True,
-        legacy_slot="judge",
         fields=OPERATION_FIELDS,
     ),
     "embed": OperationSpec(
@@ -212,19 +170,25 @@ OPERATION_REGISTRY: dict[str, OperationSpec] = {
         # embedding operation is settled in a later stage of the release).
         contract="text",
         enabled=True,
-        legacy_slot="embedding",
         fields=OPERATION_FIELDS,
     ),
     "decision": OperationSpec(
         name="decision",
         contract="probability",
         enabled=True,
-        # The reserve decision slot (F-12) is its own slot group; the
-        # operation has NO job queue (it answers questions).
-        legacy_slot="decision",
+        # The reserve decision slot (F-12): the operation has NO job queue
+        # (it answers questions).
         fields=OPERATION_FIELDS,
     ),
 }
+
+# The operations of the registry that own a client of the pipeline (the order
+# is the contract of `/health.operations` and of the clients' assembly). The
+# `decision` operation is not among them: the reserve slot (F-12) has its own
+# client (`SlotSpec.for_decision`) and its own health entry.
+OPERATION_NAMES: tuple[str, ...] = tuple(
+    name for name in OPERATION_REGISTRY if name != "decision"
+)
 
 # An operation field -> a SlotSpec attribute (llm_client.SlotSpec): the operation timeout
 # lands in the client read timeout; the rest map by name.
@@ -252,53 +216,16 @@ OPERATION_FIELD_DEFAULTS: dict[tuple[str, str], object] = {
 }
 
 # The known top-level env prefixes (for the WARN about an unknown operation
-# name): the registry operations + the slot groups + the shared slot parameters.
-KNOWN_ENV_PREFIXES: frozenset[str] = frozenset(OPERATIONS) | {
-    "embedding",
-    "summary",
-    "judge",
-    "decision",
-}
+# name): the registry operations — the only prefixes that act (LSBN-S-21,
+# 3.10.0: the slot groups are gone with their layer, so `SUMMARY_*` and
+# `EMBEDDING_*` are no longer known names — they reach nothing).
+KNOWN_ENV_PREFIXES: frozenset[str] = frozenset(OPERATION_REGISTRY)
 
 # The env names of the REMOVED mode (release 3.10.0, LSBN-S-21): the flag
 # `SLOT_MODEL` is not a setting any more — the name is known (it is not a
 # typo), it is accepted and ignored. A value other than `operation` is a fatal
 # refusal at the startup (app/main.py).
 REMOVED_MODE_ENV_NAMES: frozenset[str] = frozenset({"SLOT_MODEL"})
-
-# --- the legacy slot-group env (release 3.9.0, LSBN-S-16) ----------------
-# The slot groups whose env prefix is NOT an operation name. In the `operation`
-# mode the slot layer does not take part in the chain ("operation env ->
-# default"), so a set old group name reaches NOTHING - it must WARN (not fail)
-# and name the equivalent operation env names.
-#
-# `judge` and `decision` are NOT here: their prefixes ARE operation env names
-# (`JUDGE_*` is the env of the `judge` operation, `DECISION_*` is the env of
-# the `decision` operation - the owner's decision Q2), so such a name acts and
-# warns about nothing. The old group names are removed in 3.10.0.
-LEGACY_SLOT_GROUP_OPERATIONS: dict[str, tuple[str, ...]] = {
-    "summary": ("summarize", "title", "merge", "split", "classify", "describe"),
-    "embedding": ("embed",),
-}
-
-# The LLM-config fields of a slot group - the ones with an operation
-# counterpart. The other group settings (EMBEDDING_DIM, EMBEDDING_BATCH_SIZE,
-# SUMMARY_SHORT_TEXT_CHARS, MAX_SUMMARY_CHARS, ...) are global settings: they
-# act in every mode and never warn.
-LEGACY_SLOT_GROUP_FIELDS: dict[str, tuple[str, ...]] = {
-    "summary": (
-        "provider",
-        "base_url",
-        "api_key",
-        "model",
-        "model_type",
-        "think",
-        "num_predict",
-        "timeout_sec",
-        "context_tokens",
-    ),
-    "embedding": ("provider", "base_url", "api_key", "model"),
-}
 
 # The "flat operator" env mask: `<PREFIX>_<FIELD>` over the registry fields
 # (the configuration fields of an operation + its control fields).
@@ -319,29 +246,6 @@ def env_name(operation: str, field: str) -> str:
 def _settings_field(operation: str, field: str) -> str:
     """The Settings field name of the operation's flat env (pydantic reads env itself)."""
     return f"{operation}_{field}"
-
-
-def _slot_settings_field(slot: str, field: str) -> str:
-    """The Settings field name of a slot group (provider/model/... per the 4.2.8 canon)."""
-    return f"{slot}_{field}"
-
-
-def _source_of(settings: "Settings", settings_field: str) -> str:
-    """The value source of the slot layer: `slot` (set by the operator) | `default`.
-
-            Required fields (`SUMMARY_MODEL` etc., no default) are always `slot`;
-            optional ones compare against the declared Settings default: equal to the
-            default -> `default`, different -> `slot`. Fields a slot does not have
-            (for example, `embedding_think`) - `default`.
-
-    """
-    field_info = type(settings).model_fields.get(settings_field)
-    if field_info is None:
-        return "default"
-    value = getattr(settings, settings_field)
-    if field_info.default is PydanticUndefined or field_info.default != value:
-        return "slot"
-    return "default"
 
 
 def slot_model(settings: "Settings") -> str:
@@ -368,21 +272,16 @@ def operation_mode(settings: "Settings") -> bool:
 
 
 def breaker_key(operation: str, settings: "Settings") -> str:
-    """The breaker dictionary key of an operation.
+    """The breaker dictionary key of an operation: the operation name.
 
-            `operation` mode - the operation name (one breaker per operation);
-            `legacy` mode - the slot group of the operation (as before).
+            LSBN-S-21 (3.10.0): the slot groups are gone — there is one breaker
+            per operation, and the breakers of the operations stay isolated
+            (a failure of one operation never touches the others).
 
     """
-    if operation_mode(settings):
-        return operation
-    slot = OPERATIONS.get(operation)
-    if slot is not None:
-        return slot
-    spec = OPERATION_REGISTRY.get(operation)
-    if spec is None:
+    if operation not in OPERATION_REGISTRY:
         raise ValueError(f"неизвестная операция: {operation}")
-    return spec.legacy_slot or operation
+    return operation
 
 
 def pause_after(operation: str, settings: "Settings") -> int:
@@ -443,58 +342,19 @@ def resolve_operation(
 ) -> tuple[dict[str, object], dict[str, str]]:
     """The operation fields' effective values and each one's source: (values, sources).
 
-            The chain depends on the slot model (release 3.9.0, LSBN-S-5):
-            `legacy` - operation env -> slot env -> default (as before);
-            `operation` - operation env -> default (the slot layer does not
-            take part).
+            The chain is the operation's own: `operation env -> default` (the
+            design, B1). The slot groups are GONE from the code (LSBN-S-21,
+            3.10.0) — the layer does not take part in the chain any more.
 
             values - ONLY the fields set by the flat operation env (the `op` layer);
-            sources - the full coverage of OPERATION_FIELDS: `op` | `slot` |
-            `default`. An operation whose name equals the slot group (`judge`) has no
-            separate layer - its env IS the slot env (`JUDGE_*`), the sources are
-            honestly the slot layer's. `merge_num_predict` (a historical field,
-            config.py) is already an operation env: a value of 0 ("auto") counts as
-            SET by the operation - the behavior unchanged (slot inheritance for merge
-            stays off).
-            The exception - `reasoning_num_predict` (LSBN-T-33): it has no slot-group
-            fields, so the operation layer is read for `judge` too
-            (`JUDGE_REASONING_NUM_PREDICT`), and the slot layer is the global
-            `slot_reasoning_num_predict`.
+            sources - the full coverage of OPERATION_FIELDS: `op` | `default`.
+            `merge_num_predict` (a historical field, config.py) is already an
+            operation env: a value of 0 ("auto") counts as SET by the operation.
+            An empty value is "not set" (the rule of the config validator): its
+            source is `default`, not `op` (an empty model with the source `op`
+            is a lie).
 
-    """
-    if operation_mode(settings):
-        return _resolve_operation_mode(operation, settings)
-    slot = OPERATIONS.get(operation)
-    if slot is None:
-        raise ValueError(f"неизвестная операция: {operation}")
-    sources: dict[str, str] = {}
-    values: dict[str, object] = {}
-    for field in OPERATION_FIELDS:
-        if operation != slot or field == "reasoning_num_predict":
-            value = getattr(settings, _settings_field(operation, field), None)
-            if value is not None:
-                values[field] = value
-                sources[field] = "op"
-                continue
-        slot_field = (
-            "slot_reasoning_num_predict"
-            if field == "reasoning_num_predict"
-            else _slot_settings_field(slot, field)
-        )
-        if type(settings).model_fields.get(slot_field) is not None:
-            sources[field] = _source_of(settings, slot_field)
-        else:
-            sources[field] = "default"
-    return values, sources
-
-
-def _resolve_operation_mode(
-    operation: str, settings: "Settings"
-) -> tuple[dict[str, object], dict[str, str]]:
-    """The `operation` mode chain: the operation env over the code defaults.
-
-            The slot group does NOT take part (the design, B1): a field the
-            operation does not set has the source `default`. The global
+            The exception - `reasoning_num_predict` (LSBN-T-33): the global
             `SLOT_REASONING_NUM_PREDICT` stays the default layer of the
             reasoning budget (a global safeguard, the owner's decision Q4).
 
@@ -507,10 +367,8 @@ def _resolve_operation_mode(
         value = getattr(settings, _settings_field(operation, field), None)
         if value is None or (isinstance(value, str) and not value.strip()):
             # LSBN-S-19: an empty value is "not set" (the rule of the config
-            # validator). The group fields of the `judge` operation fall back
-            # to "" in the `operation` mode, and the source of an unset value
-            # must be `default` — not `op` (an empty model with the source
-            # `op` is a lie).
+            # validator) — the source of an unset value must be `default`,
+            # not `op`.
             sources[field] = "default"
             continue
         values[field] = value
@@ -520,41 +378,32 @@ def _resolve_operation_mode(
 
 def operation_overrides_active(settings: "Settings") -> bool:
     """At least one operation is overridden by flat env (the `op` layer)."""
-    return any(resolve_operation(operation, settings)[1].get("op") for operation in OPERATIONS)  # noqa: E501
+    return any(
+        resolve_operation(operation, settings)[1].get("op")
+        for operation in OPERATION_NAMES
+    )
 
 
 def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object]:
     """The operation budgets for /health.operations (LSBN-T-33, the brief 3.7).
 
             The effective field values are assembled by the same chain as
-            `for_operation` (operation env -> slot layer -> default), then the split
-            budget is computed (`slot_budget.resolve_budgets`, a pure function - no
+            `for_operation` (operation env -> default), then the split budget is
+            computed (`slot_budget.resolve_budgets`, a pure function - no
             import cycle). `prompt_tokens=0` - this is the operation's CONFIGURED
             ceiling (the maximum), not a specific call's budget: the actual budgets
             live in `ChatMeta` and the journal (`slot_call`). `think=None`/True -
             thinking allowed (the reserve counts); False - not (sent = the answer).
-            An unset operation's effective think - the slot group's flag.
 
     """
-    slot = OPERATIONS.get(operation)
     values, _sources = resolve_operation(operation, settings)
 
     def effective(field: str, fallback: object) -> object:
         if field in values:
             return values[field]
-        if operation_mode(settings):
-            # The slot layer does not take part; only the global safeguard of
-            # the reasoning budget stays as the default layer.
-            if field == "reasoning_num_predict":
-                return settings.slot_reasoning_num_predict
-            return fallback
-        slot_field = (
-            "slot_reasoning_num_predict"
-            if field == "reasoning_num_predict"
-            else _slot_settings_field(slot or "", field)
-        )
-        if type(settings).model_fields.get(slot_field) is not None:
-            return getattr(settings, slot_field)
+        # The global safeguard of the reasoning budget stays the default layer.
+        if field == "reasoning_num_predict":
+            return settings.slot_reasoning_num_predict
         return fallback
 
     budgets = resolve_budgets(
@@ -579,47 +428,26 @@ def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object
 def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
     """The /health.operations snapshot: {operation: {model, provider, source, budgets}}.
 
-            `source` - the source of the operation's MODEL (`op` | `slot` |
-            `default`); with LSBN-T-33 the budgets sit next to it
+            `source` - the source of the operation's MODEL (`op` | `default`);
+            with LSBN-T-33 the budgets sit next to it
             (`answer_budget`/`reasoning_budget`/`sent_budget` + their sources) - the
             operation's configured ceiling with an empty prompt. Addresses and keys
             are deliberately absent (the brief's decision No4): /health is open
             without Bearer; the address lives in the journal (`slot_call`) and the job
             error event.
 
-            LSBN-S-19 (3.10.0): the block shows the EFFECTIVE value of the
-            operation, not the value of the slot group. In the `operation` mode
-            the group value does not act, so it is not shown: an operation
-            without its own model is visible as an empty model with the source
-            `default` ("not configured"). The `legacy` mode is byte-for-byte as
-            before (the group value is the effective one there).
+            The block shows the EFFECTIVE value of the operation (LSBN-S-19): the
+            slot group does not act, so it is not shown — an operation without its
+            own model is visible as an empty model with the source `default`
+            ("not configured").
 
     """
     block: dict[str, dict[str, object]] = {}
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         values, sources = resolve_operation(operation, settings)
-        if operation_mode(settings):
-            # The slot layer is out of the chain: the value of the operation
-            # is the value that acts. An unset model is "" (with the source
-            # `default`) — the group model must not be shown here.
-            model = str(values.get("model") or "")
-            provider = str(values.get("provider") or DEFAULT_PROVIDER)
-        else:
-            model = str(
-                getattr(settings, _settings_field(operation, "model"), None)
-                or getattr(
-                    settings, _slot_settings_field(OPERATIONS[operation], "model")
-                )
-            )
-            provider = str(
-                getattr(settings, _settings_field(operation, "provider"), None)
-                or getattr(
-                    settings, _slot_settings_field(OPERATIONS[operation], "provider")
-                )
-            )
         entry: dict[str, object] = {
-            "model": model,
-            "provider": provider,
+            "model": str(values.get("model") or ""),
+            "provider": str(values.get("provider") or DEFAULT_PROVIDER),
             "source": sources["model"],
         }
         entry.update(_operation_budgets(operation, settings))
@@ -689,119 +517,9 @@ def unknown_operation_warnings(
             (
                 "unknown_operation",
                 f"unknown operation env {name} — operation names are: "
-                + ", ".join(sorted(OPERATIONS))
+                + ", ".join(sorted(OPERATION_NAMES))
                 + "; the variable is ignored (typo? check the registry in "
                 "docs/CONFIG.md).",
-            )
-        )
-    return warnings
-
-
-def legacy_slot_env_plan(settings: "Settings") -> list[tuple[str, tuple[str, ...]]]:
-    """The legacy slot-group env names that do not act + their equivalents.
-
-            Release 3.9.0 (LSBN-S-16): in the `operation` mode the slot layer
-            does not take part in the chain ("operation env -> default"), so a
-            set old group name (`SUMMARY_MODEL`, `EMBEDDING_MODEL`, ...) reaches
-            nothing. The plan lists every such name with the operation env
-            names that replace it.
-
-            The `legacy` mode returns an EMPTY plan: the old names are still in
-            force (they are removed in 3.10.0) and nothing is warned about.
-
-            The global `SLOT_*` knobs are not in the plan: they are the
-            safeguards and the base of the per-operation thresholds (the owner's
-            decision Q4) - they act in every mode.
-
-    """
-    if not operation_mode(settings):
-        return []
-    plan: list[tuple[str, tuple[str, ...]]] = []
-    for group, operations in LEGACY_SLOT_GROUP_OPERATIONS.items():
-        for field in LEGACY_SLOT_GROUP_FIELDS[group]:
-            name = f"{group.upper()}_{field.upper()}"
-            if name not in os.environ:
-                continue
-            plan.append((name, tuple(env_name(op, field) for op in operations)))
-    return plan
-
-
-# The slot-group flags that have NO per-operation equivalent (LSBN-S-19): in the
-# `operation` mode the slot layer is out of the chain, so the flag does not act
-# — and there is nothing to replace it with (the operation env has no
-# NO_OUTPUT_LIMITS field; the env surface of the release is fixed).
-NO_OUTPUT_LIMITS_FLAGS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    (
-        "SUMMARY_NO_OUTPUT_LIMITS",
-        "summary_no_output_limits",
-        LEGACY_SLOT_GROUP_OPERATIONS["summary"],
-    ),
-    (
-        "JUDGE_NO_OUTPUT_LIMITS",
-        "judge_no_output_limits",
-        ("judge", "structure_judge"),
-    ),
-)
-
-
-def no_output_limits_warnings(settings: "Settings") -> list[tuple[str, str]]:
-    """The WARN about a `*_NO_OUTPUT_LIMITS` flag in the `operation` mode.
-
-            LSBN-S-19 (3.10.0): the flag belongs to the slot layer. In the
-            `operation` mode the layer is out of the chain, so the flag is
-            IGNORED — and there is no per-operation equivalent (the operation
-            env has no NO_OUTPUT_LIMITS field), so the operator cannot replace
-            it. The warning is NOT fatal: the service starts, but the operator
-            sees that the output limits stay in force.
-
-            The `legacy` mode is SILENT (the flag acts there).
-
-    """
-    if not operation_mode(settings):
-        return []
-    warnings: list[tuple[str, str]] = []
-    for name, field, operations in NO_OUTPUT_LIMITS_FLAGS:
-        if not bool(getattr(settings, field, False)):
-            continue
-        warnings.append(
-            (
-                "no_output_limits_not_applicable",
-                f"{name} does not act in the `operation` mode "
-                "(SLOT_MODEL=operation) - the slot layer is out of the chain, "
-                "so the flag is ignored; there is no per-operation equivalent "
-                "(the operation env has no NO_OUTPUT_LIMITS field), so the "
-                "output limits stay in force for: "
-                + ", ".join(operations)
-                + ".",
-            )
-        )
-    return warnings
-
-
-def legacy_slot_env_warnings(settings: "Settings") -> list[tuple[str, str]]:
-    """The WARN about a legacy slot-group env in the `operation` mode.
-
-            The old group names do not act in the `operation` mode - the startup
-            says so and names the equivalent operation env names (the example of
-            the brief: `SUMMARY_MODEL` -> `SUMMARIZE_MODEL` / `TITLE_MODEL` /
-            `MERGE_MODEL` / `SPLIT_MODEL` / `CLASSIFY_MODEL` / `DESCRIBE_MODEL`).
-            The warning is NOT fatal: the service starts.
-
-            The `legacy` mode is SILENT (the old names are in force until
-            3.10.0) and the global `SLOT_*` knobs are never mentioned (the
-            owner's decision Q4).
-
-    """
-    warnings: list[tuple[str, str]] = []
-    for name, equivalents in legacy_slot_env_plan(settings):
-        warnings.append(
-            (
-                "legacy_slot_env",
-                f"legacy slot-group env {name} does not act in the `operation` "
-                "mode (SLOT_MODEL=operation) - the slot layer is out of the "
-                "chain; use the operation env names instead: "
-                + ", ".join(equivalents)
-                + ". In the `legacy` mode the old group names stay in force.",
             )
         )
     return warnings

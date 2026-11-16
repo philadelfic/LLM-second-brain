@@ -2,9 +2,10 @@
 
 The `legacy` mode of the slot layer is cut out of the code: the group layer is
 out of the chain, so the old group names (`SUMMARY_*`, `EMBEDDING_*`) do not
-act at all — they are not even read by the configuration. The startup WARN
-names the equivalent operation env names — a warning, NOT a fatal error (the
-service starts).
+act at all — they are not even read by the configuration. The warning line
+about them is GONE with the layer: the names are not read, so there is nothing
+to warn about; the typo scanner of the operation names speaks about them as
+what they are now — unknown names that are ignored.
 
 The boundaries:
 - `judge` and `decision` are NOT old group names: their prefixes ARE
@@ -32,13 +33,11 @@ from app.main import _provider_startup_check
 from app.services import Services, build_services
 from app.services.llm_client import LLMClient
 from app.services.operations import (
-    LEGACY_SLOT_GROUP_OPERATIONS,
+    KNOWN_ENV_PREFIXES,
     OPERATION_FIELDS,
     OPERATION_REGISTRY,
-    OPERATIONS,
     env_name,
-    legacy_slot_env_plan,
-    legacy_slot_env_warnings,
+    unknown_operation_warnings,
 )
 
 DEV_ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +55,9 @@ _OPERATION_PREFIXES = (
     "STRUCTURE_JUDGE_",
     "EMBED_",
 )
+
+# The old slot groups of the `legacy` mode — the names no operation claims.
+RETIRED_GROUP_PREFIXES = ("SUMMARY", "EMBEDDING")
 
 # The required env of the service (the validator needs them in every contour).
 REQUIRED_ENV: dict[str, str] = {
@@ -133,57 +135,7 @@ def _warning_records(caplog) -> list:
     ]
 
 
-# --- the criterion 1: the old group names are warned about ------------------
-
-
-def test_the_startup_warns_about_the_old_group_name(
-    clean_env: pytest.MonkeyPatch,
-) -> None:
-    """SUMMARY_MODEL in the env -> a WARN that names the new names."""
-    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
-    warnings = legacy_slot_env_warnings(settings)
-    codes = {code for code, _text in warnings}
-    assert "legacy_slot_env" in codes
-    texts = [text for code, text in warnings if code == "legacy_slot_env"]
-    assert any("SUMMARY_MODEL" in text for text in texts)
-
-
-def test_the_warning_names_the_equivalent_operation_env_names(
-    clean_env: pytest.MonkeyPatch,
-) -> None:
-    """The WARN lists the operation env names that replace the old one."""
-    settings = make_settings(
-        clean_env,
-        SUMMARY_MODEL="old-model",
-        EMBEDDING_MODEL="old-embed",
-    )
-    plan = dict(legacy_slot_env_plan(settings))
-    assert plan["SUMMARY_MODEL"] == (
-        "SUMMARIZE_MODEL",
-        "TITLE_MODEL",
-        "MERGE_MODEL",
-        "SPLIT_MODEL",
-        "CLASSIFY_MODEL",
-        "DESCRIBE_MODEL",
-    )
-    assert plan["EMBEDDING_MODEL"] == ("EMBED_MODEL",)
-    text = " ".join(text for _code, text in legacy_slot_env_warnings(settings))
-    assert "SUMMARIZE_MODEL" in text
-    assert "EMBED_MODEL" in text
-
-
-def test_the_startup_with_the_old_name_is_not_fatal(
-    clean_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The startup check warns and continues - the old name is not a fatal error."""
-    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
-    services = _with_mock_operations(settings)
-    with caplog.at_level(logging.WARNING, logger="app"):
-        asyncio.run(_provider_startup_check(services, settings))  # does not raise
-    records = _warning_records(caplog)
-    assert records
-    assert all(record.levelno == logging.WARNING for record in records)
-    assert all(getattr(record, "code", None) == "legacy_slot_env" for record in records)
+# --- the criterion 1: the old group names do not act ------------------------
 
 
 def test_the_old_group_names_are_not_read_by_the_configuration(
@@ -207,6 +159,50 @@ def test_the_old_group_names_are_not_read_by_the_configuration(
         assert not hasattr(settings, field)
 
 
+def test_the_old_group_name_does_not_reach_the_operation(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """The value of the group does not act: the operation keeps its own."""
+    from app.services.operations import resolve_operation
+
+    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
+    _values, sources = resolve_operation("summarize", settings)
+    assert sources["model"] == "default"
+
+
+def test_the_startup_with_the_old_name_is_not_fatal(
+    clean_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The startup check runs - the old name is not a fatal error."""
+    settings = make_settings(clean_env, SUMMARY_MODEL="old-model")
+    services = _with_mock_operations(settings)
+    with caplog.at_level(logging.WARNING, logger="app"):
+        asyncio.run(_provider_startup_check(services, settings))  # does not raise
+    # The warning line of the retired names is GONE with the layer.
+    assert _warning_records(caplog) == []
+
+
+def test_the_old_group_names_are_not_operation_names() -> None:
+    """The old groups are the prefixes no operation claims."""
+    for group in RETIRED_GROUP_PREFIXES:
+        assert group.lower() not in OPERATION_REGISTRY
+        assert group.lower() not in KNOWN_ENV_PREFIXES
+
+
+def test_the_old_group_name_is_warned_about_as_an_unknown_name(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """The retired name reaches nothing - the typo scanner says so.
+
+    The names are not operation names any more, so they are the unknown names
+    the scanner speaks about: the variable is ignored.
+    """
+    make_settings(clean_env, SUMMARY_MODEL="old-model")
+    warnings = unknown_operation_warnings()
+    texts = [text for _code, text in warnings if "SUMMARY_MODEL" in text]
+    assert texts, warnings
+
+
 # --- the criterion 2: a clean start with the new names ---------------------
 
 
@@ -219,15 +215,14 @@ def test_a_clean_start_with_the_new_names_warns_about_nothing(
     clean_env.setenv("MERGE_MODEL", "new-model")
     clean_env.setenv("EMBED_MODEL", "new-model")
     settings = settings_without_group_env()
-    assert legacy_slot_env_warnings(settings) == []
-    assert legacy_slot_env_plan(settings) == []
+    codes = {code for code, _text in unknown_operation_warnings(settings)}
+    assert "unknown_operation" not in codes
 
 
 def test_the_new_names_do_not_produce_an_unknown_operation_warning(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
     """The new names are known to the typo scanner - no `unknown_operation`."""
-    from app.services.operations import unknown_operation_warnings
 
     clean_env.setenv("SUMMARIZE_MODEL", "new-model")
     clean_env.setenv("STRUCTURE_JUDGE_MODEL", "new-model")
@@ -243,14 +238,14 @@ def test_the_new_names_do_not_produce_an_unknown_operation_warning(
 def test_the_global_slot_knobs_are_not_warned_about(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
-    """SLOT_PAUSE_AFTER / SLOT_PAUSE_SEC / ... -> no error, no old-name warning."""
+    """SLOT_PAUSE_AFTER / SLOT_PAUSE_SEC / ... -> no error, no warning."""
     clean_env.setenv("SLOT_PAUSE_AFTER", "5")
     clean_env.setenv("SLOT_PAUSE_SEC", "300")
     clean_env.setenv("SLOT_PROMPT_RESERVE_TOKENS", "128")
     clean_env.setenv("SLOT_MAX_OUTPUT_TOKENS", "4096")
     settings = settings_without_group_env()
-    assert legacy_slot_env_plan(settings) == []
-    assert legacy_slot_env_warnings(settings) == []
+    codes = {code for code, _text in unknown_operation_warnings(settings)}
+    assert "unknown_operation" not in codes
     # the knobs are read and keep their meaning (the base of the per-op thresholds)
     assert settings.slot_pause_after == 5
     assert settings.slot_pause_sec == 300
@@ -264,19 +259,14 @@ def test_the_decision_prefix_is_never_an_old_name(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
     """DECISION_* is the env of the `decision` operation - it never warns."""
-    settings = make_settings(
+    make_settings(
         clean_env,
         DECISION_MODEL="decision-model",
         DECISION_BASE_URL="http://127.0.0.1:1",
         DECISION_TIMEOUT_SEC="300",
     )
-    plan = dict(legacy_slot_env_plan(settings))
-    assert not [name for name in plan if name.startswith("DECISION_")]
-    assert not [
-        text
-        for _code, text in legacy_slot_env_warnings(settings)
-        if "DECISION_" in text
-    ]
+    warnings = unknown_operation_warnings()
+    assert not [text for _code, text in warnings if "DECISION_" in text]
 
 
 def test_the_decision_env_name_stays_the_decision_prefix() -> None:
@@ -324,27 +314,13 @@ def test_no_new_env_prefix_was_introduced() -> None:
         assert not field.upper().startswith("SLOT_MODEL_")
 
 
-def test_the_old_group_prefixes_are_not_operation_names() -> None:
-    """The old group names are the prefixes no operation claims."""
-    for group in LEGACY_SLOT_GROUP_OPERATIONS:
-        assert group not in OPERATION_REGISTRY
-        assert group not in OPERATIONS
-
-
-def test_the_suggested_names_are_registry_operation_names(
-    clean_env: pytest.MonkeyPatch,
-) -> None:
-    """Every name the WARN suggests is an env name of the registry."""
-    settings = make_settings(
-        clean_env,
-        SUMMARY_MODEL="old-model",
-        EMBEDDING_MODEL="old-embed",
-    )
+def test_the_suggested_names_are_registry_operation_names() -> None:
+    """Every name the registry knows is an env name of the registry."""
     known = {
         env_name(operation, field)
         for operation in OPERATION_REGISTRY
         for field in OPERATION_FIELDS
     }
-    for _name, equivalents in legacy_slot_env_plan(settings):
-        for equivalent in equivalents:
-            assert equivalent in known
+    assert known
+    for operation in OPERATION_REGISTRY:
+        assert env_name(operation, "model") in known

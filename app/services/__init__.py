@@ -38,7 +38,7 @@ from app.services.logs import LogsService
 from app.services.migration import MigrationService
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
-from app.services.operations import OPERATIONS
+from app.services.operations import OPERATION_NAMES
 from app.services.promotion import DescriptionService, PromotionService, StructureJudgeService
 from app.services.prompts import PromptRegistry
 from app.services.search import SearchService
@@ -182,7 +182,7 @@ def build_services(
     # the operator overrode the model.
     operation_clients: dict[str, LLMClient] = {}
     by_spec: dict[SlotSpec, LLMClient] = {}
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         spec, _sources = SlotSpec.for_operation(operation, settings)
         client = by_spec.get(spec)
         if client is None:

@@ -54,9 +54,8 @@ if str(ROOT) not in sys.path:
 from app.config import Settings  # noqa: E402
 from app.services.llm_client import SlotSpec  # noqa: E402
 from app.services.operations import (  # noqa: E402
-    OPERATIONS,
+    OPERATION_NAMES,
     SLOT_MODEL_OPERATION,
-    operation_mode,
     slot_model,
 )
 
@@ -100,18 +99,13 @@ def slot_model_of(settings: Settings) -> str:
 
 
 def env_prefix(operation: str, settings: Settings | None = None) -> str:
-    """The env PREFIX that acts for the operation in the given mode.
+    """The env PREFIX that acts for the operation.
 
-            `operation` mode — the prefix of the operation itself (`SUMMARIZE`,
-            `EMBED`, `STRUCTURE_JUDGE`);
-            `legacy` mode — the prefix of the slot GROUP of the operation
-            (`SUMMARY`, `EMBEDDING`, `JUDGE`).
+            Release 3.10.0 (LSBN-S-21): the slot groups are gone — the prefix
+            of the operation itself acts (`SUMMARIZE`, `EMBED`,
+            `STRUCTURE_JUDGE`).
     """
-    settings = settings if settings is not None else current_settings()
-    if operation_mode(settings):
-        return operation.upper()
-    group = OPERATIONS.get(operation, operation)
-    return group.upper()
+    return operation.upper()
 
 
 def env_name(operation: str, field: str, settings: Settings | None = None) -> str:
@@ -142,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         print(mode)
         return 0
     operation = args[0]
-    if operation not in OPERATIONS and operation != "decision":
+    if operation not in OPERATION_NAMES and operation != "decision":
         print(f"unknown operation: {operation}", file=sys.stderr)
         return 2
     print(env_prefix(operation))
