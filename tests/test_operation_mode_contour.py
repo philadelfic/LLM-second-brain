@@ -262,6 +262,69 @@ def test_the_health_operations_of_the_legacy_mode_shows_the_group_model(
     assert block["summarize"]["source"] == "slot"
 
 
+def test_an_unset_operation_model_has_the_source_default(
+    operation_env: pytest.MonkeyPatch,
+) -> None:
+    """Every operation of the registry: an unset model -> `source=default`.
+
+    LSBN-S-19 (fix cycle 1): an empty value is "not set" (the rule of the
+    config validator). The `judge` operation reads the group field
+    `judge_model`, which falls back to "" in the `operation` mode — the
+    source of an unset model must be `default`, not `op` (an empty model with
+    the source `op` is a lie).
+    """
+    for name in (
+        "JUDGE_MODEL",
+        "SUMMARIZE_MODEL",
+        "TITLE_MODEL",
+        "MERGE_MODEL",
+        "SPLIT_MODEL",
+        "CLASSIFY_MODEL",
+        "DESCRIBE_MODEL",
+        "STRUCTURE_JUDGE_MODEL",
+        "EMBED_MODEL",
+    ):
+        operation_env.delenv(name, raising=False)
+    settings = _settings(operation_env, SLOT_MODEL="operation")
+    block = operations_health(settings)
+    for operation in OPERATION_REGISTRY:
+        if operation == "decision":
+            continue
+        assert block[operation]["model"] == "", operation
+        assert block[operation]["source"] == "default", operation
+    # The judge operation — the group field is empty, the source is `default`.
+    assert block["judge"]["model"] == ""
+    assert block["judge"]["source"] == "default"
+
+
+# --- the criterion 3a: the http(s) check follows the mode -------------------
+
+
+def test_the_inert_group_address_does_not_kill_the_start(
+    operation_env: pytest.MonkeyPatch,
+) -> None:
+    """A leftover legacy address without a scheme does not kill the start.
+
+    LSBN-S-19 (fix cycle 1): in the `operation` mode the group layer is out
+    of the chain — a value that does not act must not kill the start (the
+    startup only warns about such a name).
+    """
+    operation_env.setenv("SUMMARY_BASE_URL", "localhost:11434")
+    operation_env.setenv("EMBEDDING_BASE_URL", "localhost:11434")
+    settings = _settings(operation_env, SLOT_MODEL="operation")
+    assert settings.summary_base_url == "localhost:11434"
+
+
+def test_the_group_address_is_still_checked_in_the_legacy_mode(
+    operation_env: pytest.MonkeyPatch,
+) -> None:
+    """In the `legacy` mode the group address is checked — as before."""
+    _with_group_env(operation_env)
+    operation_env.setenv("SUMMARY_BASE_URL", "localhost:11434")
+    with pytest.raises(ConfigError, match="summary_base_url"):
+        _settings(operation_env, SLOT_MODEL="legacy")
+
+
 # --- the criterion 4: the *_NO_OUTPUT_LIMITS flag warns --------------------
 
 
