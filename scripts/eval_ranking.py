@@ -16,6 +16,10 @@
     env (the test contour's configuration); the DB — read-only (search does not
     write).
 
+    The model and the address of the embedder are printed as the EFFECTIVE
+    values of the `embed` operation (LSBN-S-19): the `EMBED_*` env in the
+    `operation` mode, the embedding group in the `legacy` one.
+
     Run from the project root::
 
         .venv/bin/python scripts/eval_ranking.py --db <copy> --label before|after
@@ -43,6 +47,7 @@ if str(ROOT) not in sys.path:
 from app.config import Settings  # noqa: E402
 from app.services.embedding import EmbeddingService  # noqa: E402
 from app.services.search import SearchService  # noqa: E402
+from scripts.slot_mode import effective_embed, slot_model_of  # noqa: E402
 
 DEFAULT_PAIRS = (
     ROOT.parent
@@ -108,10 +113,16 @@ def main(argv: list[str] | None = None) -> int:
     search = SearchService(settings, EmbeddingService(settings))
 
     boosts = settings.ranking_boosts_enabled
+    # The mode of the slot layer and the EFFECTIVE values of the `embed`
+    # operation (LSBN-S-19): in the `operation` mode the model and the address
+    # of the embedding group do not act — the `EMBED_*` env does. The printout
+    # must name the values that really served the measurement.
+    mode = slot_model_of(settings)
+    embed_model, embed_base_url = effective_embed(settings)
     print(f"== eval_ranking label={args.label} db={settings.db_path}")
     print(
-        f"== ranking_boosts_enabled={boosts} "
-        f"embedding={settings.embedding_model}@{settings.embedding_base_url} "
+        f"== ranking_boosts_enabled={boosts} slot_model={mode} "
+        f"embedding={embed_model}@{embed_base_url} "
         f"pairs={len(pairs)}"
     )
 
@@ -162,6 +173,9 @@ def main(argv: list[str] | None = None) -> int:
         "label": args.label,
         "db": settings.db_path,
         "ranking_boosts_enabled": boosts,
+        "slot_model": mode,
+        "embedding_model": embed_model,
+        "embedding_base_url": embed_base_url,
         "pairs": total,
         "topics": len(topics),
         "repeats_share": round(repeats_share, 4),

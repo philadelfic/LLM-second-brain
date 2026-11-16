@@ -131,6 +131,11 @@ REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+# The names of the modes of the slot layer — the app's own names
+# (`app/services/operations.py`): the runner must not invent a second spelling
+# of the flag `SLOT_MODEL` (LSBN-S-19).
+from app.services.operations import SLOT_MODEL_LEGACY, SLOT_MODEL_OPERATION  # noqa: E402
+
 # ==== harness: canon constants =================================================
 # MCP listing ceiling is 20 (3.1.0 canon); the REST ceiling is 50.
 MCP_LIMIT = 20
@@ -160,8 +165,9 @@ OPERATION_SLOTS = ("summarize", "title", "merge", "judge", "embed", "classify",
 # `operation` mode the legacy aggregate `summary` is NOT gated by the breaker of
 # the operation, so the deferred work is invisible there — the scenario would
 # read a false red.
-SLOT_MODEL_LEGACY = "legacy"
-SLOT_MODEL_OPERATION = "operation"
+# The mode of the slot layer (release 3.9.0, LSBN-S-17) — the names are the
+# app's own (`app/services/operations.py`, imported above): the runner must not
+# invent a second spelling of the flag `SLOT_MODEL` (LSBN-S-19).
 
 # The names of every slot group in both modes:
 #   health  — the key of `/health.slots` (the operation in the `operation` mode);
@@ -2756,7 +2762,8 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
 
         path = write_acceptance_block("lsbdef0008-02", _acceptance_lines(before, after,
                                                                           refusals,
-                                                                          len(released)))
+                                                                          len(released),
+                                                                          summary_queue))
         info(f"[budget] the acceptance numbers are written to {path}")
     finally:
         if not fixed:
@@ -2771,8 +2778,13 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
 
 
 def _acceptance_lines(before: dict, after: dict, refusals: int,
-                      releases: int) -> list[str]:
-    """Markdown block of the lsbdef-0008 acceptance: the numbers before/after."""
+                      releases: int, summary_queue: str) -> list[str]:
+    """Markdown block of the lsbdef-0008 acceptance: the numbers before/after.
+
+    `summary_queue` — the queue of the summary work in the MODE of the contour
+    (`summary` in the `legacy` mode, `summarize` in the `operation` one):
+    the numbers of the block are the numbers of that queue.
+    """
     def stamp(numbers: dict) -> str:
         return " / ".join(
             f"{numbers.get(key) if numbers.get(key) is not None else '?'}"
@@ -2792,8 +2804,8 @@ def _acceptance_lines(before: dict, after: dict, refusals: int,
         "|---|---|---|",
         f"| Заметки прогона без выжимки (`summary_status='pending'`) | "
         f"{before['own_pending_summaries']} | {after['own_pending_summaries']} |",
-        f"| Очередь `summary`: `pending/waiting/attention` | "
-        f"{stamp(before['queues']['summary'])} | {stamp(after['queues']['summary'])} |",
+        f"| Очередь `{summary_queue}`: `pending/waiting/attention` | "
+        f"{stamp(before['queues'][summary_queue])} | {stamp(after['queues'][summary_queue])} |",
         f"| Очередь `judge`: `pending/waiting/attention` | "
         f"{stamp(before['queues']['judge'])} | {stamp(after['queues']['judge'])} |",
         f"| Внимание по слотам (`/health.slots`) | {slots(before['slots_attention'])} | "
