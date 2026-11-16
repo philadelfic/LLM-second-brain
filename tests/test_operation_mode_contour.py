@@ -268,13 +268,14 @@ def test_an_unset_operation_model_has_the_source_default(
     """Every operation of the registry: an unset model -> `source=default`.
 
     LSBN-S-19 (fix cycle 1): an empty value is "not set" (the rule of the
-    config validator). The `judge` operation reads the group field
-    `judge_model`, which falls back to "" in the `operation` mode — the
-    source of an unset model must be `default`, not `op` (an empty model with
-    the source `op` is a lie).
+    config validator) — the source of an unset model must be `default`, not
+    `op` (an empty model with the source `op` is a lie).
+
+    The `judge` operation is the exception: `JUDGE_MODEL` is required in
+    EVERY mode (the decision of the pilot in the fix cycle 2), so the judge
+    operation is always configured.
     """
     for name in (
-        "JUDGE_MODEL",
         "SUMMARIZE_MODEL",
         "TITLE_MODEL",
         "MERGE_MODEL",
@@ -290,11 +291,12 @@ def test_an_unset_operation_model_has_the_source_default(
     for operation in OPERATION_REGISTRY:
         if operation == "decision":
             continue
+        if operation == "judge":
+            assert block[operation]["model"] == "op-judge-model"
+            assert block[operation]["source"] == "op"
+            continue
         assert block[operation]["model"] == "", operation
         assert block[operation]["source"] == "default", operation
-    # The judge operation — the group field is empty, the source is `default`.
-    assert block["judge"]["model"] == ""
-    assert block["judge"]["source"] == "default"
 
 
 # --- the criterion 3a: the http(s) check follows the mode -------------------
@@ -323,6 +325,124 @@ def test_the_group_address_is_still_checked_in_the_legacy_mode(
     operation_env.setenv("SUMMARY_BASE_URL", "localhost:11434")
     with pytest.raises(ConfigError, match="summary_base_url"):
         _settings(operation_env, SLOT_MODEL="legacy")
+
+
+def test_the_decision_address_is_checked_as_in_the_legacy_mode(
+    operation_env: pytest.MonkeyPatch,
+) -> None:
+    """The address of the reserve decision slot: its own check, both modes.
+
+    LSBN-S-19 (fix cycle 2): the address of the decision slot is checked
+    only when the slot is enabled — exactly as in the `legacy` mode. The
+    mode-independent list of the addresses must not cover it.
+    """
+    operation_env.setenv("DECISION_BASE_URL", "localhost:11434")
+    settings = _settings(operation_env, SLOT_MODEL="operation")
+    assert settings.decision_base_url == "localhost:11434"
+    _with_group_env(operation_env)
+    settings = _settings(operation_env, SLOT_MODEL="legacy")
+    assert settings.decision_base_url == "localhost:11434"
+    # With the slot on, its own check fires — in both modes.
+    operation_env.setenv("DECISION_ENABLED", "true")
+    with pytest.raises(ConfigError, match="decision_base_url"):
+        _settings(operation_env, SLOT_MODEL="operation")
+    with pytest.raises(ConfigError, match="decision_base_url"):
+        _settings(operation_env, SLOT_MODEL="legacy")
+
+
+# --- the criterion 3b: the judge values are required in every mode ---------
+
+
+def test_the_judge_values_are_required_in_the_operation_mode(
+    operation_env: pytest.MonkeyPatch,
+) -> None:
+    """`JUDGE_MODEL` / `JUDGE_BASE_URL` обязательны в обоих режимах.
+
+    LSBN-S-19 (the decision of the pilot in the fix cycle 2): `JUDGE_*` is
+    the env name of the `judge` operation, and the `legacy` mode requires
+    both values — a contour in the `operation` mode that forgot them would
+    come up with a silently dead dedup judge.
+    """
+    operation_env.delenv("JUDGE_MODEL", raising=False)
+    with pytest.raises(ConfigError):
+        _settings(operation_env, SLOT_MODEL="operation")
+    operation_env.setenv("JUDGE_MODEL", "")
+    with pytest.raises(ConfigError):
+        _settings(operation_env, SLOT_MODEL="operation")
+    operation_env.setenv("JUDGE_MODEL", "op-judge-model")
+    settings = _settings(operation_env, SLOT_MODEL="operation")
+    assert settings.judge_model == "op-judge-model"
+
+
+def test_the_judge_values_are_required_in_the_legacy_mode(
+    operation_env: pytest.MonkeyPatch,
+) -> None:
+    """В `legacy` поведение не изменилось: те же тексты ошибок."""
+    operation_env.delenv("JUDGE_MODEL", raising=False)
+    with pytest.raises(ConfigError, match="judge_model"):
+        _settings(operation_env, SLOT_MODEL="legacy")
+    operation_env.setenv("JUDGE_MODEL", "")
+    with pytest.raises(ConfigError, match="judge_model"):
+        _settings(operation_env, SLOT_MODEL="legacy")
+
+
+# --- the criterion 2a: the check does not touch the operations out of use ---
+
+
+def test_the_startup_check_skips_the_operations_that_are_not_in_use(
+    operation_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An operation without an address is not checked — no noise WARN.
+
+    LSBN-S-19 (fix cycle 2): a contour that stands on a few operations
+    (`SUMMARIZE_*`, `EMBED_*`, `JUDGE_*`) must not receive an "unreachable"
+    WARN for the operations it does not use.
+    """
+    for name in (
+        "TITLE_MODEL",
+        "TITLE_BASE_URL",
+        "MERGE_MODEL",
+        "MERGE_BASE_URL",
+        "SPLIT_MODEL",
+        "SPLIT_BASE_URL",
+        "CLASSIFY_MODEL",
+        "CLASSIFY_BASE_URL",
+        "DESCRIBE_MODEL",
+        "DESCRIBE_BASE_URL",
+        "STRUCTURE_JUDGE_MODEL",
+        "STRUCTURE_JUDGE_BASE_URL",
+    ):
+        operation_env.delenv(name, raising=False)
+    settings = _settings(operation_env, SLOT_MODEL="operation")
+    services = _with_mock_operations(settings)
+    with caplog.at_level(logging.INFO, logger="app"):
+        asyncio.run(_provider_startup_check(services, settings))
+    records = _check_records(caplog)
+    assert {record.slot for record in records} == {"summarize", "embed", "judge"}  # type: ignore[attr-defined]
+    assert all(record.outcome == "ok" for record in records)  # type: ignore[attr-defined]
+    # No warning about the operations that are not in use.
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "slot_config_warning"
+        and getattr(record, "slot", None)
+        in {"title", "merge", "split", "classify", "describe", "structure_judge"}
+    ]
+    # The health flag of the configured operation is set.
+    assert services.summary.last_attempt_ok is True
+
+
+def test_the_startup_check_skips_the_operation_switched_off(
+    operation_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An operation switched off by the operator is not checked."""
+    settings = _settings(operation_env, SLOT_MODEL="operation", MERGE_ENABLED="false")
+    services = _with_mock_operations(settings)
+    with caplog.at_level(logging.INFO, logger="app"):
+        asyncio.run(_provider_startup_check(services, settings))
+    records = _check_records(caplog)
+    assert "merge" not in {record.slot for record in records}  # type: ignore[attr-defined]
+    assert "summarize" in {record.slot for record in records}  # type: ignore[attr-defined]
 
 
 # --- the criterion 4: the *_NO_OUTPUT_LIMITS flag warns --------------------
