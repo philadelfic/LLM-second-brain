@@ -15,6 +15,16 @@
 # Хуки контура задаются здесь же: глушение слотов (`scripts/slot_gate.sh`),
 # рестарт контура и чтение журнала. Без них часть сценариев честно SKIP.
 #
+# Сверка notes_count (LSBN-D-22) идёт в двух местах:
+#   * РАННЯЯ, на хосте, в этом скрипте — экономит 25 минут прогона: сверяет
+#     /health контура с числом живых заметок в подключённой БД и останавливает
+#     прогон при расхождении. В КОНТЕЙНЕРНОМ РЕЖИМЕ порт хоста 127.0.0.1:8081
+#     не виден — тогда ранняя сверка НЕ выполняется (и об этом печатается
+#     явное предупреждение), а сверку делает раннер внутри контейнера.
+#   * ВНУТРИ раннера (scripts/e2e_release32.py, сценарий 0) — честный FAIL при
+#     расхождении; там /health доступен по --base-url, а БД смонтирована как
+#     /data. Эта сверка работает в любом режиме.
+#
 # Запуск:  scripts/acceptance_run.sh [доп. аргументы e2e_release32.py]
 #
 # HOST_ROOT берётся от самого скрипта; LSB_HOST_ROOT переопределяет его,
@@ -49,9 +59,12 @@ select_data_root() {
 }
 
 # notes_count из ответа /health (пусто — поля нет или ответ не пришёл).
+# Разбор устойчив к переносу строки: в pretty-printed ответе ключ и число
+# могут оказаться в разных строках — переносы убираются перед разбором.
 health_notes_count() {
   local json="${1:-}" value=""
   value="$(printf '%s' "$json" \
+    | tr -d '\n' \
     | grep -o '"notes_count"[[:space:]]*:[[:space:]]*[0-9]\+' \
     | head -n 1 \
     | grep -o '[0-9]\+$' || true)"
@@ -148,28 +161,64 @@ resolve_contour_data_root() {
   printf ''
 }
 
-# Громкая сверка /health ↔ подключённая БД. Расхождение = стоп (exit 1),
-# недоступный /health или недоступная БД = предупреждение, прогон идёт.
+# Имя файла БД из пути: /data/lsb.db → lsb.db (пусто — путь пуст).
+db_name_from_path() {
+  local path="${1:-}"
+  if [[ -z "$path" ]]; then
+    printf '\n'
+    return 0
+  fi
+  printf '%s\n' "${path##*/}"
+}
+
+# Имя файла БД контура — из DB_PATH контейнера (например /data/lsb.db → lsb.db).
+# Файл БД не обязан называться notes.db, поэтому имя берётся из окружения.
+resolve_contour_db_name() {
+  local db_path="" name=""
+  db_path="$(docker exec lsb-test printenv DB_PATH 2>/dev/null | head -n 1 || true)"
+  name="$(db_name_from_path "$db_path")"
+  if [[ -z "$name" ]]; then
+    printf 'notes.db\n'
+    return 0
+  fi
+  printf '%s\n' "$name"
+}
+
+# Громкая сверка /health ↔ подключённая БД (ранняя отсечка, до 25-минутного
+# прогона). Расхождение = стоп (exit 1); недоступный /health, отсутствующее
+# поле или непрочитанная БД = ЯВНОЕ предупреждение, прогон идёт (сверку всё
+# равно делает раннер внутри контейнера — сценарий 0 в scripts/e2e_release32.py).
 check_contour_data_root() {
-  local data_root="${1:-}" contour_root="${2:-}"
+  local data_root="${1:-}" contour_root="${2:-}" db_file="${3:-${data_root}/notes.db}"
+  local health_url="${LSB_ACCEPTANCE_HEALTH_URL:-http://127.0.0.1:8081/health}"
   local health_json="" health_count="" db_count="" verdict=""
-  health_json="$(curl -s --max-time 5 \
-    "${LSB_ACCEPTANCE_HEALTH_URL:-http://127.0.0.1:8081/health}" 2>/dev/null || true)"
+  health_json="$(curl -s --max-time 5 "$health_url" 2>/dev/null || true)"
   health_count="$(health_notes_count "$health_json")"
-  db_count="$(db_live_notes_count "${data_root}/notes.db")"
+  db_count="$(db_live_notes_count "$db_file")"
   verdict="$(notes_count_verdict "$health_count" "$db_count")"
   case "$verdict" in
     ok)
       printf 'ok: /health notes_count=%s совпадает с числом живых заметок в БД (%s)\n' \
-        "$health_count" "${data_root}/notes.db" >&2
+        "$health_count" "$db_file" >&2
       ;;
     warn)
-      printf 'warning: сверка notes_count не удалась (/health=%s, БД=%s) — прогон продолжается\n' \
-        "${health_count:-нет}" "${db_count:-нет}" >&2
+      if [[ -z "$health_json" ]]; then
+        printf 'warning: РАННЯЯ сверка notes_count НЕ ВЫПОЛНЕНА — /health недоступен по %s\n' \
+          "$health_url" >&2
+        printf '         в контейнерном режиме порт хоста не виден; задайте LSB_ACCEPTANCE_HEALTH_URL, если ранняя сверка нужна на хосте\n' >&2
+      elif [[ -z "$health_count" ]]; then
+        printf 'warning: РАННЯЯ сверка notes_count НЕ ВЫПОЛНЕНА — в ответе /health (%s) нет поля notes_count\n' \
+          "$health_url" >&2
+      else
+        printf 'warning: РАННЯЯ сверка notes_count НЕ ВЫПОЛНЕНА — не прочитана БД (%s)\n' \
+          "$db_file" >&2
+      fi
+      printf '         сверку /health ↔ БД всё равно делает раннер внутри контейнера (сценарий 0)\n' >&2
       ;;
     stop)
       printf 'FAIL: расхождение notes_count — /health=%s, живых заметок в БД=%s\n' \
         "$health_count" "$db_count" >&2
+      printf '      БД прогона: %s\n' "$db_file" >&2
       printf '      корень данных прогона: %s\n' "$data_root" >&2
       printf '      корень данных контура: %s\n' "${contour_root:-не определён}" >&2
       printf '      проверьте LSB_DATA_ROOT: прогон остановлен, чтобы не читать чужую БД\n' >&2
@@ -180,7 +229,13 @@ check_contour_data_root() {
 }
 
 # Режим библиотеки: только определения функций (юнит-тест, без контейнера).
+# Подключение скрипта (source) — тихий выход; ПРЯМОЙ запуск с этой переменной —
+# ошибка: иначе гейт получает «зелёный» пустой прогон вместо прогона.
 if [[ "${LSB_ACCEPTANCE_LIB_ONLY:-0}" == "1" ]]; then
+  if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    printf 'LSB_ACCEPTANCE_LIB_ONLY предназначен для подключения скрипта как библиотеки (source); прямой запуск раннера прекращён\n' >&2
+    exit 2
+  fi
   return 0 2>/dev/null || exit 0
 fi
 
@@ -190,10 +245,12 @@ fi
 # (живой прогон 14.11.2026: с одним HOST_ROOT проверки по БД читали чужую базу и
 # краснели ложно — vector_status «0 из 1», возраст старейшей задачи рос).
 CONTOUR_DATA_ROOT="$(resolve_contour_data_root)"
+CONTOUR_DB_NAME="$(resolve_contour_db_name)"
 DATA_ROOT="$(select_data_root "${LSB_DATA_ROOT:-}" "$CONTOUR_DATA_ROOT" "${HOST_ROOT}/test/data-test")"
-printf 'data root: %s (корень контура: %s)\n' \
-  "$DATA_ROOT" "${CONTOUR_DATA_ROOT:-не определён}" >&2
-if ! check_contour_data_root "$DATA_ROOT" "$CONTOUR_DATA_ROOT"; then
+DB_FILE="${DATA_ROOT}/${CONTOUR_DB_NAME}"
+printf 'data root: %s (корень контура: %s, БД: %s)\n' \
+  "$DATA_ROOT" "${CONTOUR_DATA_ROOT:-не определён}" "$DB_FILE" >&2
+if ! check_contour_data_root "$DATA_ROOT" "$CONTOUR_DATA_ROOT" "$DB_FILE"; then
   exit 1
 fi
 ENV_FILE="$(mktemp)"
