@@ -289,10 +289,8 @@ def pause_after(operation: str, settings: "Settings") -> int:
     global base `SLOT_PAUSE_AFTER` (base + override, the owner's decision of
     15.11.2026).
 
-            The resolution is mode-agnostic: it answers "the threshold of THIS
-            operation". The `legacy` mode applies the global base to the whole
-            slot group (one breaker per group) - the per-operation value is
-            read by the `operation` mode only.
+            The resolution answers "the threshold of THIS operation": the
+            per-operation value, else the global base.
 
     """
     spec = OPERATION_REGISTRY.get(operation)

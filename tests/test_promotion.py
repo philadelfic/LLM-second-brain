@@ -14,10 +14,12 @@ from __future__ import annotations
 import httpx
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fakes import FailingEmbedder, FixedDescriber, HashEmbedder, ScriptedStructureJudge
 
+import app.services.promotion
 from app.config import get_settings
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
@@ -398,6 +400,18 @@ class TestJudgeThinkFlag:
         get_settings.cache_clear()
         settings = get_settings()
         assert self._payload(settings).get("think") is False
+
+    def test_the_legacy_source_is_not_read(self) -> None:
+        """Сторож П6: `namespace_judge_think` не читается (LSBN-S-21).
+
+        Флаг think структурного судьи — только env операции
+        (`STRUCTURE_JUDGE_THINK`); исторический источник убран с полем слота.
+        """
+        from app.config import Settings
+
+        assert not hasattr(Settings, "namespace_judge_think")
+        source = Path(app.services.promotion.__file__).read_text(encoding="utf-8")
+        assert "namespace_judge_think" not in source
 
     def test_none_inherits_judge_think(self, settings, monkeypatch) -> None:
         """Флаг не задан → наследует JUDGE_THINK (думающий дедум-конфиг:

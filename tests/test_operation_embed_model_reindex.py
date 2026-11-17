@@ -6,13 +6,15 @@
     corrupted the vectors (the reindex did not see the change).
 
     The criteria of the step:
-      1. the `operation` mode: a change of the model is visible - a reindex;
+      1. a change of the model is visible - a reindex;
       2. no false reindex: an unchanged configuration - no reindex;
-      3. the `legacy` mode: the behaviour is unchanged (the snapshot against
-         the base commit - the check of the step);
-      4. the meta holds the EFFECTIVE value (`EMBED_MODEL`), not the slot one;
-      5. the provider of the operation (`EMBED_PROVIDER`) is visible too - a
+      3. the meta holds the EFFECTIVE value (`EMBED_MODEL`), not the slot one;
+      4. the provider of the operation (`EMBED_PROVIDER`) is visible too - a
          provider change under the same model name means incompatible vectors.
+
+    Release 3.10.0 (LSBN-S-21): the mode of the slot layer is gone - the
+    comparison is against the model of the `embed` operation only
+    (`SlotSpec.for_operation("embed", settings)`), in every case.
 
     The pilot's ruling (the same root): the meta now holds the effective value,
     so its consumers must compare against the same source:
@@ -74,7 +76,6 @@ def test_the_operation_mode_sees_the_model_change(
     settings = make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="first-embed-model",
         EMBEDDING_MODEL="qwen3-embedding:8b",
     )
@@ -106,7 +107,6 @@ def test_no_false_reindex_in_the_operation_mode(
     settings = make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="op-embed-model",
         EMBEDDING_MODEL="qwen3-embedding:8b",
     )
@@ -121,6 +121,52 @@ def test_no_false_reindex_in_the_operation_mode(
     assert meta_of(settings)["embedding_model"] == "op-embed-model"
 
 
+def test_the_meta_matches_the_operation_model_on_a_copy_of_the_db(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Приёмочный критерий П6: `meta.embedding_model` сверяется с моделью
+    операции `embed` — при совпадении реиндекса НЕТ (копия боевой БД).
+
+                Проба на копии: база, собранная с моделью операции `embed`,
+                открывается с тем же `EMBED_MODEL` — векторы не пересчитываются
+                (нет события `reindex_started`). Смена `EMBED_MODEL` — реиндекс
+                (все векторы пересчитываются: последствие для раскатки).
+    """
+    settings = make_settings(
+        monkeypatch,
+        tmp_path,
+        EMBED_MODEL="qwen3-embedding:4b",
+        EMBEDDING_MODEL="qwen3-embedding:8b",
+    )
+    init_db(settings)
+    assert meta_of(settings)["embedding_model"] == "qwen3-embedding:4b"
+
+    # Копия боевой базы — тот же файл, второй старт.
+    copy_path = tmp_path / "copy.db"
+    copy_path.write_bytes((tmp_path / "notes.db").read_bytes())
+    monkeypatch.setenv("DB_PATH", str(copy_path))
+    get_settings.cache_clear()
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app"):
+        init_db(get_settings())
+
+    # Модель операции совпала с мета-таблицей — реиндекса нет.
+    assert not reindex_events(caplog)
+    assert meta_of(get_settings())["embedding_model"] == "qwen3-embedding:4b"
+
+    # А вот смена модели операции — реиндекс (пересчёт всех векторов).
+    caplog.clear()
+    monkeypatch.setenv("EMBED_MODEL", "qwen3-embedding:0.6b")
+    get_settings.cache_clear()
+    with caplog.at_level(logging.INFO, logger="app"):
+        init_db(get_settings())
+    started = reindex_events(caplog)
+    assert len(started) == 1
+    assert started[0].from_model == "qwen3-embedding:4b"  # type: ignore[attr-defined]
+    assert started[0].to_model == "qwen3-embedding:0.6b"  # type: ignore[attr-defined]
+
+
 def test_the_meta_holds_the_effective_model(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -128,7 +174,6 @@ def test_the_meta_holds_the_effective_model(
     settings = make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="op-embed-model",
         EMBEDDING_MODEL="qwen3-embedding:8b",
     )
@@ -150,7 +195,6 @@ def test_the_operation_provider_is_visible(
     settings = make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="op-embed-model",
         EMBED_PROVIDER="ollama",
     )
@@ -178,7 +222,6 @@ def test_the_missing_provider_key_gets_the_effective_value(
     settings = make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="op-embed-model",
         EMBED_PROVIDER="openai",
     )
@@ -210,7 +253,6 @@ def test_the_backup_check_compares_the_effective_model(
     settings = make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="op-embed-model",
         EMBEDDING_MODEL="qwen3-embedding:8b",
     )
@@ -235,17 +277,19 @@ def test_the_backup_check_compares_the_effective_model(
     assert service.verify(target)["checks"][EMBEDDING_MISMATCH] is True
 
 
-def test_the_backup_check_keeps_the_slot_value_in_legacy(
+def test_the_backup_check_compares_the_operation_model(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Criterion 6 in the `legacy` mode: the slot value, as before.
+    """Criterion 6: the backup check compares the meta with the OPERATION model.
 
-                The slot value IS the effective one there - the check does not
-                change (a snapshot of another model is a mismatch, as before).
+                The effective model is the one of the `embed` operation - the
+                check does not change in 3.10.0 (the mode is gone): a snapshot
+                of another model is a mismatch, as before.
     """
     settings = make_settings(
         monkeypatch,
         tmp_path,
+        EMBED_MODEL="op-embed-model",
         EMBEDDING_MODEL="slot-embed-model",
     )
     init_db(settings)
@@ -279,7 +323,6 @@ def test_the_reindex_message_shows_the_effective_model(
     make_settings(
         monkeypatch,
         tmp_path,
-        SLOT_MODEL="operation",
         EMBED_MODEL="op-embed-model",
         EMBEDDING_MODEL="qwen3-embedding:8b",
     )

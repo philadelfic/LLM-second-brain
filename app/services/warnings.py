@@ -30,10 +30,9 @@
     node.
 
     Release 3.9.0 (LSBN-S-9): the job works the `classify` operation — in the
-    `operation` mode its breaker key is the OPERATION (`classify`), not the
-    `summary` slot group, and the failure of the classifier goes to that
-    breaker. The `legacy` mode keeps the slot group and the journal-only
-    failure (as before).
+    breaker key is the OPERATION (`classify`), not the `summary` slot group,
+    and the failure of the classifier goes to that breaker. LSBN-S-21 (3.10.0):
+    the mode of the slot layer is gone - the operation names the breaker.
 """
 
 from __future__ import annotations
@@ -558,8 +557,8 @@ class _ReportingClassifier:
             `warnings_classifier_failed` event is written as before), and the
             outcome goes to the worker's breaker.
 
-            `report` — the worker's `_note_classify_failure`: in the `legacy`
-            mode it does nothing (the job never touched the breaker).
+            `report` — the worker's `_note_classify_failure`: it does nothing
+            (the job never touches the breaker).
     """
 
     def __init__(
@@ -591,15 +590,13 @@ def build_warnings_job(
             framework does not take the batch.
 
             Release 3.9.0 (LSBN-S-9): the job works the `classify` operation —
-            the breaker key is the OPERATION in the `operation` mode (the
-            `classify` breaker), the `summary` slot group in the `legacy` mode
-            (as before). The gate and the blocked check read the same key, and
-            the failure of the classifier goes to that breaker (the sink).
+            the breaker key is the OPERATION (the `classify` breaker). The gate
+            and the blocked check read the same key, and the failure of the
+            classifier goes to that breaker (the sink).
     """
     if worker._classifier is None:  # the Phase-3 test mode — there was no loop
         return None
-    # The breaker key of the job: the `classify` operation in the `operation`
-    # mode, the `summary` slot group in the `legacy` mode.
+    # The breaker key of the job: the `classify` operation.
     key = worker._operation_slot("classify")
     service = WarningsService(
         settings,

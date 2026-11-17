@@ -210,6 +210,44 @@ def test_ok_sets_last_attempt_true_and_logs_info(
     assert embed.levelno == logging.INFO  # type: ignore[attr-defined]
 
 
+def test_the_check_walks_only_the_operations_in_use(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Приёмочный критерий П6: проверка обходит ТОЛЬКО операции в работе.
+
+                Операция в работе — включена и имеет адрес. Операция без
+                адреса (у выключенной — тоже) не входит в контур: её не
+                проверяют (иначе — шумный WARN об операции, которую контур не
+                зовёт). Второй критерий: никаких групповых клиентов — имена
+                проверки есть только имена ОПЕРАЦИЙ.
+    """
+    settings = make_settings(monkeypatch)
+    services = _with_mock_operations(
+        settings,
+        embed=_ok_handler(_model_of(settings, "embed")),
+        summarize=_ok_handler(_model_of(settings, "summarize")),
+        judge=_ok_handler(_model_of(settings, "judge")),
+    )
+    with caplog.at_level(logging.INFO, logger="app"):
+        asyncio.run(_provider_startup_check(services))
+    checked = {record.slot for record in _check_records(caplog)}  # type: ignore[attr-defined]
+    # Проверены ровно те операции, у которых есть адрес (в контуре).
+    in_use = {
+        operation
+        for operation in OPERATION_NAMES
+        if SlotSpec.for_operation(operation, settings)[0].base_url.strip()
+    }
+    assert checked == in_use
+    assert checked  # контур не пуст — проверка состоялась
+    # Имён операций без адреса в проверке нет.
+    for operation in OPERATION_NAMES:
+        if operation not in in_use:
+            assert operation not in checked
+    # Имён слотов-ГРУПП в проверке нет (группы ушли с их слоем).
+    for group in ("embedding", "summary", "decision"):
+        assert group not in checked
+
+
 def test_auth_failed_is_fatal_with_slot_hint(
     monkeypatch, caplog: pytest.LogCaptureFixture, capsys
 ) -> None:

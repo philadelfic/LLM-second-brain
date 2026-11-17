@@ -1294,8 +1294,7 @@ class NoteService:
                     Release 3.9.0 (LSBN-S-12): a part with an EMPTY title — the
                     contract `parts-by-delimiter` names the parts later — is
                     written with a NULL title, so the note goes to the `title`
-                    queue (the notes with `title IS NULL`). The `legacy`
-                    contract (a title of every part) is unchanged.
+                    queue (the notes with `title IS NULL`).
         """
         if not parts:
             raise NoteValidationError("merge_into_parts: пустой список частей")
@@ -1662,14 +1661,12 @@ class NoteService:
         """The title of a merged part (release 3.9.0, LSBN-S-12).
 
                     A valid title — written as is. An EMPTY title — "the title
-                    is not named yet": the part of the new
+                    is not named yet": the part of the
                     `parts-by-delimiter` contract, written with a NULL title,
                     so the note goes to the `title` queue (the notes with
                     `title IS NULL`) and the title is generated there (the same
                     convention as the splitting parts, LSBN-S-11). A MISSING
-                    title (None) — the validation error, as before: the
-                    `legacy` contract requires a title of every part, and its
-                    write path is unchanged.
+                    title (None) — the validation error, as before.
         """
         if title is not None and not title.strip():
             return None

@@ -1178,9 +1178,8 @@ class _ReportingSplitter:
 
             Release 3.9.0 (LSBN-S-11): the `migration` job works the `split`
             operation — the failure of the splitting is recorded at the breaker
-            of the operation (its own breaker in the `operation` mode; the
-            `legacy` mode has no such recording — the reporting callback does
-            nothing there).
+            of the operation (its own breaker). LSBN-S-21 (3.10.0): the mode of
+            the slot layer is gone — the operation names the breaker.
 
             The narrow point of the reporting is the call itself: the service
             sees the same summarizer contract (the failure is re-raised, the
@@ -1227,16 +1226,13 @@ def build_migration_job(
             the startup log (`startup`); tuned by an override without a release.
 
             Release 3.9.0 (LSBN-S-11): the job works the `split` operation — the
-            breaker key is the OPERATION in the `operation` mode (the `split`
-            breaker), the `summary` slot group in the `legacy` mode (as before).
-            The gate and the blocked check read the same key, and the failure of
-            the splitting goes to that breaker (the sink) — the `legacy` mode
-            keeps its behaviour (the job never touched the breaker).
+            breaker key is the OPERATION (the `split` breaker). The gate and
+            the blocked check read the same key, and the failure of the splitting
+            goes to that breaker (the sink).
     """
     if worker._summarizer is None:  # a test mode without a summarizer
         return None
-    # The breaker key of the job: the `split` operation in the `operation`
-    # mode, the `summary` slot group in the `legacy` mode.
+    # The breaker key of the job: the `split` operation.
     key = worker._operation_slot("split")
     service = MigrationService(
         settings,

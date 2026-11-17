@@ -44,7 +44,6 @@ from app.services.summary import (
     MERGE_COVERAGE_MIN,
     SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
-    SummaryError,
     SummaryService,
     merge_coverage,
     operation_contract,
