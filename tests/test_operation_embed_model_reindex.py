@@ -68,7 +68,7 @@ def reindex_events(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
 def test_the_operation_mode_sees_the_model_change(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Criterion 1: `SLOT_MODEL=operation` + a new `EMBED_MODEL` - a reindex.
+    """Criterion 1: a new `EMBED_MODEL` (the model of the `embed` operation) - a reindex.
 
                 The event carries the EFFECTIVE values (from/to the model of
                 the `embed` operation), and the meta is rewritten with them.

@@ -339,6 +339,8 @@ def test_the_fingerprint_composition_holds_only_what_acts(
     # Смена действующего (операции) — меняет.
     active = _settings(tmp_path, monkeypatch, MERGE_MODEL="merge-x")
     assert slot_config_fingerprint(active) != slot_config_fingerprint(operation)
+    judge = _settings(tmp_path, monkeypatch, JUDGE_MODEL="judge-x")
+    assert slot_config_fingerprint(judge) != slot_config_fingerprint(operation)
 
 
 def test_the_composition_is_one_and_the_mode_is_gone() -> None:
