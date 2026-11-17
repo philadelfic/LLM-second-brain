@@ -14,8 +14,9 @@
 
 Релиз 3.10.0 (LSBN-S-21): режима слота нет — он один (`operation`), и в нём
 слой групп вне цепочки: в отпечаток входит только то, что ДЕЙСТВУЕТ. Поэтому
-состав — `OPERATION_FINGERPRINT_FIELDS` (без групповых `summary_*`), а
-недействующее групповое значение отпечатка НЕ меняет.
+состав — `FINGERPRINT_FIELDS` (без групповых `summary_*`), а недействующее
+групповое значение отпечатка НЕ меняет. Состава ровно один — функции выбора
+состава в коде нет.
 """
 
 from __future__ import annotations
@@ -28,8 +29,6 @@ from app.config import Settings, get_settings
 from app.services.slot_budget import (
     FINGERPRINT_DEFAULTS,
     FINGERPRINT_FIELDS,
-    OPERATION_FINGERPRINT_FIELDS,
-    fingerprint_fields,
     slot_config_fingerprint,
 )
 
@@ -133,7 +132,7 @@ def _carrier(settings: Settings, **overrides: object) -> SimpleNamespace:
     """
     values = {
         name: getattr(settings, name, FINGERPRINT_DEFAULTS.get(name, ""))
-        for name in OPERATION_FINGERPRINT_FIELDS
+        for name in FINGERPRINT_FIELDS
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -141,9 +140,7 @@ def _carrier(settings: Settings, **overrides: object) -> SimpleNamespace:
 
 def _parts(fingerprint: str) -> dict[str, str]:
     """Отпечаток → слагаемые по именам полей (порядок задаёт состав отпечатка)."""
-    return dict(
-        zip(OPERATION_FINGERPRINT_FIELDS, fingerprint.split("|"), strict=True)
-    )
+    return dict(zip(FINGERPRINT_FIELDS, fingerprint.split("|"), strict=True))
 
 
 def test_fingerprint_stable(tmp_path, monkeypatch) -> None:
@@ -160,18 +157,17 @@ def test_fingerprint_stable(tmp_path, monkeypatch) -> None:
 def test_fingerprint_composition(tmp_path, monkeypatch) -> None:
     """Состав и порядок слагаемых отпечатка (lsbdef0008-03; arch §5/§13.8).
 
-    Релиз 3.10.0 (LSBN-S-21): состав один — тот, что в единственном режиме
-    (`operation`): групповые `summary_*` вне цепочки и вне отпечатка.
+    Релиз 3.10.0 (LSBN-S-21): состава ОДИН — действующие поля операций
+    (групповые `summary_*` вне цепочки и вне отпечатка). Порядок полей —
+    часть контракта и НЕ меняется.
     """
-    assert OPERATION_FINGERPRINT_FIELDS == EXPECTED_FINGERPRINT_FIELDS
+    assert FINGERPRINT_FIELDS == EXPECTED_FINGERPRINT_FIELDS
     settings = _settings(tmp_path, monkeypatch)
-    assert fingerprint_fields(settings) == OPERATION_FINGERPRINT_FIELDS
     assert list(_parts(slot_config_fingerprint(settings))) == list(
-        OPERATION_FINGERPRINT_FIELDS
+        FINGERPRINT_FIELDS
     )
     # LSBN-S-21 (3.10.0): групповые поля ушли из состава вместе со слоем
     # слотов — состав один, и он совпадает с полным списком.
-    assert set(FINGERPRINT_FIELDS) - set(OPERATION_FINGERPRINT_FIELDS) == set()
     assert not [name for name in FINGERPRINT_FIELDS if name.startswith("summary_")]
 
 
@@ -330,16 +326,39 @@ def test_the_fingerprint_composition_holds_only_what_acts(
     действует.
     """
     operation = _settings(tmp_path, monkeypatch)
-    # Состав один (режим один — 3.10.0).
-    assert fingerprint_fields(operation) == OPERATION_FINGERPRINT_FIELDS
+    # Состав один (режим один — 3.10.0): функции выбора состава нет.
+    assert not [name for name in FINGERPRINT_FIELDS if name.startswith("summary_")]
     # Недействующие групповые поля вне состава; действующие — внутри.
-    assert "summary_model" not in OPERATION_FINGERPRINT_FIELDS
-    assert "judge_model" in OPERATION_FINGERPRINT_FIELDS  # JUDGE_* — это операция
-    assert "summarize_model" in OPERATION_FINGERPRINT_FIELDS
-    assert "slot_max_output_tokens" in OPERATION_FINGERPRINT_FIELDS
+    assert "summary_model" not in FINGERPRINT_FIELDS
+    assert "judge_model" in FINGERPRINT_FIELDS  # JUDGE_* — это операция
+    assert "summarize_model" in FINGERPRINT_FIELDS
+    assert "slot_max_output_tokens" in FINGERPRINT_FIELDS
     # Смена недействующего значения отпечатка НЕ меняет.
     inert = _settings(tmp_path, monkeypatch, SUMMARY_MODEL="other-model")
     assert slot_config_fingerprint(inert) == slot_config_fingerprint(operation)
     # Смена действующего (операции) — меняет.
     active = _settings(tmp_path, monkeypatch, MERGE_MODEL="merge-x")
     assert slot_config_fingerprint(active) != slot_config_fingerprint(operation)
+    judge = _settings(tmp_path, monkeypatch, JUDGE_MODEL="judge-x")
+    assert slot_config_fingerprint(judge) != slot_config_fingerprint(operation)
+
+
+def test_the_composition_is_one_and_the_mode_is_gone() -> None:
+    """Состава ровно один — в коде нет ни выбора состава, ни режима.
+
+    LSBN-S-21 (3.10.0): режима слота нет, поэтому и состав отпечатка один.
+    Сторож: ни функции выбора состава (`fingerprint_fields`), ни второго
+    состава (`OPERATION_FINGERPRINT_FIELDS`), ни групповых полей в нём.
+    """
+    import app.services.slot_budget as budget
+
+    assert not hasattr(budget, "fingerprint_fields")
+    assert not hasattr(budget, "OPERATION_FINGERPRINT_FIELDS")
+    assert not hasattr(budget, "LEGACY_ONLY_FINGERPRINT_FIELDS")
+    # `slot_model()`/`operation_mode()` — константы режима в `operations.py`
+    # (П1): режим один, значения не выбираются.
+    from app.services.operations import operation_mode, slot_model
+    from app.config import Settings
+
+    assert slot_model(Settings()) == "operation"
+    assert operation_mode(Settings()) is True

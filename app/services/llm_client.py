@@ -96,10 +96,10 @@ PROVIDER_OPENAI = "openai"
 CONNECT_TIMEOUT_SEC_OLLAMA = 2.0
 CONNECT_TIMEOUT_SEC_OPENAI = 10.0
 
-# The read timeout of an operation in the `operation` mode (release 3.9.0,
-# LSBN-S-5): the code default of a generative operation - the operator sets
-# `<OP>_TIMEOUT_SEC` for a different one. The slot groups keep their own
-# timeouts in the `legacy` mode (the slot factories).
+# The read timeout of an operation (release 3.9.0, LSBN-S-5): the code default
+# of a generative operation - the operator sets `<OP>_TIMEOUT_SEC` for a
+# different one. LSBN-S-21 (3.10.0): the mode of the slot layer is gone - the
+# operation owns its timeout.
 OPERATION_READ_TIMEOUT_SEC = 900.0
 
 # The startup check: one attempt, ~5 s - a liveness probe, not generation.

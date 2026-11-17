@@ -188,7 +188,7 @@ class TestHealth:
             "update",
             "backups",
             "migration",  # LSBN-F-22 M3: фаза/причина/прогресс самомиграции
-            "slot_mode",  # LSBN-S-15: режим слоя (legacy|operation)
+            "slot_mode",  # LSBN-S-15: режим слота (3.10.0: всегда `operation`)
             "slot_migration_pending",  # LSBN-S-15: строки в старых значениях
         }
         assert body["status"] == "ok"

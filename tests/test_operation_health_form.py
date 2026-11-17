@@ -88,23 +88,6 @@ SLOT_FIELDS = {
 }
 
 
-def _worst(members: list[str], entries: dict[str, dict]) -> str:
-    """The worst operation of the group — the rule of the deprecated aggregate.
-
-    The severity: a paused breaker first (the work is blocked right now), then
-    the failure counter; a tie — the first of the list (the registry order).
-    """
-
-    def severity(name: str) -> tuple[int, int]:
-        entry = entries[name]
-        return (
-            1 if entry.get("state") == "paused" else 0,
-            int(entry.get("failures") or 0),
-        )
-
-    return max(members, key=severity)
-
-
 def _app(monkeypatch, tmp_path, name: str, mode: str):
     """The environment of the snapshot: the app in the given mode.
 
@@ -115,10 +98,7 @@ def _app(monkeypatch, tmp_path, name: str, mode: str):
     monkeypatch.setenv("DB_PATH", str(tmp_path / f"{name}.db"))
     monkeypatch.setenv("BACKUP_DIR", str(tmp_path / f"{name}-backups"))
     monkeypatch.setenv("JOB_AREAS_ENABLED", "false")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -131,10 +111,7 @@ def _settings(tmp_path, monkeypatch, *, mode: str = "operation"):
     """The settings of the worker-level test: own database, the mode."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "worker.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -292,6 +269,51 @@ def test_slot_mode_is_the_actual_mode(operation_client) -> None:
             `operation`.
     """
     assert operation_client.get("/health").json()["slot_mode"] == "operation"
+
+
+def test_the_health_form_is_the_operational_one(operation_client) -> None:
+    """Форма `/health` — операционная: снимок ключей верхнего уровня.
+
+            LSBN-S-21 (3.10.0): снимок health в legacy-форме удалён (формы
+            нет), остаётся операционная форма: ключ `slot_mode` на месте
+            (его читают внешние мониторинги) и всегда отвечает `operation`;
+            `slot_migration_pending` остаётся (миграция `worker_jobs.slot`
+            ещё нужна). Ключей из legacy (устаревших агрегатов групп) в
+            ответе нет.
+    """
+    body = operation_client.get("/health").json()
+    # Верхний уровень: ключи операционной формы.
+    assert set(body) == {
+        "status",
+        "version",
+        "embedding_ok",
+        "summarizer_ok",
+        "judge_ok",
+        "decision_ok",
+        "notes_count",
+        "note_chars_limit",
+        "dedup_enabled",
+        "pending_vector",
+        "pending_summary",
+        "queues",
+        "slots",
+        "operations",
+        "areas",
+        "warnings",
+        "decision",
+        "update",
+        "backups",
+        "migration",
+        "slot_mode",
+        "slot_migration_pending",
+    }
+    assert body["slot_mode"] == "operation"
+    assert "slot_migration_pending" in body
+    # Устаревших ключей-агрегатов групп в ответе нет.
+    assert "slot_model" not in body
+    for entry in body["slots"].values():
+        assert "deprecated" not in entry
+        assert "operations" not in entry
 
 
 def test_slot_migration_pending_counts_the_rows_with_the_old_values(

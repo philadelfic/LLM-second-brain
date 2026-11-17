@@ -399,19 +399,16 @@ class StructureJudgeService:
     def _think(self) -> bool | None:
         """The structure judge's think flag.
 
-                The `operation` mode (release 3.9.0, LSBN-S-8; the design, B1):
-                the think flag of the OPERATION `structure_judge` —
-                `STRUCTURE_JUDGE_THINK`; the legacy source
-                `NAMESPACE_JUDGE_THINK` does not take part in the new mode
-                (None — the client's spec: the operation chain
-                `STRUCTURE_JUDGE_THINK` → the default).
+                Release 3.9.0 (LSBN-S-8; the design, B1): the think flag of the
+                OPERATION `structure_judge` — `STRUCTURE_JUDGE_THINK` (None —
+                the client's spec: the operation chain STRUCTURE_JUDGE_THINK →
+                JUDGE_THINK).
 
-                The `legacy` mode: `NAMESPACE_JUDGE_THINK` — the senior channel
-                (None — the LSBN-F-34 operation chain: STRUCTURE_JUDGE_THINK →
-                JUDGE_THINK through the client's spec). The flag is separated from the
-                dedup judge (the Step-7 E2E — a thinking structure judge "stuck" on
-                twin pairs at 20 tok/s, starving summarization on the shared slot;
-                a thoughtless verdict — 10–50 tokens).
+                LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there
+                is one source: the env of the operation. The flag is separated
+                from the dedup judge (the Step-7 E2E — a thinking structure judge
+                "stuck" on twin pairs at 20 tok/s, starving summarization on the
+                shared slot; a thoughtless verdict — 10–50 tokens).
         """
         return self._settings.structure_judge_think
 
@@ -470,13 +467,11 @@ class PromotionService:
         self._namespaces = namespaces if namespaces is not None else NamespaceService(settings)
         # The structural judge's failures of the last run (release 3.9.0,
         # LSBN-S-8): the worker reads them to record the failure at the
-        # breaker of the `structure_judge` operation. In the `legacy` mode
-        # nobody reads them - the failure stays swallowed (as before).
+        # breaker of the `structure_judge` operation.
         self._judge_failures: list[dict[str, Any]] = []
         # The description's failures of the last run (release 3.9.0, LSBN-S-10):
         # the worker reads them to record the failure at the breaker of the
-        # `describe` operation. In the `legacy` mode nobody reads them - the
-        # failure stays swallowed (as before).
+        # `describe` operation.
         self._describer_failures: list[dict[str, Any]] = []
         # The last attempt of the description (release 3.9.0, LSBN-S-10): None -
         # no attempts yet (the health does not lie before the first data),
@@ -625,15 +620,13 @@ class PromotionService:
                     `judge_enabled` — False: the structural judge is not called
                     (its breaker is closed — release 3.9.0, LSBN-S-8); the
                     candidates wait without a verdict (a retry is at the next
-                    run, the work is not lost). The `legacy` mode never uses it
-                    (the default).
+                    run, the work is not lost).
 
                     `describe_enabled` — False: the description is not
                     generated (the breaker of the `describe` operation is closed
                     — release 3.9.0, LSBN-S-10); the candidates wait without a
                     description (a retry is at the next run, the work is not
-                    lost). The `legacy` mode never uses it (the default): there
-                    the pause of the slot group stops the job as a whole.
+                    lost).
         """
         report: dict[str, Any] = {"created": [], "merged": [], "rejected": []}
         self._judge_failures = []  # the failures of THIS run (the worker reads them)

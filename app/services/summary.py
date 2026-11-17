@@ -38,15 +38,15 @@
     alive). Only the worker calls it (the dedup
     merge) — the synchronous write path is not blocked.
 
-    Release 3.9.0 (LSBN-S-11): the split got its own answer contract. In the
-    `operation` mode the model answers with FREE TEXT, the parts are separated
-    by a delimiter line (a code constant), and the code makes the structure -
-    no JSON and no titles in the answer (the title of every part is a separate
-    `title` call, the owner's decision Q1 of 15.11.2026). The `legacy` mode
-    keeps the historical JSON contract unchanged: the rollback of the release
-    is the flag (`SLOT_MODEL`). The contract is read from the registry of the
-    operations (`split_contract`) - ONE switch point, one place of the prompt
-    assembly, one place of the parser.
+    Release 3.9.0 (LSBN-S-11): the split got its own answer contract. The model
+    answers with FREE TEXT, the parts are separated by a delimiter line (a code
+    constant), and the code makes the structure - no JSON and no titles in the
+    answer (the title of every part is a separate `title` call, the owner's
+    decision Q1 of 15.11.2026). LSBN-S-21 (3.10.0): the mode of the slot layer
+    is gone - the contract is read from the registry of the operations
+    (`split_contract`) - ONE switch point, one place of the prompt assembly, one
+    place of the parser; the historical JSON contract is gone with the mode that
+    selected it.
 
     Key decisions:
     - The F1 queue (after the E2E): summarize and merge go through the ollama_gate
@@ -92,17 +92,16 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Protocol
 
 import httpx
 
 from app.config import TITLE_MAX_WORDS, Settings
 from app.services.llm_client import ChatMeta, ChatResult, LLMClient, LLMError, SlotSpec
-from app.services.operations import OPERATION_REGISTRY, operation_mode
+from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import (
     SPLIT_PART_MIN_CHARS,
     SPLIT_PARTS_DELIMITER,
@@ -135,6 +134,9 @@ MERGE_COVERAGE_MIN = 1.0
 #: (`JudgeService.verify_split`): the source and ALL parts go to it with the
 #: "nothing missed" question. Live 2026-11-11: two live splits stopped at 0.72 and
 #: 0.90 and never reached the judge — the gate was stricter than the reviewer.
+#: LSBN-S-21 (3.10.0): the constant stays (the canon's table of the numeric limits
+#: §6 names it), but it is no longer a live threshold: with the mode gone the
+#: completeness of the split is checked against `SPLIT_FACTS_FLOOR` only.
 SPLIT_FACTS_MIN = 0.0
 
 #: The split's mechanical GARBAGE floor (2026-11-12): below this hard-fact
@@ -154,20 +156,18 @@ SPLIT_PARTS_SLACK = 2
 
 # --- the answer contract of the operations (release 3.9.0) -------------------
 #
-#: The contract of the `legacy` mode: the historical JSON object
-#: ``{"parts": [{"title", "text"}, ...]}`` (LSBN-F-22 M2). The mode keeps it
-#: unchanged - the rollback of the release is the flag.
-CONTRACT_JSON = "json-parts"
-
-#: The contract of the `operation` mode: free text, the parts separated by a
-#: delimiter line (the contract of the operation in the registry - the design
+#: The contract of the operations of the parts: free text, the parts separated by
+#: a delimiter line (the contract of the operation in the registry - the design
 #: B7; `OPERATION_REGISTRY["merge"].contract` / `["split"].contract`). ONE
 #: contract for the two operations of the parts (LSBN-S-11, LSBN-S-12).
+#: LSBN-S-21 (3.10.0): the mode of the slot layer is gone - the registry is the
+#: only source of the contract, and the closed set of the contracts (canon
+#: §4.2.8) has no JSON shape: the historical `json-parts` contract is gone
+#: with the mode that selected it.
 CONTRACT_DELIMITER = "parts-by-delimiter"
 
-#: The names of the split step (LSBN-S-11) — the same two values; the merge
-#: of the step LSBN-S-12 uses them too (the contracts are shared).
-SPLIT_CONTRACT_JSON = CONTRACT_JSON
+#: The name of the split step (LSBN-S-11) — the same value; the merge of the
+#: step LSBN-S-12 uses it too (the contracts are shared).
 SPLIT_CONTRACT_DELIMITER = CONTRACT_DELIMITER
 
 #: The delimiter line between the parts of the answer and the minimum length
@@ -187,18 +187,16 @@ SPLIT_CONTRACT_DELIMITER = CONTRACT_DELIMITER
 def operation_contract(settings: Settings, operation: str) -> str:
     """The answer contract of an operation - the ONE switch point.
 
-            The `operation` mode (release 3.9.0, LSBN-S-11/S-12): the contract
-            of the operation from the registry (`OPERATION_REGISTRY[operation]` -
-            "parts-by-delimiter", the design B7). The `legacy` mode: the
-            historical JSON contract of the parts - nothing of the new
-            contract touches it (the rollback is the flag).
-
-            ONE function for the two operations of the parts (the merge and
-            the split): the contract is a fact of the operation, not of the
+            The contract of the operation from the registry
+            (`OPERATION_REGISTRY[operation]` - "parts-by-delimiter", the design
+            B7). ONE function for the two operations of the parts (the merge
+            and the split): the contract is a fact of the operation, not of the
             call site.
+
+            LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is
+            no second contract any more (the historical JSON contract was
+            selected by the removed mode). The registry is the only source.
     """
-    if not operation_mode(settings):
-        return CONTRACT_JSON
     spec = OPERATION_REGISTRY.get(operation)
     if spec is None:
         return CONTRACT_DELIMITER
@@ -371,81 +369,6 @@ def _significant_normalized(text: str) -> set[str]:
     }
 
 
-def _escape_raw_quotes(text: str) -> str:
-    """Escape "raw" quotes inside JSON string values (T-33/T-23).
-
-            The flint probe of 2026-10-30 (the 354+413 pair): a reasoning model writes
-            the value ``"text": "the .113 "primary" slot and .109"`` — quotes inside
-            the value are not escaped, ``json.loads`` fails, and the whole answer goes
-            to OFF_CONTRACT (973 failures of lsbdef-0008 — a neighboring class). A pass
-            over the text distinguishes STRUCTURAL quotes (opening/closing a value)
-            from RAW ones (inside a value): a structural quote stands before a
-            structural character (`:`, `,`, `}`, `]`, the end of a string value); a raw
-            one is escaped. Conservatively: if the repair does not lead to valid JSON,
-            the caller returns the old failure — a model without this defect passes
-            the repairer by (the first loads succeeds).
-    """
-    fixed: list[str] = []
-    in_string = False
-    escaped = False
-    for index, char in enumerate(text):
-        if char != '"' or not (in_string and not escaped):
-            # Outside a value any quote is structural (it opens a value);
-            # inside a value an escaped (\") one — content.
-            if char == '"' and not in_string:
-                in_string = True
-                escaped = False
-            elif in_string and escaped:
-                escaped = False
-            elif in_string and char == "\\":
-                escaped = True
-            elif in_string:
-                escaped = False
-            fixed.append(char)
-            continue
-        # We are inside a value, the quote is not escaped: it is structural when it is
-        # the value's end — `:`, `,`, `}` or `]` follow it (after spaces).
-        rest = text[index + 1 :].lstrip()
-        if rest[:1] in (":", ",", "}", "]"):
-            in_string = False
-            escaped = False
-            fixed.append(char)
-            continue
-        # A raw quote inside a value — escape it.
-        fixed.append('\\"')
-    return "".join(fixed)
-
-
-def _parse_merge_parts(content: str, label: str = "merge") -> list[MergePart]:
-    """Parse the JSON answer (merge/split) into a list of parts (F-23, p. 1).
-
-            The contract: exactly one JSON object ``{"parts": [{"title", "text"}, ...]}``.
-            Violations (non-JSON, "parts" not a list/empty, a part without a title or
-            text, EMPTY content — lsbdef-0008) — `SummaryError` OFF_CONTRACT: the
-            answer is off-contract as a whole; the retry is the worker's back-off's
-            business, not a follow-up call. A title longer than TITLE_MAX_WORDS words
-            does NOT reject the part — it is trimmed to the limit (the title-gen
-            precedent: the trimming is code's job, the worker validates at write).
-    """
-    data = SummaryService._extract_json(content)
-    raw_parts = data.get("parts") if isinstance(data, dict) else None
-    if not isinstance(raw_parts, list) or not raw_parts:
-        raise SummaryError(f"{label}: в ответе модели нет списка частей")
-    parts: list[MergePart] = []
-    for item in raw_parts:
-        if not isinstance(item, dict):
-            raise SummaryError(f"{label}: часть ответа не объект JSON")
-        title = str(item.get("title") or "").strip()
-        text = str(item.get("text") or "").strip()
-        if not title or not text:
-            raise SummaryError(f"{label}: у части нет title или текста")
-        words = title.split()
-        if len(words) > TITLE_MAX_WORDS:
-            title = " ".join(words[:TITLE_MAX_WORDS])
-        parts.append(MergePart(title=title, text=text))
-    return parts
-
-
 def _parse_parts_by_delimiter(content: str, label: str = "split") -> list[MergePart]:
     """Parse the free-text answer into parts by the delimiter line (LSBN-S-11).
 
@@ -454,7 +377,7 @@ def _parse_parts_by_delimiter(content: str, label: str = "split") -> list[MergeP
             spaces trimmed). The delimiter inside a line of text is NOT a
             separator - only a line of its own. Empty segments are skipped.
             No part at all - the answer is off-contract (`SummaryError`): the
-            same refusal as "no parts list" of the legacy contract.
+            same refusal as "no parts list" of the old contract.
 
             The titles are NOT here: in this contract the answer carries no
             titles - the code asks the model for the title of every part
@@ -671,10 +594,9 @@ class SummaryService:
 
                     Release 3.9.0 (LSBN-S-12): the answer contract of the
                     operation decides the shape of the answer — the free text
-                    with the delimiter line (`parts-by-delimiter`) or the
-                    historical JSON (`legacy`). The contract is read once (the
-                    `_merge_contract` switch), the prompt and the parser follow
-                    it; the `legacy` path is byte-for-byte the old one.
+                    with the delimiter line (`parts-by-delimiter`). The contract
+                    is read once (the `_merge_contract` switch), the prompt and
+                    the parser follow it.
 
                     `title` — the title of the EARLIER note (the caller passes
                     it): in the new contract the first part keeps it (the
@@ -695,7 +617,7 @@ class SummaryService:
             metas.append(meta)
             rounds = 1
             issue = self._incomplete_reason(
-                parts, text_a, text_b, operation="merge", contract=contract
+                parts, text_a, text_b, operation="merge"
             )
             if issue is not None:
                 # The follow-up call in the same context (p. 2): the sources are already in the prompt,
@@ -710,7 +632,7 @@ class SummaryService:
                 metas.append(meta)
                 rounds = 2
                 issue = self._incomplete_reason(
-                    parts, text_a, text_b, operation="merge", contract=contract
+                    parts, text_a, text_b, operation="merge"
                 )
                 if issue is not None:
                     raise MergeIncompleteError(
@@ -735,10 +657,9 @@ class SummaryService:
 
                     Release 3.9.0 (LSBN-S-11): the answer contract of the
                     operation decides the shape of the answer — the free text
-                    with the delimiter line (`parts-by-delimiter`) or the
-                    historical JSON (`legacy`). The contract is read once (the
-                    `_split_contract` switch), the prompt and the parser
-                    follow it; the `legacy` path is byte-for-byte the old one.
+                    with the delimiter line (`parts-by-delimiter`). The contract
+                    is read once (the `_split_contract` switch), the prompt and
+                    the parser follow it.
         """
         if not text or not text.strip():
             raise ValueError("split: пустая заметка недопустима")
@@ -754,7 +675,7 @@ class SummaryService:
             metas.append(meta)
             rounds = 1
             issue = self._incomplete_reason(
-                parts, text, operation="split", contract=contract
+                parts, text, operation="split"
             )
             if issue is not None:
                 followup_user = (
@@ -767,7 +688,7 @@ class SummaryService:
                 metas.append(meta)
                 rounds = 2
                 issue = self._incomplete_reason(
-                    parts, text, operation="split", contract=contract
+                    parts, text, operation="split"
                 )
                 if issue is not None:
                     raise MergeIncompleteError(
@@ -793,21 +714,19 @@ class SummaryService:
         user_text: str,
         *,
         operation: str = "merge",
-        contract: str = CONTRACT_JSON,
+        contract: str = CONTRACT_DELIMITER,
     ) -> tuple[list[MergePart], str, ChatMeta]:
         """One merge/split round: chat → parse the parts contract.
 
                     Returns (parts, raw content, call metadata). A structure violation
-                    (non-JSON, no parts list, a part without a title/text) —
+                    (no parts, a part without a title/text) —
                     `SummaryError` OFF_CONTRACT: this is an answer failure, not "a part is
                     long" — cured by a back-off retry, not a follow-up call (see
                     merge/split).
 
                     The `contract` — the shape of the answer (release 3.9.0,
-                    LSBN-S-11): the JSON object of the parts (the default - the
-                    merge and the `legacy` split) or the free text with the
-                    delimiter line. The parser is chosen by the contract (the
-                    ONE dispatch - `_parse_parts`).
+                    LSBN-S-11): the free text with the delimiter line. The parser
+                    is chosen by the contract (the ONE dispatch - `_parse_parts`).
         """
         result = self._chat(system_prompt, user_text, operation=operation)
         return (
@@ -820,14 +739,11 @@ class SummaryService:
     def _parse_parts(content: str, *, contract: str, label: str) -> list[MergePart]:
         """The ONE parser dispatch: the contract of the operation picks the shape.
 
-                    `json-parts` — the historical contract (the JSON object with
-                    the parts and their titles); `parts-by-delimiter` — the free
-                    text split by the delimiter line (the titles come from the
-                    `title` operation). An unknown contract — the answer is
-                    refused (off-contract): the structure is the code's business.
+                    `parts-by-delimiter` — the free text split by the delimiter
+                    line (the titles come from the `title` operation). An unknown
+                    contract — the answer is refused (off-contract): the structure
+                    is the code's business.
         """
-        if contract == CONTRACT_JSON:
-            return _parse_merge_parts(content, label=label)
         if contract == CONTRACT_DELIMITER:
             return _parse_parts_by_delimiter(content, label=label)
         raise SummaryError(f"{label}: неизвестный контракт ответа {contract!r}")
@@ -837,7 +753,6 @@ class SummaryService:
         parts: list[MergePart],
         *sources: str,
         operation: str = "merge",
-        contract: str = CONTRACT_JSON,
     ) -> str | None:
         """The reason of an incomplete merge/split or None (the F-23/F-22 briefs).
 
@@ -846,11 +761,9 @@ class SummaryService:
                     problem. The limit — the build snapshot's settings.max_note_chars
                     (3.4.1, LSBN-T-26).
 
-                    The `contract` — the shape of the answer (release 3.9.0,
-                    LSBN-S-11): the minimum length of a part (LSBN-D-17) is a
-                    rule of the `parts-by-delimiter` contract (the new prompt
-                    packs the facts densely); the `legacy` contract keeps its
-                    behaviour untouched.
+                    The minimum length of a part (LSBN-D-17) is a rule of the
+                    `parts-by-delimiter` contract (the prompt packs the facts
+                    densely).
         """
         limit = self._settings.max_note_chars
         long_parts = [
@@ -881,35 +794,28 @@ class SummaryService:
                     f"about {minimum} self-sufficient parts (a part well under "
                     "the limit means wasted notes)"
                 )
-            if contract == CONTRACT_DELIMITER:
-                # The minimum length of a part (LSBN-D-17): a scrap is not a
-                # note - it is not written; the follow-up call asks for the
-                # facts packed densely (the "one fact per part" era produced
-                # the scraps: the median length of a part was 102 characters).
-                short_parts = [
-                    number
-                    for number, part in enumerate(parts, start=1)
-                    if len(part.text) < SPLIT_PART_MIN_CHARS
-                ]
-                if short_parts:
-                    listed = ", ".join(map(str, short_parts))
-                    return (
-                        f"part {listed} is shorter than {SPLIT_PART_MIN_CHARS} "
-                        "characters - a scrap is not a note; pack the facts "
-                        "DENSELY into fewer, self-sufficient parts"
-                    )
+            # The minimum length of a part (LSBN-D-17): a scrap is not a
+            # note - it is not written; the follow-up call asks for the
+            # facts packed densely (the "one fact per part" era produced
+            # the scraps: the median length of a part was 102 characters).
+            short_parts = [
+                number
+                for number, part in enumerate(parts, start=1)
+                if len(part.text) < SPLIT_PART_MIN_CHARS
+            ]
+            if short_parts:
+                listed = ", ".join(map(str, short_parts))
+                return (
+                    f"part {listed} is shorter than {SPLIT_PART_MIN_CHARS} "
+                    "characters - a scrap is not a note; pack the facts "
+                    "DENSELY into fewer, self-sufficient parts"
+                )
             # one note = one fact: prose may be tightened, the fact skeleton may not
             coverage = facts_coverage(merged_source, texts)
-            # The threshold of the completeness check: the new contract holds
-            # the completeness in code — the gross loss line (SPLIT_FACTS_FLOOR,
-            # the same line the migration quarantines below); the `legacy`
-            # contract keeps its own threshold (SPLIT_FACTS_MIN) untouched.
-            threshold = (
-                SPLIT_FACTS_FLOOR
-                if contract == CONTRACT_DELIMITER
-                else SPLIT_FACTS_MIN
-            )
-            if coverage < threshold:
+            # The threshold of the completeness check: the contract holds the
+            # completeness in code — the gross loss line (SPLIT_FACTS_FLOOR, the
+            # same line the migration quarantines below).
+            if coverage < SPLIT_FACTS_FLOOR:
                 return (
                     "the parts lost hard facts of the source — numbers, dates, "
                     f"versions or paths are missing (fact coverage {coverage:.2f}); "
@@ -970,9 +876,8 @@ class SummaryService:
         """The answer contract of the split operation (the switch of the step).
 
             Release 3.9.0 (LSBN-S-11): the contract comes from the registry of
-            the operations (`split_contract`) - the `operation` mode uses the
-            `parts-by-delimiter` contract, the `legacy` mode the historical
-            JSON one. Everything else (the prompt, the parser, the follow-up
+            the operations (`split_contract`) — the `parts-by-delimiter`
+            contract. Everything else (the prompt, the parser, the follow-up
             instruction) follows this value.
         """
         return split_contract(self._settings)
@@ -980,26 +885,22 @@ class SummaryService:
     def _split_system_prompt(self, contract: str) -> str:
         """The split system prompt of the contract - the ONE assembly point.
 
-            The `parts-by-delimiter` contract: the editable prompt of the new
+            The `parts-by-delimiter` contract: the editable prompt of the
             contract (`summary_split_system_delimiter` — the operator's file
             wins over the built-in text), free text, the parts separated by
             the delimiter line, no JSON and no titles in the answer (the
             titles are a separate `title` call), the facts packed DENSELY (the
-            "one fact per part" wording of the legacy contract is the root of
-            LSBN-D-17 - the micro-parts). The legacy contract: the historical
-            editable prompt - unchanged.
+            "one fact per part" wording of the old contract is the root of
+            LSBN-D-17 - the micro-parts).
         """
-        if contract == CONTRACT_DELIMITER:
-            return self._prompts.summary_split_system_delimiter
-        return self._prompts.summary_split_system
+        return self._prompts.summary_split_system_delimiter
 
     def _merge_contract(self) -> str:
         """The answer contract of the merge operation (the switch of the step).
 
             Release 3.9.0 (LSBN-S-12): the contract comes from the registry of
-            the operations (`operation_contract`) - the `operation` mode uses the
-            `parts-by-delimiter` contract, the `legacy` mode the historical
-            JSON one. Everything else (the prompt, the parser, the follow-up
+            the operations (`operation_contract`) — the `parts-by-delimiter`
+            contract. Everything else (the prompt, the parser, the follow-up
             instruction) follows this value.
         """
         return operation_contract(self._settings, "merge")
@@ -1007,17 +908,14 @@ class SummaryService:
     def _merge_system_prompt(self, contract: str) -> str:
         """The merge system prompt of the contract - the ONE assembly point.
 
-            The `parts-by-delimiter` contract: the editable prompt of the new
+            The `parts-by-delimiter` contract: the editable prompt of the
             contract (`summary_merge_system_delimiter` — the operator's file
             wins over the built-in text), free text, the parts separated by the
             delimiter line, no JSON and no titles in the answer (the code names
             the parts: the first one keeps the title of the earlier note, the
-            others wait for the `title` queue). The legacy contract: the
-            historical editable prompt - unchanged.
+            others wait for the `title` queue).
         """
-        if contract == CONTRACT_DELIMITER:
-            return self._prompts.summary_merge_system_delimiter
-        return self._prompts.summary_merge_system
+        return self._prompts.summary_merge_system_delimiter
 
     @staticmethod
     def _merge_titles(parts: list[MergePart], title: str | None) -> list[MergePart]:
@@ -1045,16 +943,13 @@ class SummaryService:
     def _followup_instruction(contract: str) -> str:
         """The instruction of the follow-up call - the shape of the answer.
 
-            The legacy contract: the historical wording (byte-for-byte the
-            old one). The `parts-by-delimiter` contract: the parts come back
-            separated by the delimiter line.
+            The `parts-by-delimiter` contract: the parts come back separated
+            by the delimiter line.
         """
-        if contract == CONTRACT_DELIMITER:
-            return (
-                "Return the FULL corrected set of parts, separated by a line "
-                f"with {SPLIT_PARTS_DELIMITER} and nothing else."
-            )
-        return "Return the FULL corrected set of parts as one JSON object."
+        return (
+            "Return the FULL corrected set of parts, separated by a line "
+            f"with {SPLIT_PARTS_DELIMITER} and nothing else."
+        )
 
     def _title_parts(self, parts: list[MergePart]) -> list[MergePart]:
         """The titles of the parts - the `title` operation, one call per part.
@@ -1079,82 +974,6 @@ class SummaryService:
             title = " ".join(words[:TITLE_MAX_WORDS]) if words else ""
             titled.append(MergePart(title=title, text=part.text))
         return titled
-
-    @staticmethod
-    def _balanced_objects(text: str) -> list[str]:
-        """Every balanced JSON object/array in the answer, in order of appearance.
-
-            A greedy `first '{' .. last '}'` slice breaks on answers where the model
-            adds prose with braces after the object or writes two objects in a row
-            (the live case of 2026-11-11: "не-JSON объект" on a real duplicate pair).
-            The scanner is string-aware: braces inside string values and escaped
-            quotes do not close the structure.
-        """
-        found: list[str] = []
-        start: int | None = None
-        depth = 0
-        in_string = False
-        escaped = False
-        for index, char in enumerate(text):
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif char == "\\":
-                    escaped = True
-                elif char == '"':
-                    in_string = False
-                continue
-            if char == '"':
-                in_string = True
-                continue
-            if char in "{[":
-                if depth == 0:
-                    start = index
-                depth += 1
-            elif char in "}]":
-                if depth > 0:
-                    depth -= 1
-                    if depth == 0 and start is not None:
-                        found.append(text[start : index + 1])
-                        start = None
-        return found
-
-    @staticmethod
-    def _extract_json(content: str) -> Any:
-        """Extract the JSON object from the answer (robust to code fences and wrappers).
-
-                    The same technique as the classifier's (`ClassifierService._extract_json`):
-                    the thinking/response wrapper is cut off before json.loads — the model
-                    may wrap JSON in reasoning containing curly braces. The "raw quotes"
-                    repair (LSBN-T-33/T-23, the flint probe of 2026-10-30): reasoning models
-                    return an object valid in meaning but with unescaped quotes inside
-                    string values — json.loads fails, and whole parts were lost
-                    (OFF_CONTRACT → back-off). The repair pass escapes the quotes INSIDE
-                    values and repeats the parse; if it did not help — the old failure (the
-                    answer is off-contract as a whole, the retry is the back-off's business;
-                    other models' behavior does not change).
-        """
-        text = content.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            text = "\n".join(lines).strip()
-        def _as_parts(value: Any) -> Any:
-            # A bare array is the same answer in a different shape: {"parts": [...]}.
-            if isinstance(value, list):
-                return {"parts": value}
-            return value
-
-        for candidate in [text, *SummaryService._balanced_objects(text)]:
-            for prepared in (candidate, _escape_raw_quotes(candidate)):
-                try:
-                    return _as_parts(json.loads(prepared))
-                except ValueError:
-                    continue
-        raise SummaryError("merge: не-JSON объект в ответе модели")
 
     def close(self) -> None:
         """Close resources (interface-compatible with EmbeddingService)."""

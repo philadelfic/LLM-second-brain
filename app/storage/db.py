@@ -1733,12 +1733,11 @@ def selfheal_chunk_orphans(conn: sqlite3.Connection) -> None:
 def _effective_embedding_values(settings: Settings) -> tuple[str, str]:
     """The effective embedding model and provider (release 3.9.0, LSBN-S-18).
 
-            The `operation` mode - the values of the `embed` operation
+            The values of the `embed` operation
             (`SlotSpec.for_operation("embed", settings)` - the very source the
-            vectorization uses, app/services/embedding.py); the `legacy` mode -
-            the slot values (`EMBEDDING_MODEL` / `EMBEDDING_PROVIDER`), exactly
-            as before: there the slot value IS the effective one (the brief's
-            decision 3).
+            vectorization uses, app/services/embedding.py). LSBN-S-21 (3.10.0):
+            the mode of the slot layer is gone - there is one source (the
+            operation's own env).
 
             The dimension has no per-operation counterpart: it is pinned at the
             database creation (the vec0 table) - `settings.embedding_dim`.
@@ -1788,9 +1787,9 @@ def _sync_embedding_meta(conn: sqlite3.Connection, settings: Settings) -> None:
 
     Release 3.9.0 (LSBN-S-18): the model and the provider are compared and
     written as the EFFECTIVE values of the `embed` operation (the
-    `_effective_embedding_values` helper) — in the `operation` mode the
-    operation's own env (`EMBED_MODEL` / `EMBED_PROVIDER`), in the `legacy`
-    mode the slot values (unchanged). The same effective values go into the
+    `_effective_embedding_values` helper) — the operation's own env
+    (`EMBED_MODEL` / `EMBED_PROVIDER`). LSBN-S-21 (3.10.0): the mode of the
+    slot layer is gone — one source. The same effective values go into the
     meta and into the reindex event: a slot value in the meta would make the
     next start see a false "the model changed" (a needless reindex) or miss a
     real change.
