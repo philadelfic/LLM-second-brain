@@ -74,12 +74,10 @@ from app.config import Settings
 from app.services import jobs
 from app.services.judge import JudgeError
 from app.services.slot_outcome import SlotOutcome, outcome_of
+from app.services.parts_contract import SPLIT_FACTS_FLOOR, facts_coverage
 from app.services.summary import (
-    MERGE_MAX_ROUNDS,
     MergeIncompleteError,
-    SPLIT_FACTS_FLOOR,
     SummaryError,
-    facts_coverage,
 )
 from app.storage.db import StorageError, note_chars_limit, session, transaction
 from app.storage.migration import (
@@ -470,20 +468,23 @@ class MigrationService:
             try:
                 result = self._summarizer.split(text)
             except MergeIncompleteError as exc:
-                # F-22 design §4: splitting did not converge within MERGE_MAX_ROUNDS.
-                # The cached parts (if any) belong to the failed split — clear them,
-                # a retry re-splits from scratch.
+                # F-22 design §4; release 3.10.0 (P-18, OQ-5): the split never
+                # produced a valid answer on the shared repair loop — attention
+                # IMMEDIATELY (a retry would repeat the rounds; the attempt
+                # ladder would only delay the human). The cached parts (if any)
+                # belong to the failed split — clear them, a human re-decides.
                 self._clear_cached(active, old_id)
-                return self._defer(
+                self._to_attention(
                     active,
                     old_id,
                     str(exc),
-                    attempts=attempts,
-                    detail=str(exc)[:300],
-                    rounds=int(getattr(exc, "rounds", 0)) or None,
-                    meta=getattr(exc, "meta", None),
-                    event="migration_split_deferred",
+                    why=(
+                        "the split did not converge: "
+                        f"{getattr(exc, 'rounds', 0)} round(s) "
+                        f"({getattr(exc, 'stop_reason', None)})"
+                    ),
                 )
+                return "quarantined"
             except SummaryError as exc:
                 return self._slot_failure(active, old_id, exc, attempts)
             parts = [(part.title, part.text) for part in result.parts]
@@ -623,14 +624,22 @@ class MigrationService:
         return "retry-later"
 
     def _to_attention(
-        self, active: sqlite3.Connection, old_id: int, reason: str
+        self,
+        active: sqlite3.Connection,
+        old_id: int,
+        reason: str,
+        *,
+        why: str = "attempts exhausted",
     ) -> None:
-        """Freeze the note: the SLOT_MAX_ATTEMPTS ceiling is reached (#39).
+        """Freeze the note in attention (#39; release 3.10.0, OQ-5: also the
+        immediate freeze of a split that did not converge).
 
                     The attention flag takes the note out of the taken set (the job
                     stops burning the slots on it), the status stays 'карантин',
                     the cached parts are dropped (a human will re-decide), the
-                    warnings record carries the reason.
+                    warnings record carries the reason. `why` names the cause for
+                    the journal line (the attempt-ladder ceiling or the OQ-5
+                    immediate attention).
         """
         active.execute(
             f"UPDATE {MIGRATION_NOTES_TABLE} "
@@ -641,7 +650,7 @@ class MigrationService:
             (reason[:500], old_id),
         )
         self._log(
-            "migration: split attempts exhausted — note moved to attention",
+            f"migration: split {why} — note moved to attention",
             "migration_split_attention",
             old_id=old_id,
             attempts=self._settings.slot_max_attempts,
@@ -807,8 +816,7 @@ class MigrationService:
                 SPLIT_DEFERRED_WARNING,
                 "note",
                 old_id,
-                "migration split incomplete after "
-                f"{MERGE_MAX_ROUNDS} rounds — note quarantined, kept in "
+                "migration split incomplete — note quarantined, kept in "
                 "the legacy base",
                 {"reason": reason[:500]},
             )

@@ -39,18 +39,22 @@ from app.config import get_settings
 from app.services.migration import MIGRATION_JOB, build_migration_job
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
-from app.services.prompts import PromptRegistry
+from app.services.parts_contract import (
+    SPLIT_FACTS_FLOOR,
+    SPLIT_PARTS_SLACK,
+    facts_coverage,
+)
+from app.services.prompts import (
+    SPLIT_PART_MIN_CHARS,
+    SPLIT_PARTS_DELIMITER,
+    PromptRegistry,
+)
 from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
-    SPLIT_FACTS_FLOOR,
-    SPLIT_PART_MIN_CHARS,
-    SPLIT_PARTS_SLACK,
     SPLIT_CONTRACT_DELIMITER,
-    SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
     SummaryError,
     SummaryService,
-    facts_coverage,
     split_contract,
 )
 from app.services.worker import BackgroundWorker

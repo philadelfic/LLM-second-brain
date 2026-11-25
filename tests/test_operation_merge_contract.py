@@ -38,14 +38,12 @@ import pytest
 from app.config import get_settings
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
-from app.services.prompts import PromptRegistry
+from app.services.parts_contract import MERGE_COVERAGE_MIN, merge_coverage
+from app.services.prompts import SPLIT_PARTS_DELIMITER, PromptRegistry
 from app.services.summary import (
     CONTRACT_DELIMITER,
-    MERGE_COVERAGE_MIN,
-    SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
     SummaryService,
-    merge_coverage,
     operation_contract,
 )
 from app.services.worker import BackgroundWorker

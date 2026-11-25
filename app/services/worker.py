@@ -203,7 +203,6 @@ if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
 from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
-    MERGE_MAX_ROUNDS,
     MergeIncompleteError,
     Summarizer,
     SummaryError,
@@ -4257,11 +4256,12 @@ class BackgroundWorker:
                     done += 1
                     continue
             except MergeIncompleteError as exc:
-                # F-23 p. 6: the merge did not converge within MERGE_MAX_ROUNDS (the model
-                # loses content). A retry would give the same two rounds — the pair is
+                # F-23 p. 6 (release 3.10.0, P-18/OQ-4): the merge never produced
+                # a valid answer on the shared repair loop (rounds exhausted or
+                # no progress). A retry would give the same rounds — the pair is
                 # DEFERRED: the job is released, BOTH notes are alive, an event
-                # into the jobs journal and a warnings record (the subject — the pair's earlier note,
-                # the payload carries the later one and the reason).
+                # into the jobs journal and a warnings record with the numbers
+                # (the rounds, the stop reason, the last violation).
                 self._mark_job_done(job["id"])
                 done += 1
                 self._log_slot_failure(
@@ -4271,7 +4271,8 @@ class BackgroundWorker:
                     event="dedup_merge_deferred",
                     message=(
                         "dedup: merge incomplete after "
-                        f"{getattr(exc, 'rounds', MERGE_MAX_ROUNDS)} rounds — "
+                        f"{getattr(exc, 'rounds', 0)} round(s) "
+                        f"({getattr(exc, 'stop_reason', None)}) — "
                         "pair deferred, both notes kept"
                     ),
                     older_id=older_id,
@@ -4283,7 +4284,9 @@ class BackgroundWorker:
                     older_id,
                     note_id,
                     reason=str(exc),
-                    rounds=int(getattr(exc, "rounds", MERGE_MAX_ROUNDS)),
+                    rounds=int(getattr(exc, "rounds", 0) or 0),
+                    stop_reason=getattr(exc, "stop_reason", None),
+                    violation=getattr(exc, "violation", None),
                 )
                 continue
             except SummaryError as exc:
@@ -4336,29 +4339,48 @@ class BackgroundWorker:
         return done
 
     def _defer_merge_pair(
-        self, older_id: int, note_id: int, *, reason: str, rounds: int
+        self,
+        older_id: int,
+        note_id: int,
+        *,
+        reason: str,
+        rounds: int,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
-        """Defer a merge pair (F-23 p. 6): a warnings record.
+        """Defer a merge pair (F-23 p. 6; OQ-4): a warnings record.
 
                     An open kind=`merge_deferred` warning on the pair's earlier note
                     (upsert: re-deferring the same pair moves updated_at, does not
-                    multiply rows); the payload carries the later note, the rounds count
-                    and the reason. With the warnings service unavailable (test DI builds)
-                    the deferring remains a journal event only — it does not spoil the
-                    data.
+                    multiply rows); the payload carries the later note, the rounds
+                    count, the reason and the loop's numbers (the stop reason and
+                    the last violation — OQ-4 "отложение с числами"). With the
+                    warnings service unavailable (test DI builds) the deferring
+                    remains a journal event only — it does not spoil the data.
         """
         if self._warnings is None:
             return
+        payload: dict = {
+            "newer_id": note_id,
+            "rounds": rounds,
+            "reason": reason[:500],
+        }
+        if stop_reason:
+            payload["stop_reason"] = stop_reason
+        if violation is not None:
+            payload["violation_kind"] = violation.kind
+            payload["need"] = violation.need
+            payload["got"] = violation.got
         try:
             self._warnings.open(
                 MERGE_DEFERRED_WARNING,
                 "note",
                 older_id,
                 (
-                    f"merge deferred after {rounds} rounds: parts do not fully "
+                    f"merge deferred after {rounds} round(s): parts do not fully "
                     "cover the sources — both notes kept"
                 ),
-                {"newer_id": note_id, "rounds": rounds, "reason": reason[:500]},
+                payload,
             )
         except Exception:  # noqa: BLE001 — a warning does not break the loop
             logging.getLogger("app").warning(
