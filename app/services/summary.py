@@ -28,14 +28,15 @@
     `merge(text_a, text_b)` (Phase 8, Stage 2.2 — the dedup variant B; the
     LSBN-F-23 contract): a duplicate pair is not thrown away but **merged** — both
     texts go in one call with the merge prompt, the answer is a **list of
-    self-sufficient parts** (JSON `{"parts": [{"title", "text"}, ...]}`), each part
-    with its own title (≤5 words) and text ≤ settings.max_note_chars (3.4.1: the
-    note's soft limit lives in the config, LSBN-S-1/LSBN-T-26). Completeness
-    (the parts' sum covers the sources over the normalized text) and limits are
-    checked by code: a part longer than the limit or an incomplete answer — ONE
-    follow-up call in the same context, 2 rounds at most; no convergence —
-    `MergeIncompleteError`, the pair is deferred by the worker (both notes stay
-    alive). Only the worker calls it (the dedup
+    self-sufficient parts** (`parts-by-delimiter`: free text, the parts separated
+    by the delimiter line), each part with text ≤ settings.max_note_chars (3.4.1:
+    the note's soft limit lives in the config, LSBN-S-1/LSBN-T-26). Release
+    3.10.0 (LSBN-E-2, P-18): both parts operations run on the SHARED repair
+    loop — the `merge`/`split` validators check AND parse every round's answer
+    (limits, coverage), a violation comes back as a claim in the same thread
+    (≤ `<OP>_MAX_ROUNDS` rounds, the transition env value 2); no convergence —
+    `MergeIncompleteError` with the loop's numbers, the pair is deferred by the
+    worker (OQ-4: both notes stay alive). Only the worker calls it (the dedup
     merge) — the synchronous write path is not blocked.
 
     Release 3.9.0 (LSBN-S-11): the split got its own answer contract. The model
@@ -66,13 +67,14 @@
     - No retries — the only repeat is the worker's back-off
       (PENDING_RETRY_SEC → ×2 → 15 min); there is nothing here to manage a retry
       with (the client does not retry a chat either — NFR-3).
-    - Contract checks are strict: empty content — a failure (§5.5), `LLMClient.chat`
-      itself guarantees that; the summary's character limit is held by two: the
-      prompt (≤ 150 characters) and code — `cap_summary` at the save point (the
-      worker) truncates the model's answer at a word boundary with an ellipsis;
-      the merge safety net stays its own: parts must pass the limit and
-      completeness checks (`_incomplete_reason`) before the result is returned to
-      the worker; the hard CHECK (MAX_NOTE_CHARS=35000) does not change meanwhile.
+    - Contract checks are strict: empty content — a violation of the repair
+      cycle (`empty`/`no_parts` — a claim, not a quarantine), `LLMClient.chat`
+      guarantees the transport facts; the summary's character limit is held by
+      two: the prompt (≤ 150 characters) and the validator of the repair loop —
+      the save-point cap (`cap_summary`, the worker) stays as the fuse until
+      P-15b; the parts operations are held by the validators (the limit, the
+      scrap floor, the coverage) before the result is returned to the worker;
+      the hard CHECK (MAX_NOTE_CHARS=35000) does not change meanwhile.
     - Failure — `SummaryError`, and only it: the client's error text (including
       the HTTP status and the {SLOT}_API_KEY hint on an auth failure, decision #4)
       is preserved; the worker decides the degradation itself (the fallback
@@ -93,7 +95,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -102,26 +104,26 @@ import httpx
 from app.config import TITLE_MAX_WORDS, Settings
 from app.services.llm_client import ChatMeta, ChatResult, LLMClient, LLMError, SlotSpec
 from app.services.operations import OPERATION_REGISTRY
-from app.services.parts_contract import (
-    MERGE_COVERAGE_MIN,
-    SPLIT_FACTS_FLOOR,
-    SPLIT_PARTS_SLACK,
-    MergePart,
-    _parse_parts_by_delimiter,
-    facts_coverage,
-    merge_coverage,
-)
-from app.services.prompts import (
-    SPLIT_PART_MIN_CHARS,
-    SPLIT_PARTS_DELIMITER,
-    PromptRegistry,
+from app.services.parts_contract import MergePart
+from app.services.prompts import PromptRegistry
+from app.services.repair import (
+    NO_PROGRESS,
+    ROUNDS_EXHAUSTED,
+    STATUS_OK,
+    RepairError,
+    RepairOutcome,
+    outcome_for,
+    repair,
 )
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
-
-# --- the merge contract (LSBN-F-23) -----------------------------------------
-#
-#: The merge rounds maximum: the main call + ONE follow-up call with history.
-MERGE_MAX_ROUNDS = 2
+from app.services.validators import (
+    ValidationContext,
+    Violation,
+    validate_merge,
+    validate_split,
+    validate_summarize,
+    validate_title,
+)
 
 # --- the answer contract of the operations (release 3.9.0) -------------------
 #
@@ -213,23 +215,40 @@ class SummaryError(RuntimeError):
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
         meta: ChatMeta | None = None,
+        rounds: int = 0,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
         # Metadata of a completed call (#49/#50): a failure after the model's response
         # carries them to the worker — the truncation reason is visible in the journal (§7.2).
         self.meta = meta
+        # The repair loop's numbers (release 3.10.0, F-40; design §4.3): how many
+        # rounds ran, why the loop stopped (QUARANTINE_STOPS for a cycle quarantine,
+        # None for a transport failure) and the last violation with its numbers.
+        # The worker routes the carrier by `stop_reason` and writes the numbers
+        # into the carrier payload / the warnings.
+        self.rounds = rounds
+        self.stop_reason = stop_reason
+        self.violation = violation
 
 
 class MergeIncompleteError(SummaryError):
-    """The merge did not converge within MERGE_MAX_ROUNDS rounds (LSBN-F-23, p. 6).
+    """The merge/split never produced a valid answer on the repair loop
+    (LSBN-F-23 p. 6; release 3.10.0: rounds exhausted / no progress —
+    FR-40.12 keeps the exception on the shared cycle).
 
             It differs from the transient `SummaryError` (that one retries on
-            back-off): the sources did not change — a retry would give the same two
-            rounds, so the pair is DEFERRED: the worker releases the merge work, keeps
-            both notes alive, writes an event to the jobs journal and a record into
-            `warnings`. "Silent truncation" is forbidden — not saving beats losing
-            text.
+            back-off): the sources did not change — a retry would give the same
+            rounds, so the pair is DEFERRED (OQ-4): the worker releases the
+            merge work, keeps both notes alive, writes an event to the jobs
+            journal and a record into `warnings` with the numbers. "Silent
+            truncation" is forbidden — not saving beats losing text.
+
+            The loop's numbers: `rounds`, `stop_reason`
+            (`rounds_exhausted`/`no_progress`) and the last `violation` with
+            its numbers (design §4.3/FR-40.12).
     """
 
     def __init__(
@@ -237,10 +256,19 @@ class MergeIncompleteError(SummaryError):
         message: str,
         *,
         metas: list[ChatMeta] | None = None,
-        rounds: int = MERGE_MAX_ROUNDS,
+        rounds: int = 0,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
         last = metas[-1] if metas else None
-        super().__init__(message, outcome=SlotOutcome.OFF_CONTRACT, meta=last)
+        super().__init__(
+            message,
+            outcome=SlotOutcome.OFF_CONTRACT,
+            meta=last,
+            rounds=rounds,
+            stop_reason=stop_reason,
+            violation=violation,
+        )
         self.metas = list(metas or [])
         self.rounds = rounds
 
@@ -408,287 +436,348 @@ class SummaryService:
         self.last_meta: ChatMeta | None = None
 
     def summarize(self, text: str) -> SummaryResult:
-        """Generate the brief summary of one text."""
+        """Generate the brief summary of one text on the shared repair loop.
+
+                Release 3.10.0 (LSBN-E-2, P-15): the answer is validated by the
+                `summarize` validator (spec 6.2) and repaired in the same thread —
+                a violation (length, language) comes back as a claim and the loop
+                calls the model again (≤ `<OP>_MAX_ROUNDS` rounds). The VALID
+                answer is returned verbatim — the hard summary limit stays at the
+                save point (the worker, cap_summary — P-15b will make it a
+                counted defect). A cycle quarantine (rounds exhausted, no
+                progress, runaway/timeout) raises `SummaryError` with the loop's
+                numbers (`rounds`, `stop_reason`, `violation`) — the worker
+                freezes the note-carrier row (`_quarantine_note`, attention).
+        """
         if not text or not text.strip():
             raise ValueError("summarize: пустой текст заметки")
+        ctx = ValidationContext(
+            operation="summarize",
+            contract=operation_contract(self._settings, "summarize"),
+            sources=(text,),
+            max_summary_chars=self._settings.max_summary_chars,
+            max_note_chars=self._settings.max_note_chars,
+        )
         try:
-            # max_chars = None: the transport returns the model's content as is (without
-            # trimming) — the hard summary limit is applied at the save point
-            # (the worker, cap_summary); merge trims itself — max_note_chars.
-            # The budget — the operation chain (SUMMARIZE_NUM_PREDICT → slot → auto).
-            result = self._chat(self._prompts.summary_system, text, operation="summarize")
+            outcome = self._repair_job(
+                "summarize",
+                system_prompt=self._prompts.summary_system,
+                user_text=text,
+                validator=validate_summarize,
+                ctx=ctx,
+                sources=(text,),
+            )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
+        if outcome.status != STATUS_OK:
+            # The repair quarantine (FR-40.7): nothing saved, nothing trimmed —
+            # the worker applies the carrier and keeps the note out of the loop.
+            self.last_attempt_ok = False
+            raise self._quarantine_error("summarize", outcome)
         self.last_attempt_ok = True
-        return SummaryResult(text=result.content, meta=result.meta)
+        return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
     def title(self, text: str) -> SummaryResult:
-        """A note title of ≤5 words (Phase 11, decision #9: the title generation
-                    of migration notes; a thinking call of the summary slot; the trimming
-                    to TITLE_MAX_WORDS is the worker's job).
+        """A note title of ≤5 words on the shared repair loop (P-16).
+
+                Phase 11, decision #9: the title generation of migration notes; a
+                thinking call of the summary slot. Release 3.10.0 (LSBN-E-2): the
+                answer is validated by the `title` validator (≤ title_max_words
+                words, no markdown, no quotes — spec 6.2) and repaired in the
+                same thread; the MECHANICAL trimming is gone (`_truncate_title`
+                deleted) — the title is written only when it is VALID. A cycle
+                quarantine raises `SummaryError` with the loop's numbers — the
+                worker freezes the note-carrier row (attention); the nested
+                title of a split part follows the same path (design §4.5: its
+                quarantine is the failure of the whole split).
         """
         if not text or not text.strip():
             raise ValueError("title: пустой текст заметки")
+        ctx = ValidationContext(
+            operation="title",
+            contract=operation_contract(self._settings, "title"),
+            sources=(text,),
+            max_note_chars=self._settings.max_note_chars,
+            title_max_words=TITLE_MAX_WORDS,
+        )
         try:
-            result = self._chat(TITLE_PROMPT, text, operation="title")
+            outcome = self._repair_job(
+                "title",
+                system_prompt=TITLE_PROMPT,
+                user_text=text,
+                validator=validate_title,
+                ctx=ctx,
+            )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
+        if outcome.status != STATUS_OK:
+            self.last_attempt_ok = False
+            raise self._quarantine_error("title", outcome)
         self.last_attempt_ok = True
-        return SummaryResult(text=result.content, meta=result.meta)
+        return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
     def merge(
         self, text_a: str, text_b: str, *, title: str | None = None
     ) -> MergeResult:
         """Merge a pair of duplicate texts into a list of self-sufficient parts
-                    (dedup, Stage 2.2; LSBN-F-23).
+                    on the SHARED repair loop (dedup, Stage 2.2; LSBN-F-23;
+                    release 3.10.0, P-18 — FR-40.12: the private cycle is gone).
 
-                    Release 3.9.0 (LSBN-S-12): the answer contract of the
-                    operation decides the shape of the answer — the free text
-                    with the delimiter line (`parts-by-delimiter`). The contract
-                    is read once (the `_merge_contract` switch), the prompt and
-                    the parser follow it.
+                    The answer contract (`parts-by-delimiter`) decides the shape;
+                    the `merge` validator checks AND parses every round's answer
+                    (the parts limit, the coverage of the joined sources); a
+                    violation comes back as a claim in the same thread
+                    (≤ `<OP>_MAX_ROUNDS` rounds — the operation env, the
+                    transition value 2). No valid answer on cycle stops
+                    (`rounds_exhausted`/`no_progress`) — `MergeIncompleteError`
+                    with the loop's numbers; the worker defers the pair (OQ-4).
+                    Watchdog stops (runaway/timeout) — `SummaryError`, a retry
+                    on back-off, as before.
 
                     `title` — the title of the EARLIER note (the caller passes
-                    it): in the new contract the first part keeps it (the
-                    owner's decision Q1 of 15.11.2026: a merge does not create a
-                    new entity, so no model call is made for the titles).
+                    it): the first part keeps it (the owner's decision Q1 of
+                    15.11.2026: a merge does not create a new entity, so no
+                    model call is made for the titles).
         """
         if not text_a or not text_a.strip() or not text_b or not text_b.strip():
             raise ValueError("merge: пустая заметка недопустима")
         contract = self._merge_contract()
+        system = self._merge_system_prompt(contract)
+        base_user = self._prompts.merge_user.format(text_a=text_a, text_b=text_b)
+        base_user += self._size_hint(len(text_a) + len(text_b))
+        ctx = ValidationContext(
+            operation="merge",
+            contract=contract,
+            sources=(text_a, text_b),
+            max_note_chars=self._settings.max_note_chars,
+        )
         try:
-            metas: list[ChatMeta] = []
-            system = self._merge_system_prompt(contract)
-            base_user = self._prompts.merge_user.format(text_a=text_a, text_b=text_b)
-            base_user += self._size_hint(len(text_a) + len(text_b))
-            parts, raw, meta = self._merge_round(
-                system, base_user, operation="merge", contract=contract
+            outcome = self._repair_job(
+                "merge",
+                system_prompt=system,
+                user_text=base_user,
+                validator=validate_merge,
+                ctx=ctx,
+                sources=(text_a, text_b),
             )
-            metas.append(meta)
-            rounds = 1
-            issue = self._incomplete_reason(
-                parts, text_a, text_b, operation="merge"
-            )
-            if issue is not None:
-                # The follow-up call in the same context (p. 2): the sources are already in the prompt,
-                # so it is cheaper than a new call. One retry, no more rounds.
-                followup_user = (
-                    f"{base_user}\n\nYOUR ANSWER:\n{raw}\n\n{issue}\n"
-                    f"{self._followup_instruction(contract)}"
-                )
-                parts, _raw, meta = self._merge_round(
-                    system, followup_user, operation="merge", contract=contract
-                )
-                metas.append(meta)
-                rounds = 2
-                issue = self._incomplete_reason(
-                    parts, text_a, text_b, operation="merge"
-                )
-                if issue is not None:
-                    raise MergeIncompleteError(
-                        f"merge incomplete after {MERGE_MAX_ROUNDS} rounds: {issue}",
-                        metas=metas,
-                        rounds=rounds,
-                    )
-            # The titles of the parts - the code's business (the owner's
-            # decision Q1 of 15.11.2026): the first part keeps the title of
-            # the earlier note, the other parts wait for the `title` queue.
-            # The contract of the operations of the parts is ONE (the
-            # registry) - the branch on the contract was dead (LSBN-S-21,
-            # S-19d9).
-            parts = self._merge_titles(parts, title)
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
+        if outcome.status != STATUS_OK:
+            self.last_attempt_ok = False
+            raise self._incomplete_error("merge", outcome)
+        # The titles of the parts - the code's business (the owner's
+        # decision Q1 of 15.11.2026): the first part keeps the title of
+        # the earlier note, the other parts wait for the `title` queue.
+        parsed = [MergePart(title="", text=text) for text in outcome.value or []]
+        parts = self._merge_titles(parsed, title)
         self.last_attempt_ok = True
-        return MergeResult(parts=parts, meta=meta, metas=metas, rounds=rounds)
+        return MergeResult(
+            parts=parts,
+            meta=outcome.meta,
+            metas=list(outcome.metas),
+            rounds=outcome.rounds,
+        )
 
     def split(self, text: str) -> MergeResult:
-        """Split a long note into self-sufficient parts ≤ the limit
-                    (self-migration, LSBN-F-22 M2; the `split` operation — SPLIT_* env).
+        """Split a long note into self-sufficient parts ≤ the limit on the
+                    SHARED repair loop (self-migration, LSBN-F-22 M2;
+                    release 3.10.0, P-18 — FR-40.12: the private cycle is gone).
 
-                    Release 3.9.0 (LSBN-S-11): the answer contract of the
-                    operation decides the shape of the answer — the free text
-                    with the delimiter line (`parts-by-delimiter`). The contract
-                    is read once (the `_split_contract` switch), the prompt and
-                    the parser follow it.
+                    The `split` validator checks AND parses every round's answer
+                    (the parts count, the scrap floor, the hard-facts coverage);
+                    a violation comes back as a claim in the same thread
+                    (≤ `<OP>_MAX_ROUNDS` rounds — the operation env, the
+                    transition value 2). No valid answer on cycle stops —
+                    `MergeIncompleteError` with the loop's numbers; the
+                    migration handler sets attention immediately (OQ-5).
+                    Watchdog stops — `SummaryError`, a retry-later, as before.
+
+                    The titles of the parts - the nested `title` operation, one
+                    call per part (design §4.5: the same repair loop; the
+                    quarantine of a nested title is the failure of the whole
+                    split).
         """
         if not text or not text.strip():
             raise ValueError("split: пустая заметка недопустима")
         contract = self._split_contract()
+        system = self._split_system_prompt(contract)
+        base_user = self._prompts.split_user.format(text=text)
+        base_user += self._parts_hint(len(text))
+        ctx = ValidationContext(
+            operation="split",
+            contract=contract,
+            sources=(text,),
+            max_note_chars=self._settings.max_note_chars,
+        )
         try:
-            metas: list[ChatMeta] = []
-            system = self._split_system_prompt(contract)
-            base_user = self._prompts.split_user.format(text=text)
-            base_user += self._parts_hint(len(text))
-            parts, raw, meta = self._merge_round(
-                system, base_user, operation="split", contract=contract
+            outcome = self._repair_job(
+                "split",
+                system_prompt=system,
+                user_text=base_user,
+                validator=validate_split,
+                ctx=ctx,
+                sources=(text,),
             )
-            metas.append(meta)
-            rounds = 1
-            issue = self._incomplete_reason(
-                parts, text, operation="split"
-            )
-            if issue is not None:
-                followup_user = (
-                    f"{base_user}\n\nYOUR ANSWER:\n{raw}\n\n{issue}\n"
-                    f"{self._followup_instruction(contract)}"
-                )
-                parts, _raw, meta = self._merge_round(
-                    system, followup_user, operation="split", contract=contract
-                )
-                metas.append(meta)
-                rounds = 2
-                issue = self._incomplete_reason(
-                    parts, text, operation="split"
-                )
-                if issue is not None:
-                    raise MergeIncompleteError(
-                        f"split incomplete after {MERGE_MAX_ROUNDS} rounds: {issue}",
-                        metas=metas,
-                        rounds=rounds,
-                    )
-            # The titles of the parts - the `title` operation, one call per
-            # part (the owner's decision Q1 of 15.11.2026). The contract of
-            # the operations of the parts is ONE (the registry) - the branch
-            # on the contract was dead (LSBN-S-21, S-19d9).
-            parts = self._title_parts(parts)
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
+        if outcome.status != STATUS_OK:
+            self.last_attempt_ok = False
+            raise self._incomplete_error("split", outcome)
+        parsed = [MergePart(title="", text=text) for text in outcome.value or []]
+        # The titles of the parts - the `title` operation, one call per
+        # part (the owner's decision Q1 of 15.11.2026).
+        parts = self._title_parts(parsed)
         self.last_attempt_ok = True
-        return MergeResult(parts=parts, meta=meta, metas=metas, rounds=rounds)
+        return MergeResult(
+            parts=parts,
+            meta=outcome.meta,
+            metas=list(outcome.metas),
+            rounds=outcome.rounds,
+        )
 
     # --- internal -------------------------------------------------------------
 
-    def _merge_round(
+    def _repair_job(
         self,
+        operation: str,
+        *,
         system_prompt: str,
         user_text: str,
-        *,
-        operation: str = "merge",
-        contract: str = CONTRACT_DELIMITER,
-    ) -> tuple[list[MergePart], str, ChatMeta]:
-        """One merge/split round: chat → parse the parts contract.
+        validator: Callable[[str, ValidationContext], object],
+        ctx: ValidationContext,
+        sources: Sequence[str] = (),
+    ) -> RepairOutcome:
+        """One operation job on the SHARED repair loop (release 3.10.0, F-40).
 
-                    Returns (parts, raw content, call metadata). A structure violation
-                    (no parts, a part without a title/text) —
-                    `SummaryError` OFF_CONTRACT: this is an answer failure, not "a part is
-                    long" — cured by a back-off retry, not a follow-up call (see
-                    merge/split).
-
-                    The `contract` — the shape of the answer (release 3.9.0,
-                    LSBN-S-11): the free text with the delimiter line. The parser
-                    is chosen by the contract (the ONE dispatch - `_parse_parts`).
+            The loop is operation-agnostic (FR-40.3): here live only the call
+            (this operation's client; the follow-up rounds go as the
+            `followups` thread — system, user, assistant, claim), the
+            validator and the context. The rounds budget is the operation
+            spec's `max_rounds` (`<OP>_MAX_ROUNDS`, the env chain resolved by
+            `SlotSpec.for_operation`). The journal (`repair_job`/`repair_round`
+            /`repair_result`, the `app.rounds` channel) is the loop's own;
+            the model/provider/budget facts come from the spec. The carrier of
+            a quarantine is chosen by the CALLING side (design 6.5) — here it
+            is only named for the `repair_result` record.
         """
-        result = self._chat(system_prompt, user_text, operation=operation)
-        return (
-            self._parse_parts(result.content, contract=contract, label=operation),
-            result.content,
-            result.meta,
-        )
+        spec = self._llms[operation].spec
+
+        def call(pairs: tuple[tuple[str, str], ...]) -> ChatResult:
+            return self._chat(
+                system_prompt, user_text, operation=operation, followups=pairs
+            )
+
+        try:
+            return repair(
+                call,
+                system_prompt,
+                user_text,
+                validator,
+                ctx,
+                operation=operation,
+                job=operation,
+                max_rounds=spec.max_rounds,
+                carrier=self._carrier_of(operation),
+                sources=tuple(sources),
+                slot=spec.name,
+                model=spec.model,
+                provider=spec.provider,
+                model_type=spec.model_type,
+                budget_mode=spec.budget_mode,
+                budget_mode_reason=spec.budget_mode_reason,
+            )
+        except LLMError as exc:
+            # A client refusal the cycle cannot act on (auth, unreachable,
+            # HTTP 5xx) escapes the loop (`repair` re-raises it): the domain
+            # error for the callers' `except SummaryError` blocks. The client
+            # text is preserved (decision #4: the HTTP status, the slot
+            # address, the {SLOT}_API_KEY hint); the call outcome —
+            # `classify_llm_error` (#39, arch §6.4).
+            raise SummaryError(
+                str(exc), outcome=classify_llm_error(exc), meta=exc.meta
+            ) from exc
+        except RepairError as exc:
+            # The validator crash (NFR-11) is a wiring bug, not a model's
+            # answer: the loop has already written the type, the message and
+            # the traceback to the journal; here it becomes the domain error
+            # with the round's numbers, so the existing `except SummaryError`
+            # blocks work (the design §4.3 promise). `stop_reason=off_contract`
+            # — the acting non-transient route (attention / deferral at the
+            # ceiling), not a repeat of the same answer.
+            job_outcome = exc.outcome
+            raise SummaryError(
+                f"{operation}: {exc}",
+                outcome=SlotOutcome.OFF_CONTRACT,
+                meta=job_outcome.meta if job_outcome is not None else None,
+                rounds=job_outcome.rounds if job_outcome is not None else 0,
+                stop_reason=exc.stop_reason,
+            ) from exc
 
     @staticmethod
-    def _parse_parts(content: str, *, contract: str, label: str) -> list[MergePart]:
-        """The ONE parser dispatch: the contract of the operation picks the shape.
+    def _carrier_of(operation: str) -> str:
+        """The quarantine carrier of an operation for the `repair_result` record.
 
-                    `parts-by-delimiter` — the free text split by the delimiter
-                    line (the titles come from the `title` operation). An unknown
-                    contract — the answer is refused (off-contract): the structure
-                    is the code's business.
+            `attention` — the note-carrier row of summarize/title (D-4) and the
+            split's immediate attention of the migration handler (OQ-5);
+            `deferred` — the merge pair's acting deferral (OQ-4: the job is
+            closed, both notes kept, a warnings record — no attention row).
         """
-        # The contract of the operations of the parts is ONE (the registry):
-        # `parts-by-delimiter` - the historical JSON contract is gone with the
-        # removed mode. The branch on the contract was dead (LSBN-S-21,
-        # S-19d9): the parameter stays (the call signature), the parser does
-        # not dispatch any more.
-        return _parse_parts_by_delimiter(content, label=label)
+        return "deferred" if operation == "merge" else "attention"
 
-    def _incomplete_reason(
-        self,
-        parts: list[MergePart],
-        *sources: str,
-        operation: str = "merge",
-    ) -> str | None:
-        """The reason of an incomplete merge/split or None (the F-23/F-22 briefs).
+    @staticmethod
+    def _quarantine_error(operation: str, outcome: RepairOutcome) -> SummaryError:
+        """The domain error of a repair quarantine (design §4.3).
 
-                    "Part N is longer than the limit" takes priority over "the answer is
-                    incomplete": both go into ONE follow-up call; the wording names the main
-                    problem. The limit — the build snapshot's settings.max_note_chars
-                    (3.4.1, LSBN-T-26).
-
-                    The minimum length of a part (LSBN-D-17) is a rule of the
-                    `parts-by-delimiter` contract (the prompt packs the facts
-                    densely).
+            The exception carries the loop's numbers — `rounds`, `stop_reason`
+            (a QUARANTINE_STOPS value) and the last `violation` — so the worker
+            routes the carrier by `stop_reason` and writes the numbers into
+            the payload without re-parsing anything. The slot outcome for the
+            journal/breaker — `outcome_for(stop_reason)`.
         """
-        limit = self._settings.max_note_chars
-        long_parts = [
-            number
-            for number, part in enumerate(parts, start=1)
-            if len(part.text) > limit
-        ]
-        if long_parts:
-            listed = ", ".join(map(str, long_parts))
-            return (
-                f"part {listed} exceeds the {limit}-character note "
-                "limit — split it into several self-contained parts"
+        violation = outcome.violations[0] if outcome.violations else None
+        return SummaryError(
+            f"{operation}: the repair stopped after {outcome.rounds} round(s) "
+            f"({outcome.stop_reason}) — nothing saved",
+            outcome=outcome_for(outcome.stop_reason),
+            meta=outcome.meta,
+            rounds=outcome.rounds,
+            stop_reason=outcome.stop_reason,
+            violation=violation,
+        )
+
+    def _incomplete_error(self, operation: str, outcome: RepairOutcome) -> SummaryError:
+        """The domain error of a PARTS job that never became valid (P-18).
+
+            A cycle stop (`rounds_exhausted`/`no_progress`) —
+            `MergeIncompleteError` with the loop's numbers: the sources did not
+            change, a retry would repeat the same rounds — the caller DEFERS
+            (merge, OQ-4) or sets attention immediately (split in the
+            migration handler, OQ-5). A watchdog stop (runaway/timeout/
+            budget_eaten_by_reasoning) or a validator crash (`off_contract`) —
+            the acting `SummaryError` path (a retry on back-off / retry-later),
+            as before.
+        """
+        if outcome.stop_reason in (NO_PROGRESS, ROUNDS_EXHAUSTED):
+            violation = outcome.violations[0] if outcome.violations else None
+            # The LAST round's meta carries the loop's numbers (rounds,
+            # repair_reasons, stop_reason — design 4.3); the earlier rounds
+            # stay as the loop recorded them.
+            metas = list(outcome.metas)
+            if outcome.meta is not None and metas:
+                metas[-1] = outcome.meta
+            return MergeIncompleteError(
+                f"{operation} incomplete after {outcome.rounds} round(s) "
+                f"({outcome.stop_reason}) — nothing saved",
+                metas=metas,
+                rounds=outcome.rounds,
+                stop_reason=outcome.stop_reason,
+                violation=violation,
             )
-        merged_source = "\n".join(sources)
-        texts = [p.text for p in parts]
-        if operation == "split":
-            # The fragmentation ceiling (2026-11-12): the "one part per fact"
-            # hint fragmented a live note into 75 scraps — a part must be a
-            # self-sufficient note. Beyond the arithmetic minimum + the slack
-            # the model is padding, not decomposing.
-            limit_len = max(1, int(limit))
-            minimum = max(1, -(-len(merged_source) // limit_len))
-            if len(parts) > minimum + SPLIT_PARTS_SLACK:
-                return (
-                    f"too many parts - {len(parts)} parts for a "
-                    f"{len(merged_source)}-character source at the "
-                    f"{limit}-character limit; pack the facts DENSELY into "
-                    f"about {minimum} self-sufficient parts (a part well under "
-                    "the limit means wasted notes)"
-                )
-            # The minimum length of a part (LSBN-D-17): a scrap is not a
-            # note - it is not written; the follow-up call asks for the
-            # facts packed densely (the "one fact per part" era produced
-            # the scraps: the median length of a part was 102 characters).
-            short_parts = [
-                number
-                for number, part in enumerate(parts, start=1)
-                if len(part.text) < SPLIT_PART_MIN_CHARS
-            ]
-            if short_parts:
-                listed = ", ".join(map(str, short_parts))
-                return (
-                    f"part {listed} is shorter than {SPLIT_PART_MIN_CHARS} "
-                    "characters - a scrap is not a note; pack the facts "
-                    "DENSELY into fewer, self-sufficient parts"
-                )
-            # one note = one fact: prose may be tightened, the fact skeleton may not
-            coverage = facts_coverage(merged_source, texts)
-            # The threshold of the completeness check: the contract holds the
-            # completeness in code — the gross loss line (SPLIT_FACTS_FLOOR, the
-            # same line the migration quarantines below).
-            if coverage < SPLIT_FACTS_FLOOR:
-                return (
-                    "the parts lost hard facts of the source — numbers, dates, "
-                    f"versions or paths are missing (fact coverage {coverage:.2f}); "
-                    "keep every number, date, version and path verbatim"
-                )
-            return None
-        coverage = merge_coverage(merged_source, texts)
-        if coverage < MERGE_COVERAGE_MIN:
-            return (
-                "the parts do not cover the source texts — key content "
-                f"(facts, names, numbers, dates) is missing (coverage "
-                f"{coverage:.2f}); rewrite the parts so that together they "
-                "preserve every fact"
-            )
-        return None
+        return self._quarantine_error(operation, outcome)
 
     def _size_hint(self, chars: int) -> str:
         """The part-count hint for merge/split (LSBN-D-13).
@@ -797,18 +886,6 @@ class SummaryService:
             titled.append(MergePart(title=kept if number == 0 else "", text=part.text))
         return titled
 
-    @staticmethod
-    def _followup_instruction(contract: str) -> str:
-        """The instruction of the follow-up call - the shape of the answer.
-
-            The `parts-by-delimiter` contract: the parts come back separated
-            by the delimiter line.
-        """
-        return (
-            "Return the FULL corrected set of parts, separated by a line "
-            f"with {SPLIT_PARTS_DELIMITER} and nothing else."
-        )
-
     def _title_parts(self, parts: list[MergePart]) -> list[MergePart]:
         """The titles of the parts - the `title` operation, one call per part.
 
@@ -854,6 +931,7 @@ class SummaryService:
         user_text: str,
         *,
         operation: str,
+        followups: Sequence[tuple[str, str]] = (),
     ) -> ChatResult:
         """One chat call BY THE OPERATION CLIENT (no retries — the worker decides on repeats).
 
@@ -863,24 +941,30 @@ class SummaryService:
                     including the output ceiling
                     (`SUMMARIZE_/TITLE_/MERGE_NUM_PREDICT`; None — the auto-budget "as much
                     as fits", #49). think — the spec flag; keep_alive is not sent
-                    (decision #6). Content is returned as is: the character limits are held
-                    by the save points (cap_summary — the worker; the merge/split parts
-                    limit — settings.max_note_chars).
+                    (decision #6). `followups` (release 3.10.0, FR-40.1/40.2) — the
+                    (answer, claim) pairs of the previous repair rounds: they go as
+                    the assistant/user continuation of the SAME thread (round N+1
+                    carries exactly four messages). Content is returned as is: the
+                    character limits are held by the save points (cap_summary — the
+                    worker; the merge/split parts limit — the validators).
         """
         try:
             result = self._llms[operation].chat_result(
                 system_prompt,
                 user_text,
                 operation=operation,
+                followups=followups,
             )
         except LLMError as exc:
-            # The client text is preserved: HTTP status, the slot address, the
-            # {SLOT}_API_KEY hint on an auth failure (decision #4). The call outcome
-            # (#39, arch §6.4) — a single outcome type at the service boundary.
-            self.last_meta = exc.meta  # call metadata for diagnostics
-            raise SummaryError(
-                str(exc), outcome=classify_llm_error(exc), meta=exc.meta
-            ) from exc
+            # Call metadata for diagnostics; the refusal itself stays an
+            # LLMError — the REPAIR CYCLE classifies the transport facts
+            # (empty → a claim round, timeout / eaten budget / the client's
+            # stop_reason → a one-round quarantine, FR-40.13/40.14). The
+            # translation into the domain SummaryError happens OUTSIDE
+            # `repair()` (`_repair_job`) — the pre-cycle conversion here made
+            # the cycle's branches dead (the review I-1).
+            self.last_meta = exc.meta
+            raise
         self.last_meta = result.meta
         # The thinking/reasoning_content field goes only into the call metadata:
         # we read only content. The character safety net is no longer needed here:

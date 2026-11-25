@@ -17,14 +17,13 @@ import pytest
 
 from app.config import get_settings
 from app.services.llm_client import CONNECT_TIMEOUT_SEC_OLLAMA
+from app.services.parts_contract import MERGE_COVERAGE_MIN, merge_coverage
 from app.services.prompts import SPLIT_PARTS_DELIMITER, PromptRegistry
 from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
-    MERGE_COVERAGE_MIN,
     MergeIncompleteError,
     SummaryError,
     SummaryService,
-    merge_coverage,
 )
 
 
@@ -278,14 +277,18 @@ def test_read_timeout_from_env(monkeypatch) -> None:
 
 
 def test_service_returns_content_as_is(monkeypatch) -> None:
-    """Сам сервис content не режет: жёсткий лимит саммари (150 символов,
-    решение гейта 3.1.0) применяется в точке сохранения — воркер зовёт
-    summary.cap_summary (worker.process_summary_pending); здесь проверяется,
-    что транспорт отдаёт ответ модели как есть, без двойной обрезки."""
+    """Сам сервис content не режет: валидный ответ (≤ MAX_SUMMARY_CHARS —
+    валидатор 3.10.0) возвращается дословно, без двойной обрезки; жёсткий
+    лимит саммари стоит в точке сохранения — воркер зовёт summary.cap_summary
+    (worker.process_summary_pending; предохранитель P-15b — отдельная
+    поверхность). Ответ длиннее лимита — нарушение цикла ремонта, не обрезка
+    (tests/test_summary_repair.py)."""
     settings = make_settings(monkeypatch)
-    long_content = "д" * (settings.max_summary_chars + 50)
-    service, _ = make_service(settings, [httpx.Response(200, json=ok_body(long_content))])
-    assert service.summarize(NOTE).text == long_content
+    near_limit_content = "д" * (settings.max_summary_chars - 1)
+    service, _ = make_service(
+        settings, [httpx.Response(200, json=ok_body(near_limit_content))]
+    )
+    assert service.summarize(NOTE).text == near_limit_content
     service.close()
 
 
@@ -331,12 +334,11 @@ def test_raw_quotes_survive_the_delimiter_contract(monkeypatch) -> None:
     ]
 
 
-def test_an_answer_without_parts_is_refused(monkeypatch) -> None:
-    """Ответ без частей (только строка-разделитель) — отказ OFF_CONTRACT.
-
-    Прежний JSON-контракт в режиме `operation` не действует (LSBN-S-21):
-    структурный отказ теперь — это ответ без единой части.
-    """
+def test_an_answer_without_parts_is_repaired_then_refused(monkeypatch) -> None:
+    """Ответ без частей (только строка-разделитель) — нарушение `no_parts`
+    цикла ремонта (3.10.0: пустой/неразобранный ответ ремонтируется в треде,
+    oq-resolutions; LSBN-S-21: структурный отказ — это ответ без единой
+    части). Без прогресса за `max_rounds` — MergeIncompleteError."""
     service, _ = make_service(
         make_settings(monkeypatch),
         [
@@ -345,7 +347,7 @@ def test_an_answer_without_parts_is_refused(monkeypatch) -> None:
             )
         ],
     )
-    with pytest.raises(SummaryError, match="нет ни одной части"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete"):
         service.merge(TEXT_A, TEXT_B)
 
 
@@ -354,14 +356,14 @@ def test_non_object_json_raises(monkeypatch) -> None:
     content из такого ответа не извлечь — отказ, не суммари."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=[1, 2])])
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
 def test_missing_message_raises(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json={"done": True})])
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
@@ -380,7 +382,7 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
         service, _ = make_service(
             settings, [httpx.Response(200, json=_empty_body(content))]
         )
-        with pytest.raises(SummaryError, match="пустой content"):
+        with pytest.raises(SummaryError, match="nothing saved"):
             service.summarize(NOTE)
         assert service.last_attempt_ok is False
 
@@ -388,16 +390,20 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
 def test_empty_content_with_thinking_is_empty(monkeypatch) -> None:
     """Release 3.10.0 (P-13, spec 6.7): content пуст при `stop` и thinking —
     это `empty` (нарушение `empty_with_thinking`, ремонт в треде волны 3),
-    а не «съеденный бюджет»: исход EMPTY."""
+    а не «съеденный бюджет»: ремонт в треде, без прогресса — карантин
+    цикла (no_progress); исход — по `outcome_for`."""
     from app.services.slot_outcome import SlotOutcome
 
     settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body(""))]
     )
-    with pytest.raises(SummaryError, match="пустой content") as exc_info:
+    with pytest.raises(SummaryError, match="nothing saved") as exc_info:
         service.summarize(NOTE)
-    assert exc_info.value.outcome is SlotOutcome.EMPTY
+    assert exc_info.value.outcome is SlotOutcome.OFF_CONTRACT
+    assert exc_info.value.stop_reason == "no_progress"
+    assert exc_info.value.violation is not None
+    assert exc_info.value.violation.kind == "empty_with_thinking"
     assert service.last_attempt_ok is False
 
 
@@ -406,7 +412,7 @@ def test_non_string_content_raises(monkeypatch) -> None:
     service, _ = make_service(
         settings, [httpx.Response(200, json={"message": {"content": 42}})]
     )
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
@@ -425,7 +431,7 @@ def test_read_timeout_raises(monkeypatch) -> None:
     """Таймаут > SUMMARIZE_TIMEOUT_SEC — отказ (бюджет времени не бесконечен)."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.ReadTimeout("медленно", request=None)])
-    with pytest.raises(SummaryError, match="недоступен"):
+    with pytest.raises(SummaryError, match="(timeout)"):
         service.summarize(NOTE)
 
 
@@ -518,8 +524,9 @@ def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
 
 
 def test_merge_long_part_triggers_followup(monkeypatch) -> None:
-    """Часть длиннее лимита (F-23 п. 2): ОДИН дозапрос в том же контексте —
-    исходники → первый ответ → «часть слишком длинная»; максимум 2 раунда."""
+    """Часть длиннее лимита (F-23 п. 2): ОДИН дозапрос в ТОМ ЖЕ ТРЕДЕ
+    (3.10.0, FR-40.1 — ровно четыре сообщения), претензия называет номер
+    части и лимит; максимум 2 раунда."""
     settings = make_settings(monkeypatch)
     long_text = "ф" * (get_settings().max_note_chars + 70)
     service, recorder = make_service(
@@ -534,14 +541,17 @@ def test_merge_long_part_triggers_followup(monkeypatch) -> None:
     assert merged.rounds == 2
     assert [(p.title, p.text) for p in merged.parts] == COVERING
     assert len(merged.metas) == 2
-    # дозапрос несёт исходники, первый ответ и причину
+    # дозапрос: system, user с исходниками, assistant с ответом раунда 1,
+    # user с претензией валидатора
     second = json.loads(recorder.requests[1].read().decode())
-    followup = second["messages"][1]["content"]
-    assert followup.startswith("TEXT 1:\n" + TEXT_A)
-    assert "YOUR ANSWER:" in followup and long_text in followup
+    messages = second["messages"]
+    assert len(messages) == 4
+    assert messages[1]["content"].startswith("TEXT 1:\n" + TEXT_A)
+    assert messages[2]["role"] == "assistant"
+    assert long_text in messages[2]["content"]
+    assert messages[3]["role"] == "user"
     assert (
-        f"exceeds the {get_settings().max_note_chars}-character note limit"
-        in followup
+        f"лимит {get_settings().max_note_chars}, раздели" in messages[3]["content"]
     )
     assert service.last_attempt_ok is True
     service.close()
@@ -586,8 +596,11 @@ def test_merge_parts_within_limit_passed_through(monkeypatch) -> None:
 
 
 def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
-    """HTTP-отказ, пустой content, не-JSON и части без title/текста —
-    SummaryError (OFF_CONTRACT): повтор по back-off, не дозапрос."""
+    """HTTP-отказ, пустой content и не-JSON тело — SummaryError: повтор по
+    back-off, не дозапрос. Ответ без единой части (только строка-разделитель)
+    — нарушение `no_parts` цикла ремонта (3.10.0: пустой/неразобранный ответ
+    ремонтируется в треде, oq-resolutions); без прогресса —
+    MergeIncompleteError, пара откладывается."""
     settings = make_settings(monkeypatch)
     service, recorder = make_service(settings, [httpx.Response(500, text="boom")])
     with pytest.raises(SummaryError, match="HTTP 500"):
@@ -598,7 +611,7 @@ def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
     service, _ = make_service(
         make_settings(monkeypatch), [httpx.Response(200, json=_empty_body(""))]
     )
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete after"):
         service.merge(TEXT_A, TEXT_B)
 
     service, _ = make_service(
@@ -607,12 +620,11 @@ def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
     with pytest.raises(SummaryError, match="не-JSON"):
         service.merge(TEXT_A, TEXT_B)
 
-    # Ответ без единой части (только строка-разделитель) — отказ.
     service, _ = make_service(
         make_settings(monkeypatch),
         [httpx.Response(200, json=ok_body(SPLIT_PARTS_DELIMITER))],
     )
-    with pytest.raises(SummaryError, match="нет ни одной части"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete"):
         service.merge(TEXT_A, TEXT_B)
 
 
@@ -677,7 +689,7 @@ def test_empty_runaway_is_a_summary_error(monkeypatch, thinking) -> None:
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
     with pytest.raises(SummaryError) as excinfo:
         service.summarize(NOTE)
-    assert excinfo.value.outcome == SlotOutcome.TRUNCATED
+    assert excinfo.value.outcome == SlotOutcome.TIMEOUT  # outcome_for("runaway")
     assert excinfo.value.meta is not None
     assert excinfo.value.meta.stop_reason == "runaway"
     assert service.last_attempt_ok is False

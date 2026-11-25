@@ -428,8 +428,13 @@ def test_log_job_carries_job_and_common_fields(caplog) -> None:
 
 
 def test_backoff_helpers_shared_with_worker() -> None:
-    """Back-off живёт в каркасе: воркер переиспользует те же имена (поведение то же)."""
-    assert worker_module.next_interval is next_interval
+    """Back-off живёт в каркасе: воркер переиспользует те же имена (поведение то же).
+
+    3.10.0: воркер импортирует помощники из `app.services.jobs` (петля
+    ремента перенесла их туда) — гарда проверяет именно переиспользование
+    каркаса, а не ренимпорт исторического имени в worker.py.
+    """
+    assert worker_module.run_loop is run_loop
     assert worker_module.MAX_INTERVAL_SEC == MAX_INTERVAL_SEC
 
 
