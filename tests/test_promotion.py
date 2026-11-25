@@ -1,11 +1,12 @@
-"""Триггер домена и авто-создание листа (Фаза 10, Шаг 5): PromotionService.
+"""Domain trigger and automatic leaf creation (Phase 10, Step 5): PromotionService.
 
-SQL-агрегация (порог/минимальный confidence/только default/зарегистрированный
-домен/не созданный узел/без вердикта), косинус-предфильтр антисинонимии
-(слияние без LLM), судья структуры (СОЗДАТЬ/СЛИТЬ/ОТКЛОНИТЬ + cooldown
-записью в promotions), лимиты суток/листов, ретро-перекладка одним UPDATE
-с канонизацией hint. Юниты — на детерминированных фейках (FixedDescriber,
-ScriptedStructureJudge, HashEmbedder); живая модель — интеграционные
+SQL aggregation (threshold/minimum confidence/default only/registered
+domain/node not created/no verdict), a cosine prefilter for antisynonyms
+(a merge without LLM), the structure judge (CREATE/MERGE/REJECT + a cooldown
+written to promotions), per-day and per-leaf limits, the retro-reclassification
+with a single UPDATE and a hint canonicalization. The units run on
+deterministic fakes (FixedDescriber, ScriptedStructureJudge, HashEmbedder);
+the live model is covered by the integration tests
 (test_integration_live.py).
 """
 
@@ -51,7 +52,7 @@ def _seed_group(
     confidence: float = 0.7,
     namespace: str = "default",
 ) -> None:
-    """default-заметки с готовой разметкой (вход триггера — SQL-агрегация)."""
+    """default notes with ready-made markup (the trigger input is the SQL aggregation)."""
     with session(settings) as conn, transaction(conn):
         for i in range(count):
             conn.execute(
@@ -70,7 +71,7 @@ def _seed_group(
 
 
 def _notes_in(settings, namespace: str) -> list[sqlite3.Row]:
-    """Активные заметки узла: id, hint-слаг, статус вектора."""
+    """Active notes of the node: id, hint slug, vector status."""
     with session(settings) as conn:
         return conn.execute(
             "SELECT id, namespace, hint_path, vector_status "
@@ -99,7 +100,7 @@ def _promoter(settings, describer=None, judge=None) -> PromotionService:
 
 class TestCandidates:
     def test_threshold_group_becomes_candidate(self, settings) -> None:
-        """15 default-заметок с общим hint → кандидат."""
+        """15 default notes with a common hint → a candidate."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
@@ -109,58 +110,58 @@ class TestCandidates:
         ]
 
     def test_below_threshold_not_candidate(self, settings) -> None:
-        """14 заметок — тише порога: кандидатов нет."""
+        """14 notes — below the threshold: there are no candidates."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD - 1)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
         assert promoter.candidates() == []
 
     def test_update_clears_stale_hints_from_trigger(self, settings) -> None:
-        """v2.1.1: memory_update сбрасывает разметку — заметка с изменённым
-        текстом выпадает из hint-группы до новой классификации: протухшие
-        hints не кормят триггер (аудит 2026-09-05)."""
+        """v2.1.1: memory_update resets the markup — a note with a changed
+        text drops out of the hint group until a new classification: stale
+        hints do not feed the trigger (audit 2026-09-05)."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
-        assert len(promoter.candidates()) == 1  # группа на пороге
+        assert len(promoter.candidates()) == 1  # the group is at the threshold
 
-        # обновили одну заметку группы — hints сброшены, счётчик упал
+        # one note of the group was updated — the hints are reset, the counter dropped
         with session(settings) as conn:
             note_id = conn.execute(
                 "SELECT id FROM notes WHERE hint_path = 'work/subo' LIMIT 1"
             ).fetchone()[0]
         NoteService(settings, FailingEmbedder()).update(note_id, "обновлённый текст")
-        # 14 < порога; сброшенный hint не в счёте
+        # 14 < the threshold; the reset hint is not counted
         assert promoter.candidates() == []
 
     def test_low_confidence_notes_not_counted(self, settings) -> None:
-        """confidence < NAMESPACE_PROMOTION_MIN_CONFIDENCE (0.60) не считается."""
+        """confidence < NAMESPACE_PROMOTION_MIN_CONFIDENCE (0.60) is not counted."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD, confidence=0.59)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
         assert promoter.candidates() == []
 
     def test_non_default_notes_not_counted(self, settings) -> None:
-        """Агрегация — только среди default (§5.7): уложенные не считаются."""
+        """The aggregation covers the default notes only (§5.7): the nested ones are not counted."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD, namespace="work")
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
         assert promoter.candidates() == []
 
     def test_null_hints_not_counted(self, settings) -> None:
-        """Общие заметки (null-хинты) — не кандидаты."""
+        """Common notes (null hints) are not candidates."""
         _seed_group(settings, None, None, THRESHOLD)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
         assert promoter.candidates() == []
 
     def test_unregistered_domain_not_candidate(self, settings) -> None:
-        """Незарегистрированный домен hint'а — не кандидат (корни — оператор)."""
+        """An unregistered hint domain is not a candidate (the roots belong to the operator)."""
         _seed_group(settings, "ghost", "subo", THRESHOLD)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
         assert promoter.candidates() == []
 
     def test_existing_leaf_not_candidate(self, settings) -> None:
-        """Узел уже зарегистрирован — группа не кандидат (cooldown)."""
+        """The node is already registered — the group is not a candidate (cooldown)."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         NamespaceService(settings).create("work/subo", "СУБО 2020: сервисы HR.")
         _seed_group(settings, "work", "subo", THRESHOLD)
@@ -168,7 +169,7 @@ class TestCandidates:
         assert promoter.candidates() == []
 
     def test_decided_hint_not_candidate(self, settings) -> None:
-        """Вердикт судьи уже записан (merged/rejected) — не кандидат."""
+        """The judge verdict is already recorded (merged/rejected) — not a candidate."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         with session(settings) as conn, transaction(conn):
@@ -182,7 +183,7 @@ class TestCandidates:
 
 class TestRunCreate:
     def test_judge_create_makes_provisional_leaf(self, settings) -> None:
-        """Вердикт СОЗДАТЬ: provisional-лист + полная ретро-перекладка."""
+        """The CREATE verdict: a provisional leaf + the full retro-reclassification."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         describer = FixedDescriber("Заметки о СУБО 2020.")
@@ -198,17 +199,17 @@ class TestRunCreate:
         assert len(rows) == THRESHOLD
         assert all(row["hint_path"] == "work/subo" for row in rows)
         assert all(row["vector_status"] == "pending" for row in rows)
-        # Судья звался с кандидатом и тематическими узлами реестра
-        # (default — системный своп, слияний с ним не бывает — §5.7).
+        # The judge is called with the candidate and the thematic nodes of the registry
+        # (default — a system swap, there are never merges with it — §5.7).
         assert len(judge.review_calls) == 1
         description, slug, domain, existing, _, _ = judge.review_calls[0]
         assert (domain, slug) == ("work", "subo")
         assert {node["path"] for node in existing} == {"work"}
-        # Описание строится по суммари группы.
+        # The description is built from the summary of the group.
         assert describer.calls and describer.calls[0][1:] == ("subo", "work")
 
     def test_judge_merge_merges_into_existing(self, settings) -> None:
-        """Вердикт СЛИТЬ <path>: слияние с канонизацией hint."""
+        """The MERGE <path> verdict: the merge with a hint canonicalization."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         NamespaceService(settings).create("work/other", "Другой лист.")
         _seed_group(settings, "work", "subo", THRESHOLD)
@@ -220,31 +221,31 @@ class TestRunCreate:
         assert len(rows) == THRESHOLD
         assert all(row["hint_path"] == "work/other" for row in rows)
         assert all(row["vector_status"] == "pending" for row in rows)
-        assert NamespaceService(settings).get("work/subo") is None  # узла нет
+        assert NamespaceService(settings).get("work/subo") is None  # there is no node
         verdict_row = _verdict_row(settings, "work/subo")
         assert verdict_row is not None
         assert verdict_row["status"] == "merged"
         assert verdict_row["canonical_path"] == "work/other"
 
     def test_cosine_prefilter_merges_without_judge(self, settings) -> None:
-        """Косинус ≥ NAMESPACE_SYNONYM_SIMILARITY (0.85) → слияние без LLM."""
+        """Cosine ≥ NAMESPACE_SYNONYM_SIMILARITY (0.85) → a merge without LLM."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         NamespaceService(settings).create("work/other", "Сервисы HR: зарплаты.")
         _seed_group(settings, "work", "subo", THRESHOLD)
-        # Описание кандидата дословно совпадает с описанием work/other —
-        # HashEmbedder даёт косинус 1.0 ≥ 0.85: судья не нужен.
+        # The candidate description matches the description of work/other word for word —
+        # HashEmbedder gives a cosine of 1.0 ≥ 0.85: the judge is not needed.
         describer = FixedDescriber("Сервисы HR: зарплаты.")
         judge = ScriptedStructureJudge()
         promoter = _promoter(settings, describer, judge)
         report = promoter.run()
         assert report["merged"] == ["work/subo"]
-        assert judge.review_calls == []  # гейт не дёргался (предфильтр решил)
+        assert judge.review_calls == []  # the gate was not triggered (the prefilter decided)
         assert len(_notes_in(settings, "work/other")) == THRESHOLD
 
 
 class TestRunRejectAndCooldown:
     def test_judge_reject_keeps_notes_and_cooldowns(self, settings) -> None:
-        """ОТКЛОНИТЬ: заметки в default, запись rejected, судья не дёргается."""
+        """REJECT: the notes stay in default, the record is rejected, the judge is not triggered."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "junk", THRESHOLD)
         judge = ScriptedStructureJudge(default=Verdict("reject"))
@@ -253,12 +254,12 @@ class TestRunRejectAndCooldown:
         assert report["rejected"] == ["work/junk"]
         assert len(_notes_in(settings, "default")) == THRESHOLD
         assert NamespaceService(settings).get("work/junk") is None
-        # Cooldown: повторный прогон не спрашивает судью повторно.
+        # Cooldown: the repeated run does not ask the judge again.
         promoter.run()
         assert len(judge.review_calls) == 1
 
     def test_judge_failure_keeps_candidate_without_verdict(self, settings) -> None:
-        """Отказ судьи: ничего не создано, записи нет, повтор дёргает снова."""
+        """Judge failure: nothing was created, there is no record, the retry triggers it again."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         judge = ScriptedStructureJudge(default=Verdict("create"), fail=True)
@@ -269,13 +270,13 @@ class TestRunRejectAndCooldown:
         assert len(_notes_in(settings, "default")) == THRESHOLD
         with session(settings) as conn:
             assert conn.execute("SELECT COUNT(*) FROM promotions").fetchone()[0] == 0
-        # Судья восстановился — следующий прогон решает группу.
+        # The judge recovered — the next run decides the group.
         judge.fail = False
         report = promoter.run()
         assert report["created"] == ["work/subo"]
 
     def test_describer_failure_keeps_candidate(self, settings) -> None:
-        """Отказ генератора описаний: судья не звался, кандидат остаётся."""
+        """Failure of the description generator: the judge was not called, the candidate stays."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         describer = FixedDescriber(fail=True)
@@ -284,12 +285,12 @@ class TestRunRejectAndCooldown:
         report = promoter.run()
         assert report == {"created": [], "merged": [], "rejected": []}
         assert judge.review_calls == []
-        assert promoter.candidates() != []  # кандидат ждёт следующего прогона
+        assert promoter.candidates() != []  # the candidate waits for the next run
 
 
 class TestRunLimits:
     def test_daily_limit_skips_excess(self, settings, monkeypatch) -> None:
-        """NAMESPACE_AUTO_MAX_PER_DAY: второй provisional за сутки — skip."""
+        """NAMESPACE_AUTO_MAX_PER_DAY: the second provisional within a day — skip."""
         monkeypatch.setenv("NAMESPACE_AUTO_MAX_PER_DAY", "1")
         get_settings.cache_clear()
         init_db(settings)
@@ -305,7 +306,7 @@ class TestRunLimits:
         assert NamespaceService(settings).get("work/subo") is None
 
     def test_leaves_limit_skips_candidate(self, settings, monkeypatch) -> None:
-        """NAMESPACE_MAX_LEAVES_PER_DOMAIN: потолок листов в корне."""
+        """NAMESPACE_MAX_LEAVES_PER_DOMAIN: the cap of the leaves in the root."""
         monkeypatch.setenv("NAMESPACE_MAX_LEAVES_PER_DOMAIN", "1")
         get_settings.cache_clear()
         init_db(settings)
@@ -321,7 +322,7 @@ class TestRunLimits:
 
 class TestMergeIntoRoot:
     def test_merge_into_domain_canonicalizes_hint_to_null(self, settings) -> None:
-        """Слияние с корнем: namespace=домен, hint_path=корень (общая для домена)."""
+        """Merge with the root: namespace=domain, hint_path=root (shared for the domain)."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         judge = ScriptedStructureJudge(default=Verdict("merge", "work"))
@@ -334,13 +335,14 @@ class TestMergeIntoRoot:
 
 
 class TestJudgeThinkFlag:
-    """NAMESPACE_JUDGE_THINK: флаг think судьи структуры отделён от дедуп-судьи
-    (E2E Шага 7: думающий вердикт ~40–60 с на вызов при 20 ток/с и «залипал»,
-    голодая суммаризацию; вердикт — 10–50 токенов). Фаза 11: think собирается
-    на клиенте слота judge — проверяем фактическое тело chat-запроса."""
+    """NAMESPACE_JUDGE_THINK: the think flag of the structure judge is separated
+    from the dedup judge (E2E of Step 7: a thinking verdict took ~40–60 s per
+    call at 20 tok/s and "hung", starving the summarization; a verdict —
+    10–50 tokens). Phase 11: think is collected on the client of the judge
+    slot — we check the actual body of the chat request."""
 
     def _payload(self, settings) -> dict:
-        """Тело chat-запроса судьи структуры (MockTransport, без сети)."""
+        """The body of the structure judge's chat request (MockTransport, no network)."""
         captured: dict = {}
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -357,17 +359,18 @@ class TestJudgeThinkFlag:
         return captured["payload"]
 
     def test_structure_judge_think_false_sends_think_false(self, settings, monkeypatch) -> None:
-        """Флаг think операции `structure_judge` (режим один, LSBN-S-21)."""
+        """The think flag of the `structure_judge` operation (single mode, LSBN-S-21)."""
         monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "false")
         get_settings.cache_clear()
         settings = get_settings()
         assert self._payload(settings).get("think") is False
 
     def test_the_legacy_source_is_not_read(self) -> None:
-        """Сторож П6: `namespace_judge_think` не читается (LSBN-S-21).
+        """Watchdog P6: `namespace_judge_think` is not read (LSBN-S-21).
 
-        Флаг think структурного судьи — только env операции
-        (`STRUCTURE_JUDGE_THINK`); исторический источник убран с полем слота.
+        The think flag of the structure judge comes from the operation env
+        only (`STRUCTURE_JUDGE_THINK`); the historical source was removed
+        together with the slot field.
         """
         from app.config import Settings
 
@@ -376,8 +379,9 @@ class TestJudgeThinkFlag:
         assert "namespace_judge_think" not in source
 
     def test_none_inherits_judge_think(self, settings, monkeypatch) -> None:
-        """Флаг не задан → наследует JUDGE_THINK (думающий дедум-конфиг:
-        поле think в payload НЕ отправляется — модель думает по умолчанию)."""
+        """The flag is not set → it inherits JUDGE_THINK (the thinking dedup config:
+        the think field is NOT sent in the payload — the model thinks by
+        default)."""
         monkeypatch.setenv("JUDGE_THINK", "true")
         monkeypatch.setenv("JUDGE_NUM_PREDICT", "4096")
         monkeypatch.delenv("STRUCTURE_JUDGE_THINK", raising=False)
@@ -392,12 +396,12 @@ class TestJudgeThinkFlag:
 
 
 class ScaleEmbedder:
-    """Фейк-эмбеддер: HashEmbedder × коэффициент по индексу (детерминирован).
+    """Fake embedder: HashEmbedder × a coefficient by index (deterministic).
 
-    Направления векторов те же, что у HashEmbedder; каждый i-й текст в батче
-    умножается на (i + 1). Коэффициенты растущие (1, 2, 3, ...) — тест
-    проверяет, что масштаб не влияет на выбор ближайшего узла (L2-нормализация
-    в _nearest_node обнуляет разницу)."""
+    The vector directions are the same as in HashEmbedder; every i-th text in
+    the batch is multiplied by (i + 1). The coefficients grow (1, 2, 3, ...) —
+    the test checks that the scale does not affect the choice of the nearest
+    node (the L2 normalization in _nearest_node cancels the difference)."""
 
     def __init__(self, dim: int = 8) -> None:
         self._base = HashEmbedder(dim)
@@ -418,7 +422,7 @@ class ScaleEmbedder:
 
 
 class ZeroEmbedder:
-    """Фейк-эмбеддер: всегда нулевые векторы (тест нуль-обработки)."""
+    """Fake embedder: always zero vectors (the null handling test)."""
 
     def __init__(self, dim: int = 8) -> None:
         self.dim = dim
@@ -434,22 +438,22 @@ class ZeroEmbedder:
 
 
 class TestCosineScaleInvariance:
-    """Предфильтр не зависит от масштаба векторов провайдера (пул 8)."""
+    """The prefilter does not depend on the scale of the provider vectors (a pool of 8)."""
 
     def test_scaled_vectors_give_same_nearest_node(self, settings) -> None:
-        """ScaleEmbedder × коэффициент = тот же ближайший узел, что HashEmbedder."""
+        """ScaleEmbedder × the coefficient = the same nearest node as with HashEmbedder."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         NamespaceService(settings).create("work/hr", "Сервисы HR: зарплаты.")
         NamespaceService(settings).create("work/dev", "Разработка: фичи.")
         _seed_group(settings, "work", "subo", THRESHOLD)
         describer = FixedDescriber("Сервисы HR: зарплаты.")
-        # HashEmbedder: L2-нормировка внутри → честный косинус.
+        # HashEmbedder: the L2 normalization is inside → an honest cosine.
         promoter_base = _promoter(settings, describer, ScriptedStructureJudge())
         path_base, cosine_base = promoter_base._nearest_node(
             "Сервисы HR: зарплаты."
         )
-        # ScaleEmbedder: вектора × (i+1), но L2-нормализация в _nearest_node
-        # обнуляет масштаб → тот же path, тот же cosine.
+        # ScaleEmbedder: the vectors × (i+1), but the L2 normalization in _nearest_node
+        # cancels the scale → the same path, the same cosine.
         promoter_scaled = PromotionService(
             settings,
             embedding=ScaleEmbedder(8),
@@ -464,7 +468,7 @@ class TestCosineScaleInvariance:
         assert abs(cosine_base - cosine_scaled) < 1e-9
 
     def test_zero_vector_skips_prefilter(self, settings) -> None:
-        """Нулевой вектор кандидата → предфильтр None, гейт судье."""
+        """A zero candidate vector → the prefilter returns None, the judge gate fires."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         NamespaceService(settings).create("work/hr", "Сервисы HR: зарплаты.")
         _seed_group(settings, "work", "subo", THRESHOLD)
@@ -477,15 +481,15 @@ class TestCosineScaleInvariance:
             judge=judge,
             namespaces=NamespaceService(settings),
         )
-        # Прямой вызов _nearest_node: нулевой вектор → (None, None).
+        # A direct call of _nearest_node: a zero vector → (None, None).
         path, cosine = promoter._nearest_node("Сервисы HR: зарплаты.")
         assert path is None
         assert cosine is None
-        # Через run(): предфильтр None → гейт судье, вердикт СОЗДАТЬ.
+        # Through run(): the prefilter is None → the judge gate fires, the verdict is CREATE.
         report = promoter.run()
         assert "created" in report
-        # Судья вызван с nearest_path=None, nearest_cosine=None (предфильтр
-        # не нашёл ближайшего из-за нулевого вектора).
+        # The judge is called with nearest_path=None, nearest_cosine=None (the prefilter
+        # found no nearest node because of the zero vector).
         assert len(judge.review_calls) == 1
         call = judge.review_calls[0]
         assert call[0] == "Сервисы HR: зарплаты."  # description
@@ -493,7 +497,7 @@ class TestCosineScaleInvariance:
         assert call[2] == "work"  # domain
         assert call[4] is None  # nearest_path
         assert call[5] is None  # nearest_cosine
-        # Узел создан provisional.
+        # The node is created provisional.
         ns = NamespaceService(settings)
         leaf = ns.get("work/subo")
         assert leaf is not None
@@ -501,7 +505,7 @@ class TestCosineScaleInvariance:
 
 
 class TestCandidatesDepth:
-    """Авто-промоушн по hint_path глубины 2 и 3 (lsb-0005-03)."""
+    """Automatic promotion along a hint_path of depth 2 and 3 (lsb-0005-03)."""
 
     def test_depth2_candidate(self, settings) -> None:
         ns = NamespaceService(settings)
@@ -514,7 +518,7 @@ class TestCandidatesDepth:
         ]
 
     def test_depth3_candidate(self, settings) -> None:
-        """Глубина-3: hint_path 'work/proj/task', родитель depth 2 существует."""
+        """Depth 3: hint_path 'work/proj/task', the parent of depth 2 exists."""
         ns = NamespaceService(settings)
         ns.create("work", "Рабочие заметки.")
         ns.create("work/proj", "СУБО проект.")
@@ -526,17 +530,17 @@ class TestCandidatesDepth:
         ]
 
     def test_depth3_without_parent_not_candidate(self, settings) -> None:
-        """Глубина-3 без родителя depth 2 → не кандидат (иерархия без дыр)."""
+        """Depth 3 without a parent of depth 2 → not a candidate (a hierarchy without holes)."""
         ns = NamespaceService(settings)
         ns.create("work", "Рабочие заметки.")
-        # 'work/proj' не существует — группа 'work/proj/task' ждёт создания
-        # родителя depth 2, а не кандидат.
+        # 'work/proj' does not exist — the group 'work/proj/task' waits for the
+        # creation of the depth 2 parent and is not a candidate.
         _seed_group(settings, "work", "proj/task", THRESHOLD)
         promoter = _promoter(settings, FixedDescriber(), ScriptedStructureJudge())
         assert promoter.candidates() == []
 
     def test_depth1_not_candidate(self, settings) -> None:
-        """Глубина-1 (домен-общая) не промоутится — остаётся в default."""
+        """Depth 1 (domain-wide) is not promoted — it stays in default."""
         ns = NamespaceService(settings)
         ns.create("work", "Рабочие заметки.")
         with session(settings) as conn, transaction(conn):
@@ -554,7 +558,7 @@ class TestCandidatesDepth:
 
 class TestDepth3Run:
     def test_depth3_run_creates_provisional_leaf(self, settings) -> None:
-        """Вердикт СОЗДАТЬ на глубине 3: лист под существующим узлом depth 2."""
+        """The CREATE verdict at depth 3: a leaf under an existing depth 2 node."""
         ns = NamespaceService(settings)
         ns.create("work", "Рабочие заметки.")
         ns.create("work/proj", "СУБО проект.")
@@ -573,7 +577,7 @@ class TestDepth3Run:
         assert all(r["vector_status"] == "pending" for r in rows)
 
     def test_depth3_merge_canonicalizes_hint_path(self, settings) -> None:
-        """Глубина-3 слияние: hint_path = канонический полный путь (в лист)."""
+        """A depth 3 merge: hint_path = the canonical full path (into the leaf)."""
         ns = NamespaceService(settings)
         ns.create("work", "Рабочие заметки.")
         ns.create("work/proj", "СУБО проект.")
@@ -591,13 +595,13 @@ class TestDepth3Run:
 
 class TestPromotionsMigration:
     def test_legacy_key_migrated_to_hint_path(self, monkeypatch, tmp_path) -> None:
-        """Миграция promotions из ключа (domain, subdomain) → единый hint_path."""
+        """Migration of promotions from the key (domain, subdomain) → a single hint_path."""
         db = tmp_path / "legacy.db"
         monkeypatch.setenv("DB_PATH", str(db))
         monkeypatch.setenv("EMBEDDING_DIM", "8")
         get_settings.cache_clear()
         settings = get_settings()
-        # Старая схема (ключ (domain, subdomain)) — ДО init_db.
+        # The old schema (the key (domain, subdomain)) — BEFORE init_db.
         with sqlite3.connect(db) as conn:
             conn.execute(
                 "CREATE TABLE promotions ("
@@ -624,7 +628,7 @@ class TestPromotionsMigration:
             ("work/junk", "rejected", None),
             ("work/subo", "merged", "work/other"),
         ]
-        # Идемпотентно: повторный init_db не дублирует и не падает.
+        # Idempotent: a repeated init_db neither duplicates nor fails.
         init_db(settings)
         with session(settings) as conn:
             assert conn.execute("SELECT COUNT(*) FROM promotions").fetchone()[0] == 2
