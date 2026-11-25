@@ -473,11 +473,11 @@ class TestChatParsing:
         )
         assert client.chat(SYSTEM, USER, num_predict=10) == "Итоговый ответ"
 
-    def test_openai_content_none_with_reasoning_is_budget_error(
+    def test_openai_content_none_with_reasoning_is_empty(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ответ из одних рассуждений (content: null) — «съедено рассуждением»
-        (LSBN-T-33): отдельный тип, не общий пустой ответ."""
+        """Ответ из одних рассуждений при `stop` — пустой ответ `empty`
+        (spec 6.7, P-13): бюджет не съеден, ремонт идёт в треде."""
         settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         body = {
             "choices": [
@@ -494,21 +494,25 @@ class TestChatParsing:
         client, _ = make_client(
             op_spec("summarize", settings), [httpx.Response(200, json=body)]
         )
-        with pytest.raises(LLMReasoningBudgetError, match="съеден рассуждением"):
+        with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
+        assert exc_info.value.empty is True
+        assert not isinstance(exc_info.value, LLMReasoningBudgetError)
 
     @pytest.mark.parametrize("content", ["", "   "])
-    def test_empty_content_with_thinking_is_budget_error(
+    def test_empty_content_with_thinking_is_empty(
         self, monkeypatch: pytest.MonkeyPatch, content: str
     ) -> None:
-        """Пустой content при непустом thinking — LLMReasoningBudgetError
-        (LSBN-T-33, lsbdef-0008): рассуждение съело бюджет вывода."""
+        """Пустой content при непустом thinking и `stop` — `empty`
+        (spec 6.7, P-13): нарушение `empty_with_thinking`, не budget-error."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
             op_spec("summarize", settings), [ollama_chat_ok(content)]
         )
-        with pytest.raises(LLMReasoningBudgetError, match="съеден рассуждением"):
+        with pytest.raises(LLMError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)
+        assert exc_info.value.empty is True
+        assert not isinstance(exc_info.value, LLMReasoningBudgetError)
 
     def test_empty_content_without_thinking_is_empty(
         self, monkeypatch: pytest.MonkeyPatch
@@ -535,7 +539,7 @@ class TestChatParsing:
         → исход TRUNCATED (задание ждёт внимания, не back-off)."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
-            op_spec("summarize", settings), [ollama_chat_ok("   ")]
+            op_spec("summarize", settings), [ollama_chat_thinking_empty()]
         )
         with pytest.raises(LLMReasoningBudgetError) as exc_info:
             client.chat(SYSTEM, USER, num_predict=10)

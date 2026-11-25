@@ -1010,3 +1010,7 @@ CLAIM_TEMPLATES: dict[str, str] = {
     "bad_marker": CLAIM_BAD_MARKER,
     "missing_path": CLAIM_MISSING_PATH,
 }
+
+#: The stub of an empty assistant turn in the repair thread (design 4.3, P-12):
+#: a truly empty assistant message can break a provider's chat template.
+EMPTY_ANSWER_STUB = "(пустой ответ)"
