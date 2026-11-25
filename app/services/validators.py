@@ -428,6 +428,114 @@ VALIDATORS: dict[str, AnswerValidator] = {
 }
 
 
+# --- P-08: judge and structure_judge --------------------------------------------
+
+#: The commands of the structure judge (the protocol of the promotion gate).
+_STRUCTURE_COMMANDS = ("CREATE", "REJECT", "MERGE")
+#: The token-edge punctuation ignored when a command is recognized.
+_TOKEN_PUNCT = ".,;:!?"
+
+
+def _clean_token(token: str) -> str:
+    return token.strip(_TOKEN_PUNCT)
+
+
+def validate_structure_judge(answer: str, ctx: ValidationContext) -> Verdict:
+    """The structure judge validator (spec 6.2): exactly ONE command - CREATE,
+            REJECT or MERGE with a non-empty path. The case does not matter;
+            the path membership in the known nodes is NOT checked in 3.10.0
+            (the rules have none). The value - (command, path).
+    """
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        return _empty_verdict(normalized)
+    collapsed = " ".join(normalized.split())
+    tokens = collapsed.split()
+    command_indexes = [
+        index
+        for index, token in enumerate(tokens)
+        if _clean_token(token).upper() in _STRUCTURE_COMMANDS
+    ]
+    if not command_indexes:
+        violation = Violation(
+            "bad_marker",
+            detail=f"none of {', '.join(_STRUCTURE_COMMANDS)} found",
+        )
+        return Verdict((violation,), None, normalized)
+    if len(command_indexes) > 1:
+        violation = Violation(
+            "format", need=1, got=len(command_indexes), detail="commands"
+        )
+        return Verdict((violation,), None, normalized)
+    index = command_indexes[0]
+    command = _clean_token(tokens[index]).upper()
+    consumed = {index}
+    path: str | None = None
+    if command == "MERGE":
+        if index + 1 >= len(tokens):
+            violation = Violation(
+                "missing_path", detail="MERGE command without a target path"
+            )
+            return Verdict((violation,), None, normalized)
+        path = _clean_token(tokens[index + 1])
+        if not path:
+            violation = Violation(
+                "missing_path", detail="MERGE command without a target path"
+            )
+            return Verdict((violation,), None, normalized)
+        consumed.add(index + 1)
+    outside = [token for position, token in enumerate(tokens) if position not in consumed]
+    if outside:
+        violation = Violation("format", detail="outside")
+        return Verdict((violation,), None, normalized)
+    return Verdict((), (command.lower(), path), normalized)
+
+
+def validate_judge(answer: str, ctx: ValidationContext) -> Verdict:
+    """The dedup judge validator (spec 6.2): exactly one marker of the prompt
+            set (OQ-7 - `prompts.JUDGE_MARKERS`, no literals here), no text
+            outside the marker. The counting follows the live parser's rule
+            (`judge._verdict`): the longest marker first, the shorter outside
+            its occurrences. The value - the verdict boolean.
+    """
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        return _empty_verdict(normalized)
+    collapsed = " ".join(normalized.upper().split())
+    markers = sorted((marker.upper() for marker in JUDGE_MARKERS), key=len, reverse=True)
+    rest = collapsed
+    found: list[str] = []
+    for marker in markers:
+        count = rest.count(marker)
+        found.extend([marker] * count)
+        rest = rest.replace(marker, " ")
+    if not found:
+        violation = Violation(
+            "bad_marker", need=1, got=0, detail="no marker of the judge set found"
+        )
+        return Verdict((violation,), None, normalized)
+    if len(found) > 1:
+        violation = Violation(
+            "bad_marker", need=1, got=len(found), detail="more than one marker found"
+        )
+        return Verdict((violation,), None, normalized)
+    outside = sum(1 for ch in rest if not ch.isspace())
+    if outside:
+        violation = Violation("format", need=0, got=outside, detail="outside")
+        return Verdict((violation,), None, normalized)
+    # JUDGE_MARKERS[0] is the negative verdict marker, [1] the positive one.
+    value = found[0] == JUDGE_MARKERS[1].upper()
+    return Verdict((), value, normalized)
+
+
+VALIDATORS: dict[str, AnswerValidator] = {
+    "summarize": validate_summarize,
+    "title": validate_title,
+    "structure_judge": validate_structure_judge,
+    "judge": validate_judge,
+}
+
+
 # --- the entry points ----------------------------------------------------------
 
 
