@@ -34,9 +34,13 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
     return settings
 
 
-def ok_body(content: str = "**DUPLICATE**\n\nBoth notes are about buying milk.") -> dict:
+def ok_body(content: str = "**DUPLICATE**") -> dict:
     """A regular judge answer for /api/chat (the thinking field is present — empty or
-    not, we do not read it; with think:false Ollama does not return it at all)."""
+    not, we do not read it; with think:false Ollama does not return it at all).
+
+    Release 3.10.0 (P-19): the answer is exactly one marker - the judge validator
+    rejects any text outside the marker (`validate_judge`, spec 6.2).
+    """
     return {
         "model": "lfm2.5:latest",
         "created_at": "2026-08-30T12:00:00Z",
@@ -99,7 +103,7 @@ def test_judge_false_on_not_duplicate(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings,
-        [httpx.Response(200, json=ok_body("**NOT DUPLICATE**\n\nNotes about different things."))],
+        [httpx.Response(200, json=ok_body("**NOT DUPLICATE**"))],
     )
     assert service.judge(TEXT_NEW, TEXT_CANDIDATE).verdict is False
     assert service.last_attempt_ok is True
@@ -110,7 +114,7 @@ def test_verdict_without_markdown_bold(monkeypatch) -> None:
     """An answer without the markdown bold and with an explanatory tail is parsed too."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
-        settings, [httpx.Response(200, json=ok_body("DUPLICATE: meaning identical."))]
+        settings, [httpx.Response(200, json=ok_body("DUPLICATE"))]
     )
     assert service.judge(TEXT_NEW, TEXT_CANDIDATE).verdict is True
     service.close()
@@ -120,7 +124,7 @@ def test_verdict_is_case_insensitive(monkeypatch) -> None:
     """The case does not matter: the model may answer not strictly."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
-        settings, [httpx.Response(200, json=ok_body("not duplicate — different events"))]
+        settings, [httpx.Response(200, json=ok_body("not duplicate"))]
     )
     assert service.judge(TEXT_NEW, TEXT_CANDIDATE).verdict is False
     service.close()
@@ -271,14 +275,14 @@ def test_non_object_json_raises(monkeypatch) -> None:
     be extracted — a refusal, not a verdict."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=[1, 2])])
-    with pytest.raises(JudgeError, match="пустой content"):
+    with pytest.raises(JudgeError, match="stop_reason=no_progress"):
         service.judge(TEXT_NEW, TEXT_CANDIDATE)
 
 
 def test_missing_message_raises(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json={"done": True})])
-    with pytest.raises(JudgeError, match="пустой content"):
+    with pytest.raises(JudgeError, match="stop_reason=no_progress"):
         service.judge(TEXT_NEW, TEXT_CANDIDATE)
 
 
@@ -297,7 +301,7 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
         service, _ = make_service(
             settings, [httpx.Response(200, json=_empty_body(content))]
         )
-        with pytest.raises(JudgeError, match="пустой content"):
+        with pytest.raises(JudgeError, match="stop_reason=no_progress"):
             service.judge(TEXT_NEW, TEXT_CANDIDATE)
         assert service.last_attempt_ok is False
 
@@ -307,7 +311,7 @@ def test_non_string_content_raises(monkeypatch) -> None:
     service, _ = make_service(
         settings, [httpx.Response(200, json={"message": {"content": None}})]
     )
-    with pytest.raises(JudgeError, match="пустой content"):
+    with pytest.raises(JudgeError, match="stop_reason=no_progress"):
         service.judge(TEXT_NEW, TEXT_CANDIDATE)
 
 
@@ -318,7 +322,7 @@ def test_verdict_less_content_raises(monkeypatch) -> None:
         settings,
         [httpx.Response(200, json=ok_body("Не могу определить, разные ли тексты."))],
     )
-    with pytest.raises(JudgeError, match="no verdict"):
+    with pytest.raises(JudgeError, match="stop_reason=no_progress"):
         service.judge(TEXT_NEW, TEXT_CANDIDATE)
     assert service.last_attempt_ok is False
 
@@ -338,7 +342,8 @@ def test_connection_refused_raises(monkeypatch) -> None:
 def test_read_timeout_raises(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.ReadTimeout("медленно", request=None)])
-    with pytest.raises(JudgeError, match="недоступен"):
+    # Release 3.10.0 (P-19): a timeout is classified by the cycle (spec 6.7).
+    with pytest.raises(JudgeError, match="stop_reason=timeout"):
         service.judge(TEXT_NEW, TEXT_CANDIDATE)
 
 

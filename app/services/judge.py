@@ -70,8 +70,42 @@ import httpx
 from app.config import Settings
 from app.services.decision import DecisionService, DecisionUnavailable
 from app.services.llm_client import ChatMeta, LLMClient, LLMError, SlotSpec
+from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
+from app.services.repair import (
+    STATUS_OK,
+    RepairError,
+    RepairOutcome,
+    outcome_for,
+    repair,
+)
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
+from app.services.validators import VALIDATORS, ValidationContext, Violation
+
+
+def _rounds_word(count: int) -> str:
+    """The Russian plural of «раунд» (the form is unambiguous for 1/2/5)."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "раунд"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "раунда"
+    return "раундов"
+
+
+def _quarantine_message(outcome: RepairOutcome) -> str:
+    """The text of a quarantine (P-19): the stop reason, the rounds, the claim."""
+    parts = [
+        f"judge: ответ не принят за {outcome.rounds} {_rounds_word(outcome.rounds)}",
+        f"stop_reason={outcome.stop_reason}",
+    ]
+    violation = outcome.violations[0] if outcome.violations else None
+    if violation is not None:
+        parts.append(f"violation={violation.kind}")
+        if violation.need is not None or violation.got is not None:
+            parts.append(f"need={violation.need} got={violation.got}")
+        if violation.detail:
+            parts.append(f"detail={violation.detail}")
+    return ", ".join(parts)
 
 
 class JudgeError(RuntimeError):
@@ -81,6 +115,11 @@ class JudgeError(RuntimeError):
             client failure is classified by `classify_llm_error`, and "the verdict is
             not recognized" — explicitly `OFF_CONTRACT` (the default). The worker
             writes the outcome to the journal.
+
+            Release 3.10.0 (P-19): a quarantine carries the `repair()` outcome —
+            `repair` (the whole `RepairOutcome`), plus the flat fields `rounds`,
+            `stop_reason` and `violation` for the worker's journal record
+            (the same shape as the promotion services, P-21).
     """
 
     def __init__(
@@ -89,6 +128,10 @@ class JudgeError(RuntimeError):
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
         meta: ChatMeta | None = None,
+        repair_outcome: RepairOutcome | None = None,
+        rounds: int | None = None,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
@@ -96,6 +139,10 @@ class JudgeError(RuntimeError):
         # (the verdict not recognized) carries them to the worker — the failure is visible in the journal
         # with the same call fields as success (§7.2).
         self.meta = meta
+        self.repair = repair_outcome
+        self.rounds = rounds
+        self.stop_reason = stop_reason
+        self.violation = violation
 
 
 @dataclass(frozen=True)
@@ -313,15 +360,49 @@ class JudgeService:
     def _judge_generative(
         self, text_new: str, text_candidate: str
     ) -> JudgeResult:
-        """The old generative path (the `**DUPLICATE**`/`**NOT DUPLICATE**` markers)."""
-        try:
-            result = self._llm.chat_result(
-                self._prompts.judge_system,
-                self._prompts.judge_user.format(
-                    text_new=text_new, text_candidate=text_candidate
-                ),
+        """The generative path through the shared `repair()` cycle (P-19).
+
+        The validator of the `judge` operation (`validators.validate_judge`)
+        checks AND parses the answer; an invalid one becomes a claim of the
+        next round (spec 6.2/6.4). The service raises `JudgeError` with the
+        outcome on a quarantine; connecting the carrier (`attention`) is the
+        next stage (the worker handler).
+        """
+        system = self._prompts.judge_system
+        user_text = self._prompts.judge_user.format(
+            text_new=text_new, text_candidate=text_candidate
+        )
+        spec = OPERATION_REGISTRY["judge"]
+        slot = self._llm.spec
+        sources = (text_new, text_candidate)
+
+        def call(pairs: tuple[tuple[str, str], ...]):
+            return self._llm.chat_result(
+                system,
+                user_text,
                 # The budget — the operation chain (JUDGE_NUM_PREDICT; 0 = auto, #49).
                 operation="judge",
+                followups=pairs,
+            )
+
+        try:
+            outcome = repair(
+                call,
+                system,
+                user_text,
+                VALIDATORS["judge"],
+                ValidationContext(
+                    operation="judge", contract=spec.contract, sources=sources
+                ),
+                operation="judge",
+                job="judge:pair",
+                max_rounds=slot.max_rounds,
+                sources=sources,
+                model=slot.model,
+                provider=slot.provider,
+                model_type=slot.model_type,
+                budget_mode=slot.budget_mode,
+                budget_mode_reason=slot.budget_mode_reason,
             )
         except LLMError as exc:
             # The client text is preserved: HTTP status, the slot address, the
@@ -332,16 +413,38 @@ class JudgeService:
             raise JudgeError(
                 str(exc), outcome=classify_llm_error(exc), meta=exc.meta
             ) from exc
-        try:
-            verdict = self._verdict(result.content)
-        except JudgeError as exc:
-            self.last_attempt_ok = False  # an unrecognized verdict is also a failure
-            self.last_meta = result.meta
-            # The call happened — the metadata goes to the worker along with the failure.
-            raise JudgeError(str(exc), outcome=exc.outcome, meta=result.meta) from exc
+        except RepairError as exc:
+            # A validator wiring bug (NFR-11): the job is already journaled with
+            # its traceback; the pair behaves as after any failure.
+            self.last_attempt_ok = False
+            repaired = exc.outcome
+            self.last_meta = repaired.meta if repaired is not None else None
+            raise JudgeError(
+                str(exc),
+                outcome=outcome_for(exc.stop_reason),
+                meta=self.last_meta,
+                repair_outcome=repaired,
+                rounds=repaired.rounds if repaired is not None else None,
+                stop_reason=exc.stop_reason,
+            ) from exc
+        if outcome.status != STATUS_OK:
+            # Quarantine: the cycle stopped without a valid verdict. The carrier
+            # (`attention`) is connected in the next stage (P-19, stage 2).
+            self.last_attempt_ok = False
+            self.last_meta = outcome.meta
+            violation = outcome.violations[0] if outcome.violations else None
+            raise JudgeError(
+                _quarantine_message(outcome),
+                outcome=outcome_for(outcome.stop_reason),
+                meta=outcome.meta,
+                repair_outcome=outcome,
+                rounds=outcome.rounds,
+                stop_reason=outcome.stop_reason,
+                violation=violation,
+            )
         self.last_attempt_ok = True
-        self.last_meta = result.meta
-        return JudgeResult(verdict=verdict, meta=result.meta)
+        self.last_meta = outcome.meta
+        return JudgeResult(verdict=bool(outcome.value), meta=outcome.meta)
 
     def verify_split(self, source: str, parts: list[str]) -> str | None:
         """The split verdict: None — nothing is lost, else the judge's reason.
