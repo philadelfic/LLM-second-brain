@@ -87,9 +87,10 @@ def pending_judge_jobs(settings) -> int:
 def test_length_without_the_limit_is_truncated_for_the_legacy_judge(settings, caplog) -> None:
     """Release 3.10.0 (C-1, spec 6.7, D-3): `length` without a sent limit (the
     judge sends no limit) is a RUNAWAY, and an EMPTY content stays a client
-    refusal. Until wave 3 migrates the judge onto `repair()`, the legacy service
-    sees the base outcome `truncated` - NOT a normal empty answer that would be
-    saved. The queue still waits, nothing is saved."""
+    refusal. Since P-19 the judge runs on `repair()`: the cycle names the stop
+    `runaway`, and the service maps it to the slot outcome `timeout`
+    (`repair.outcome_for`) - NOT a normal empty answer that would be saved.
+    The queue still waits, nothing is saved."""
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая заметка обрезки бюджета")
     notes.save("вторая заметка обрезки бюджета")
@@ -102,7 +103,7 @@ def test_length_without_the_limit_is_truncated_for_the_legacy_judge(settings, ca
     failures = records(caplog, "dedup_judge_failed")
     assert len(failures) == 1
     record = failures[0]
-    assert record.outcome == "truncated"
+    assert record.outcome == "timeout"
     assert record.had_thinking is True
     assert record.finish_reason == "length"
     assert isinstance(record.budget, int) and record.budget > 0

@@ -79,8 +79,12 @@ def noul(probability: float) -> httpx.Response:
     return systemone({JUDGE_QUESTION: {"type": "noul", "noul": probability}})
 
 
-def chat_body(content: str = "**DUPLICATE**\n\nBoth notes say the same.") -> httpx.Response:
-    """The answer of the generative judge slot (`/api/chat`)."""
+def chat_body(content: str = "**DUPLICATE**") -> httpx.Response:
+    """The answer of the generative judge slot (`/api/chat`).
+
+    Release 3.10.0 (P-19): exactly one marker — the judge validator rejects
+    any text outside it (spec 6.2).
+    """
     return httpx.Response(
         200,
         json={

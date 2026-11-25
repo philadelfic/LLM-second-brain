@@ -3932,7 +3932,10 @@ class BackgroundWorker:
                     also releases the batch — the other positions stay pending and are
                     picked up on back-off after the slot returns (the migration
                     retry-later precedent); otherwise a "hanging" provider would burn up
-                    to 32 × 900 s per batch. A stale note (deleted/the vector not ready) —
+                    to 32 × 900 s per batch. Release 3.10.0 (P-19, FR-40.15): a repair-loop
+                    quarantine stop (`QUARANTINE_STOPS`) freezes the PAIR row right away
+                    (`_quarantine_job`, `attention`, no attempt counter) — the sibling
+                    jobs keep going. A stale note (deleted/the vector not ready) —
                     the job is released.
                     A note with a timer (TTL, no46-03) — also released, but BEFORE the
                     judge and without model calls (a `dedup_skipped` event,
@@ -4048,12 +4051,25 @@ class BackgroundWorker:
                 except JudgeError as exc:
                     # #39 (§6.7): a slot failure carries the outcome type and a reason fragment.
                     # Release 3.9.0 (LSBN-S-7): the breaker key is the operation.
+                    # Release 3.10.0 (P-19, FR-40.15; design §4.5): a repair-loop
+                    # stop freezes the PAIR row — attention immediately, without
+                    # the `_note_attempt` counter (the row carries the pair
+                    # identity in its payload; `_quarantine_job` merges it).
+                    quarantined = (
+                        getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
+                    )
                     self._log_slot_failure(
                         JUDGE_JOB,
                         self._operation_slot("judge"),
                         outcome_of(exc),
                         event="dedup_judge_failed",
-                        message="dedup: judge undecidable — both notes kept, retry queued",
+                        message=(
+                            "dedup: repair quarantined — pair frozen for "
+                            "attention, both notes kept"
+                            if quarantined
+                            else "dedup: judge undecidable — both notes kept, "
+                            "retry queued"
+                        ),
                         note_id=note_id,
                         detail=str(exc),
                         candidates=[
@@ -4061,11 +4077,19 @@ class BackgroundWorker:
                         ],
                         meta=getattr(exc, "meta", None),
                     )
-                    self._note_attempt(
-                        job["id"],
-                        outcome_of(exc),
-                        detail=str(exc),
-                    )
+                    if quarantined:
+                        self._quarantine_job(
+                            int(job["id"]),
+                            str(getattr(exc, "stop_reason", None)),
+                            violation=getattr(exc, "violation", None),
+                            rounds=int(getattr(exc, "rounds", 0) or 0),
+                        )
+                    else:
+                        self._note_attempt(
+                            job["id"],
+                            outcome_of(exc),
+                            detail=str(exc),
+                        )
                     if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                         # transient/auth: release the batch; the rest — a retry on
                         # back-off (the migration retry-later precedent).
