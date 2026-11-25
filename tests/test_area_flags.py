@@ -1,4 +1,4 @@
-""The area flags (#40, release 3.2.0): the configuration, the registry of the enabled ones, REST.
+"""The area flags (#40, release 3.2.0): the configuration, the registry of the enabled ones, REST.
 
 FR-1.1…FR-1.4: the env flags `AREA_*_ENABLED` (the default "enabled") and the registry
 `enabled_areas(settings)` filter `ALL_AREAS`; an invalid value —

@@ -1,4 +1,4 @@
-""The output budget policy of the slot (#49, release 3.2.0; arch §6.1, §13.2).
+"""The output budget policy of the slot (#49, release 3.2.0; arch §6.1, §13.2).
 
 Pure functions without a network and a DB: the explicit budget of the operator, "how much fits" of
 the declared context and the degradation to the previous ceilings when it is unknown.

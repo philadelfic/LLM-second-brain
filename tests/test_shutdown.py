@@ -1,4 +1,4 @@
-""A bounded shutdown (LSBN-D-16): SIGTERM must kill the process.
+"""A bounded shutdown (LSBN-D-16): SIGTERM must kill the process.
 
 Prod 12.11: uvicorn stopped the HTTP listener at 18:56:32Z, but the worker's thread,
 blocked on an LLM call (asyncio.to_thread, a read timeout up to 900 s),

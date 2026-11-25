@@ -1,4 +1,4 @@
-""The guard test of the "cost of awareness" (LSBN-S-2, release 3.4.0).
+"""The guard test of the "cost of awareness" (LSBN-S-2, release 3.4.0).
 
 The metric: **(the fixed block + the output per step) × the number of steps** (the 3.4.0 brief:
 the read cache is zero — the OWUI fix 15.10.2026, the fixed block is paid for on

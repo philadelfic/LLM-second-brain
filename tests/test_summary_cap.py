@@ -106,7 +106,7 @@ class TestCapSummary:
 
 
 class TestSummaryPromptCanon:
-        """The prompt of the canon: one limit (150 characters), the other requirements are in place."""
+    """The prompt of the canon: one limit (150 characters), the other requirements are in place."""
 
     def test_prompt_declares_char_limit(self) -> None:
         assert "no more than 150 characters in total" in SUMMARY_SYSTEM_PROMPT
@@ -133,7 +133,7 @@ class TestSummaryPromptCanon:
 
 
 class TestFallbackSummary:
-        """The fallback output (`summary_status != 'ok'`) is also ≤ the limit."""
+    """The fallback output (`summary_status != 'ok'`) is also ≤ the limit."""
 
     @pytest.mark.parametrize(
         "text", [CYRILLIC_TEXT, ASCII_TEXT, MULTILINE_TEXT], ids=["ru", "en", "multiline"]

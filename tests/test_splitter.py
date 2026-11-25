@@ -198,8 +198,8 @@ class TestSeamsInDecodedText:
     """The junctions at the TEXT level — on the single-byte English fixture."""
 
     def test_overlap_tail_of_prev_equals_head_of_next(self) -> None:
-    """The tail of the previous chunk (the overlap of the tokens) == the head of the next one:
-    a fact that crossed the window boundary is whole in both chunks."""
+        """The tail of the previous chunk (the overlap of the tokens) == the head of the next one:
+        a fact that crossed the window boundary is whole in both chunks."""
         text = _english_text_with_tokens(3000)
         tokens = encoding().encode(text)
         windows = token_windows(len(tokens), **DEFAULTS)
@@ -217,6 +217,6 @@ class TestSeamsInDecodedText:
             assert next_c.text.startswith(overlap)
 
     def test_no_replacement_chars_on_ascii_fixture(self) -> None:
-    """On the single-byte fixture the window boundaries do not give the replacement characters."""
+        """On the single-byte fixture the window boundaries do not give the replacement characters."""
         chunks = split_text(_english_text_with_tokens(3000), **DEFAULTS)
         assert all("\ufffd" not in c.text for c in chunks)

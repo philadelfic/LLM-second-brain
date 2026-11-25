@@ -1,4 +1,4 @@
-""The contour stub provider: the contract of the decision slot (acceptance 3.2.0, scenario 9).
+"""The contour stub provider: the contract of the decision slot (acceptance 3.2.0, scenario 9).
 
 Why this test. The branches of acceptance scenario 9 (`scripts/slot_fake.sh on decision-*`)
 point the `decision` slot at `scripts/fake_slot.py`. The stub knew only a LIST

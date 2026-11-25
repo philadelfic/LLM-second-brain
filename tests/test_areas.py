@@ -191,7 +191,7 @@ class TestAreaSearchHybrid:
         assert result["results"] == []
         assert result["hint"] == HINT_NO_RESULTS
         with session(dim8) as conn:
-        # the row and the FTS index physically stay (trash)
+            # the row and the FTS index physically stay (trash)
             assert conn.execute(
                 "SELECT COUNT(*) FROM user_facts_fts WHERE rowid = ?", (row_id,)
             ).fetchone()[0] == 1
