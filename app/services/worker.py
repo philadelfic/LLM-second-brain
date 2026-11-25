@@ -4986,16 +4986,19 @@ class BackgroundWorker:
         """Mark a default note after summarization; the auto-move.
 
                     Only default notes (placed ones are not shaken up, §5.7) and only one
-                    pass (classified_at — anti-looping; a retry — after memory_update,
-                    which resets the summary to pending). A classifier failure
+                    pass (classified_at — anti-looping). A classifier failure
                     (ClassificationError) does not spoil the data: the note stays in
-                    default, classified_at is not set — a retry at the next update.
+                    default, classified_at is not set — a repair quarantine freezes
+                    the note-carrier for attention (a human decides), a plain
+                    failure keeps the note for the next update (the fix-cycle 1
+                    review, N-3).
 
                     The auto-move into an existing node — at confidence ≥
-                    NAMESPACE_AUTO_MOVE_MIN_CONFIDENCE: into an existing leaf (if the
-                    subdomain_hint matched a registered one), else into the domain's root;
-                    a new leaf (the subdomain_hint not registered) stays in default — the
-                    trigger (Step 5) will create it and move the notes by a retro-move.
+                    NAMESPACE_AUTO_MOVE_MIN_CONFIDENCE, into an EXISTING node only:
+                    the hint must be a registered path (spec 6.2 — the model takes
+                    the path verbatim from the list, a new slug is not a valid
+                    answer), a generic/null result keeps the note in default (the
+                    fix-cycle 1 review, N-3).
                     The move sets vector_status='pending' — the worker re-encodes the
                     vector into the new namespace's partition (the old vector goes
                     DELETE+INSERT).
@@ -5021,22 +5024,49 @@ class BackgroundWorker:
             # the model is NOT called. The note stays unclassified (the work is
             # not lost: the sweep of the `nodes` job takes it after the pause).
             return
+        if self._classify_carrier_frozen(note_id):
+            # The carrier check (release 3.10.0, P-17/D-4; the review of tray W):
+            # a note frozen by the `classify` carrier is NOT the grooming's work —
+            # the grooming runs right after the summary write and the summarize
+            # sample does not exclude the classify carriers; without this check
+            # the grooming would bypass the quarantine. The note waits for a human
+            # (the same rule the sweep sample applies through the SQL predicate).
+            return
         known = self._namespaces.list_all()["namespaces"]
         try:
             result = self._classifier.classify(text, known)
         except ClassificationError as exc:
             # Release 3.9.0 (LSBN-S-7): the breaker key is the operation — the
-            # `classify` operation.
+            # `classify` operation. The repair-loop route (release 3.10.0,
+            # FR-40.15; design §4.4): the acting failure is journaled first; a
+            # cycle quarantine freezes the note-carrier row of `classify` —
+            # attention IMMEDIATELY; the note stays in default and the sweep
+            # sample excludes it (P-17/D-4).
+            quarantined = exc.stop_reason in QUARANTINE_STOPS
             self._log_slot_failure(
                 SUMMARY_JOB,
                 self._operation_slot("classify"),
                 outcome_of(exc),
                 event="classify_failed",
-                message="classify: failed — note stays in default, retry on next update",
+                message=(
+                    "classify: repair quarantined — note frozen for attention, "
+                    "stays in default"
+                    if quarantined
+                    else "classify: failed — note stays in default, retry on next update"
+                ),
                 note_id=note_id,
                 detail=str(exc),
                 meta=getattr(exc, "meta", None),
             )
+            if quarantined:
+                self._quarantine_note(
+                    "classify",
+                    note_id,
+                    str(exc.stop_reason),
+                    violation=exc.violation,
+                    rounds=exc.rounds,
+                    text=text,
+                )
             return
         self._log_slot_call(
             SUMMARY_JOB, self._operation_slot("classify"), result.meta, note_id=note_id
@@ -5061,6 +5091,27 @@ class BackgroundWorker:
         # The domain trigger (Phase 10, Step 5): the markup could push a hint group
         # over the threshold — run the promotion pipeline (auto-create/merge).
         self._run_promotion()
+
+    def _classify_carrier_frozen(self, note_id: int) -> bool:
+        """The note carries a live `classify` quarantine row (P-17/D-4).
+
+                    The single-note form of `_note_carrier_free_sql('classify')`
+                    (the fix-cycle 1 review, M-1: ONE carrier predicate
+                    everywhere): the grooming samples no queue (it walks the
+                    just-summarized note), so the frozen check runs per note.
+                    The predicate reads `worker_jobs` (P-17) — the table is
+                    ensured first (memoized, cheap).
+        """
+        self._ensure_job_table()
+        # `NOT <fragment>` — "the note HAS a frozen `classify` carrier":
+        # frozen when the carrier-free check finds no free state.
+        with session(self._settings) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM notes WHERE notes.id = ? "
+                f"AND NOT ({_note_carrier_free_sql('classify')}) LIMIT 1",
+                (note_id,),
+            ).fetchone()
+        return row is not None
 
     def _run_promotion(self, job: str = SUMMARY_JOB) -> None:
         """The domain trigger (Step 5) after a default note's classification.
@@ -5253,13 +5304,20 @@ class BackgroundWorker:
             return 0
         done = 0
         for job in self._pending_jobs(NODES_JOB, NODES_RECLASS_KIND, limit):
-            if self._process_reclass_job(int(job["note_id"])):
+            if self._process_reclass_job(int(job["note_id"]), job_id=int(job["id"])):
                 self._mark_job_done(job["id"])
                 done += 1
         return done
 
-    def _process_reclass_job(self, note_id: int) -> bool:
+    def _process_reclass_job(self, note_id: int, *, job_id: int) -> bool:
         """Parse one after-stitching task; True — the task left the queue.
+
+                    `job_id` — the id of the task row in the queue snapshot (release
+                    3.10.0, FR-40.15); REQUIRED (the fix-cycle 1 review, N-2: a
+                    caller without a queue row cannot be frozen honestly): a cycle
+                    quarantine freezes THAT row through `_quarantine_job` — attention
+                    immediately; the frozen row is not re-taken (`_pending_jobs`
+                    reads `attention_at IS NULL` only).
 
                     We read the note and decide (FR-2.2/FR-2.5 of lsb-0012, arch §3.5):
 
@@ -5311,18 +5369,34 @@ class BackgroundWorker:
             # A classifier failure does not spoil the data (FR-3.1): the note stays
             # in its current node, no markup is written, the task — pending. #39:
             # the event carries the outcome type of the summary slot's failure.
-            # Release 3.9.0 (LSBN-S-7): the breaker key is the operation.
+            # Release 3.9.0 (LSBN-S-7): the breaker key is the operation. The
+            # repair-loop route (release 3.10.0, FR-40.15; design §4.4): a cycle
+            # quarantine freezes the EXISTING reclass task row — attention
+            # IMMEDIATELY, the task waits for a human (`_pending_jobs` does not
+            # take frozen rows).
+            quarantined = exc.stop_reason in QUARANTINE_STOPS
             self._log_slot_failure(
                 NODES_JOB,
                 self._operation_slot("classify"),
                 outcome_of(exc),
                 event="node_order_failed",
-                message="nodes: reclass failed — note stays in its node, retry by back-off",
+                message=(
+                    "nodes: reclass quarantined — task frozen for attention"
+                    if quarantined
+                    else "nodes: reclass failed — note stays in its node, retry by back-off"
+                ),
                 note_id=note_id,
                 detail=str(exc),
                 source="after_merge",
                 meta=getattr(exc, "meta", None),
             )
+            if quarantined:
+                self._quarantine_job(
+                    job_id,
+                    str(exc.stop_reason),
+                    violation=exc.violation,
+                    rounds=exc.rounds,
+                )
             return False
         self._log_slot_call(
             NODES_JOB, self._operation_slot("classify"), result.meta, note_id=note_id
@@ -5369,8 +5443,11 @@ class BackgroundWorker:
                     summary, newest first; the classifier's input — `title` + `summary`
                     (arch §3.4; the full `text` is not given). The classifier call count
                     per run is limited by the `JOB_NODES_CLASSIFIER_BUDGET` budget and the
-                    shared budget's remainder. A classifier failure does not mark the note
-                    — it stays a candidate of the next run (FR-3.2).
+                    shared budget's remainder. A classifier failure does not mark the
+                    note: a repair quarantine freezes the note-carrier for attention
+                    and the sample excludes it on the next runs, a plain failure keeps
+                    it a candidate of the next run (FR-3.2; the fix-cycle 1 review,
+                    N-3).
         """
         limit = min(budget, self._settings.job_nodes_classifier_budget)
         if limit <= 0 or self._classifier is None:
@@ -5394,17 +5471,37 @@ class BackgroundWorker:
             try:
                 result = self._classifier.classify(text, known)
             except ClassificationError as exc:
-                # Release 3.9.0 (LSBN-S-7): the breaker key is the operation.
+                # Release 3.9.0 (LSBN-S-7): the breaker key is the operation. The
+                # repair-loop route (release 3.10.0, FR-40.15; design §4.4): a
+                # cycle quarantine freezes the note-carrier row of `classify` —
+                # attention IMMEDIATELY; the sample excludes the frozen note on
+                # the next runs (P-17/D-4), the batch goes on (per-item).
+                quarantined = exc.stop_reason in QUARANTINE_STOPS
                 self._log_slot_failure(
                     NODES_JOB,
                     self._operation_slot("classify"),
                     outcome_of(exc),
                     event="classify_failed",
-                    message="nodes: classify failed — note stays in default, retry later",
+                    message=(
+                        "nodes: classify quarantined — note frozen for attention"
+                        if quarantined
+                        else "nodes: classify failed — note stays in default, retry later"
+                    ),
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
                 )
+                if quarantined:
+                    # `text` — the model's input (title+summary): the fingerprint
+                    # of the PROCESSED version is the quarantine's baseline.
+                    self._quarantine_note(
+                        "classify",
+                        note_id,
+                        str(exc.stop_reason),
+                        violation=exc.violation,
+                        rounds=exc.rounds,
+                        text=text,
+                    )
                 continue  # no marker: the note is a sweep candidate again
             self._log_slot_call(
                 NODES_JOB, self._operation_slot("classify"), result.meta, note_id=note_id

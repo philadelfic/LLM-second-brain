@@ -34,7 +34,11 @@ def test_classification_carries_meta(monkeypatch) -> None:
     service = make_service(
         settings, '{"hint_path": "work", "confidence": 0.9}'
     )
-    result = service.classify("Заметка про работу.", [])
+    # The contract of 6.2 (the ruling of 26.11): the answer's node must be a
+    # member of the list — the `work` node travels in it.
+    result = service.classify(
+        "Заметка про работу.", [{"path": "work", "description": "Рабочие заметки."}]
+    )
     assert (result.hint_path, result.confidence) == ("work", 0.9)
     assert result.meta is not None
     assert result.meta.operation == "classify"
