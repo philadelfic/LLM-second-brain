@@ -77,6 +77,7 @@ from app.services.operations import (
     OPERATION_FIELD_DEFAULTS,
     OPERATION_REGISTRY,
     SPEC_FIELDS,
+    operation_think,
     resolve_operation,
 )
 from app.services.ollama_gate import ollama_slot
@@ -313,6 +314,10 @@ class SlotSpec:
             op_name, op_field = field
             if op_name == operation and op_field not in values and sources.get(op_field) == "default":  # noqa: E501
                 updates[SPEC_FIELDS[op_field]] = default
+        if operation == "structure_judge" and "think" not in values:
+            # LSBN-S-21 (3.10.0, S-19d9): the chain of the canon is
+            # restored - STRUCTURE_JUDGE_THINK -> JUDGE_THINK -> None.
+            updates["think"] = operation_think(operation, settings)
         spec = replace(base, **updates, model_source=sources["model"])
         return spec, sources
 
@@ -335,6 +340,12 @@ class SlotSpec:
             model="",
             api_key="",
             read_timeout=OPERATION_READ_TIMEOUT_SEC,
+            # LSBN-S-21 (3.10.0, S-19d9): the knob of the legacy judge
+            # slot (`JUDGE_NO_OUTPUT_LIMITS`) acts on the operation
+            # `judge` - the slot layer is gone.
+            no_output_limits=(
+                settings.judge_no_output_limits if operation == "judge" else False
+            ),
             think=None,
             model_type="generation",
             context_tokens=0,
