@@ -181,6 +181,7 @@ from app.services.jobs import (
     queue_snapshot,
     run_loop,
 )
+from app.services.jobs import next_interval  # noqa: F401  - re-export kept for the queue-contract test (tests/test_jobs.py)
 from app.services.judge import Judge, JudgeError
 from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
 from app.services.namespaces import NamespaceService
