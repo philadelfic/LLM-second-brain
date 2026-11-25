@@ -1,13 +1,13 @@
-"""Тесты джобы зачистки просроченных заметок (lsb-0004-02, этап 4).
+"""The tests of the cleanup job of the expired notes (lsb-0004-02, stage 4).
 
-Фоновый поток раз в 5 минут: SELECT note_id FROM note_expirations
-WHERE expires_at <= now(); для каждого id — полное физическое удаление
+A background thread every 5 minutes: SELECT note_id FROM note_expirations
+WHERE expires_at <= now(); for each id — a full physical deletion
 (notes + notes_chunks + notes_chunks_vec + notes_vec + notes_fts) +
-удаление строки из note_expirations. Идемпотентно и безопасно: если заметка
-уже удалена (оператором) — просто пропустить, не падать.
+the deletion of the row from note_expirations. It is idempotent and safe: if the note
+is already deleted (by the operator) — just skip it, do not fail.
 
-Проверяем process_expired_notes() (синхронное ядро петли) — как и другие
-юниты воркера (test_worker.py тестируют process_* напрямую).
+We check process_expired_notes() (the synchronous core of the loop) — as the other
+units of the worker (test_worker.py tests process_* directly).
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from app.services.worker import (
 from app.storage import chunks, vectors
 from app.storage.db import delete_note_physical, init_db, session, transaction
 
-# ISO-8601 UTC, как в БД (strftime('%Y-%m-%dT%H:%M:%SZ','now')).
+# ISO-8601 UTC, as in the DB (strftime('%Y-%m-%dT%H:%M:%SZ','now')).
 _ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -50,24 +50,24 @@ def make_worker(settings) -> BackgroundWorker:
 
 
 def _insert_note_with_ttl(settings, text: str, expires_at: str) -> int:
-    """Создать заметку с чанками/вектором и строкой в note_expirations.
+    """Create a note with the chunks/vector and a row in note_expirations.
 
-    Возвращает note_id. expires_at — абсолютный ISO-8601 UTC (прошлое для
-    просроченной, будущее для непросроченной).
+    Returns note_id. expires_at is an absolute ISO-8601 UTC (the past for
+    an expired one, the future for a non-expired one).
     """
     note_id = NoteService(settings, HashEmbedder(settings.embedding_dim)).save(
         text
     )["id"]
     with session(settings) as conn, transaction(conn):
-        # Чанки + их вектора (как сделал бы воркер после save).
+        # The chunks + their vectors (as the worker would do after a save).
         chunk_ids = chunks.replace_note_chunks(
             conn, note_id, [(text, len(text))]
         )
         for cid in chunk_ids:
             chunks.upsert_vector(conn, cid, [0.1] * settings.embedding_dim)
-        # Полный вектор заметки.
+        # The full vector of the note.
         vectors.upsert(conn, note_id, [0.2] * settings.embedding_dim, "default")
-        # Строка в очереди удаления.
+        # The row in the deletion queue.
         conn.execute(
             "INSERT INTO note_expirations (note_id, expires_at) VALUES (?, ?)",
             (note_id, expires_at),
@@ -76,14 +76,14 @@ def _insert_note_with_ttl(settings, text: str, expires_at: str) -> int:
 
 
 def _insert_plain_note(settings, text: str, namespace: str | None = None) -> int:
-    """Обычная заметка без TTL (для связей соседей); возвращает note_id."""
+    """An ordinary note without a TTL (for the links of the neighbours); returns note_id."""
     return NoteService(settings, HashEmbedder(settings.embedding_dim)).save(
         text, namespace=namespace
     )["id"]
 
 
 def _counts(settings, note_id: int) -> dict[str, int]:
-    """Число строк по заметке во всех таблицах (0 = физически удалена)."""
+    """The number of the rows per note in all the tables (0 = physically deleted)."""
     with session(settings) as conn:
         return {
             "notes": conn.execute(
@@ -114,9 +114,9 @@ def _counts(settings, note_id: int) -> dict[str, int]:
 
 class TestExpirationCleanup:
     def test_expired_note_fully_deleted(self, settings) -> None:
-        """Просроченная заметка удаляется из ВСЕХ таблиц + note_expirations."""
+        """An expired note is deleted from ALL the tables + note_expirations."""
         note_id = _insert_note_with_ttl(settings, "просроченная заметка", "2000-01-01T00:00:00Z")
-        # Санity: заметка и все индексы существуют до зачистки.
+        # Sanity: the note and all the indexes exist before the cleanup.
         assert _counts(settings, note_id) == {
             "notes": 1, "chunks": 1, "chunks_vec": 1, "vec": 1, "fts": 1,
             "expirations": 1,
@@ -129,7 +129,7 @@ class TestExpirationCleanup:
         }
 
     def test_non_expired_note_remains(self, settings) -> None:
-        """Непросроченная заметка (expires_at в будущем) остаётся нетронутой."""
+        """A non-expired note (expires_at in the future) stays untouched."""
         note_id = _insert_note_with_ttl(settings, "живая заметка", "2999-01-01T00:00:00Z")
         worker = make_worker(settings)
         assert worker.process_expired_notes() == 0
@@ -139,7 +139,7 @@ class TestExpirationCleanup:
         }
 
     def test_expired_and_live_mixed(self, settings) -> None:
-        """Смесь: удаляется только просроченная, живая остаётся."""
+        """A mix: only the expired one is deleted, the alive one stays."""
         expired = _insert_note_with_ttl(settings, "просроченная", "2000-01-01T00:00:00Z")
         live = _insert_note_with_ttl(settings, "живая", "2999-01-01T00:00:00Z")
         worker = make_worker(settings)
@@ -149,39 +149,39 @@ class TestExpirationCleanup:
         assert _counts(settings, live)["expirations"] == 1
 
     def test_expiration_row_deleted_even_if_note_gone(self, settings) -> None:
-        """Идемпотентность: заметка уже удалена (оператором) — не падаем,
-        строка из note_expirations всё равно снимается."""
+        """The idempotence: the note is already deleted (by the operator) — we do not fail,
+        the row from note_expirations is still removed."""
         note_id = _insert_note_with_ttl(settings, "удалённая оператором", "2000-01-01T00:00:00Z")
-        # Оператор физически удалил заметку, но строка в очереди осталась.
+        # The operator physically deleted the note, but the row in the queue remained.
         with session(settings) as conn, transaction(conn):
             conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
         worker = make_worker(settings)
-        assert worker.process_expired_notes() == 1  # строка снята
+        assert worker.process_expired_notes() == 1  # the row is removed
         assert _counts(settings, note_id)["expirations"] == 0
 
     def test_idempotent_second_run(self, settings) -> None:
-        """Повторный прогон после зачистки — не падает, ничего не удаляет."""
+        """A repeated run after the cleanup — it does not fail, it deletes nothing."""
         note_id = _insert_note_with_ttl(settings, "просроченная", "2000-01-01T00:00:00Z")
         worker = make_worker(settings)
         assert worker.process_expired_notes() == 1
-        assert worker.process_expired_notes() == 0  # очередь пуста
+        assert worker.process_expired_notes() == 0  # the queue is empty
         assert _counts(settings, note_id)["notes"] == 0
 
     def test_empty_queue_returns_zero(self, settings) -> None:
-        """Пустая очередь — 0, без ошибок."""
+        """An empty queue — 0, without errors."""
         worker = make_worker(settings)
         assert worker.process_expired_notes() == 0
 
     def test_physical_delete_drops_links(self, settings) -> None:
-        """no46-03: физическое удаление чистит `links` заметки с ОБЕИХ сторон
-        (note_a и note_b) в той же транзакции, не трогая связи соседей."""
+        """no46-03: a physical deletion cleans the `links` of the note from BOTH sides
+        (note_a and note_b) in the same transaction, without touching the links of the neighbours."""
         expired = _insert_note_with_ttl(
             settings, "просроченная заметка со связями", "2000-01-01T00:00:00Z"
         )
         left = _insert_plain_note(settings, "сосед слева от удаляемой")
         right = _insert_plain_note(settings, "сосед справа от удаляемой")
         with session(settings) as conn, transaction(conn):
-            # Удаляемая с обеих сторон пары: одна строка как note_a, другая как note_b.
+            # Deleted from both sides of the pair: one row as note_a, the other as note_b.
             conn.execute(
                 "INSERT INTO links (note_a, note_b, kind, score) VALUES (?,?,?,?)",
                 (expired, left, "cosine", 0.9),
@@ -190,7 +190,7 @@ class TestExpirationCleanup:
                 "INSERT INTO links (note_a, note_b, kind, score) VALUES (?,?,?,?)",
                 (right, expired, "mention", None),
             )
-            # Связь соседей между собой — физическое удаление её не касается.
+            # The link of the neighbours between themselves — a physical deletion does not touch it.
             conn.execute(
                 "INSERT INTO links (note_a, note_b, kind, score) VALUES (?,?,?,?)",
                 (left, right, "entities", 0.5),
@@ -206,29 +206,29 @@ class TestExpirationCleanup:
                 "SELECT COUNT(*) FROM links WHERE note_a = ? AND note_b = ?",
                 (left, right),
             ).fetchone()[0]
-        assert dangling == 0                # ни одной строки удалённой заметки
-        assert kept == 1                    # связь соседей не задета
+        assert dangling == 0                # not a single row of the deleted note
+        assert kept == 1                    # the link of the neighbours is not affected
         assert _counts(settings, expired)["notes"] == 0
 
     def test_interval_constant(self) -> None:
-        """Интервал фиксированный — 5 минут (решение О. 2026-09-09)."""
+        """The interval is fixed — 5 minutes (the decision of O. 2026-09-09)."""
         assert EXPIRATION_CLEANUP_INTERVAL_SEC == 5 * 60
 
 
-# --- каркас джоб (lsb-0014-02): джоба expiration на едином цикле --------------
+# --- the job harness (lsb-0014-02): the expiration job on the common loop --------------
 
 
 def test_expiration_job_is_pinned_to_fixed_schedule(settings) -> None:
-    """Джоба зачистки: расписание фиксировано — 300 с без back-off (FR-1.5).
+    """The cleanup job: the schedule is fixed — 300 s without a back-off (FR-1.5).
 
-    Описание джобы (queue=None, без сигнала, интервал 300 с) плюс состояние
-    back-off с `fixed=True`: каркасный цикл держит паузу 300 с, рост интервала
-    на пустых прогонах и на сбое итерации выключен — как было до перевода.
+    The description of the job (queue=None, no signal, the interval 300 s) plus the state
+    of the back-off with `fixed=True`: the harness loop keeps the pause of 300 s, the growth of the interval
+    on the empty runs and on a failure of the iteration is switched off — as it was before the translation.
     """
     worker = make_worker(settings)
     spec = build_expiration_job(worker, settings)
     assert (spec.name, spec.queue, spec.wait_event) == ("expiration", None, None)
-    assert spec.enabled and spec.idle_hook is None  # без очереди и без события
+    assert spec.enabled and spec.idle_hook is None  # without a queue and without an event
     assert spec.interval_sec == EXPIRATION_CLEANUP_INTERVAL_SEC == 5 * 60
     assert worker._backoff["expiration"].fixed is True
 
@@ -237,18 +237,18 @@ def test_expiration_job_is_pinned_to_fixed_schedule(settings) -> None:
 async def test_expiration_loop_keeps_fixed_300(
     settings, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    """Цикл джобы зачистки: пауза ровно 300 с, прогресс расписание не сдвигает.
+    """The loop of the cleanup job: the pause is exactly 300 s, the progress does not shift the schedule.
 
-    Прогон с удалением просроченной заметки (прогресс) и пустые прогоны —
-    пауза всегда EXPIRATION_CLEANUP_INTERVAL_SEC (back-off не растёт), событие
-    `expiration_cleanup` несёт обязательное поле `job` (FR-1.4/FR-1.5).
+    A run with the deletion of an expired note (the progress) and the empty runs —
+    the pause is always EXPIRATION_CLEANUP_INTERVAL_SEC (the back-off does not grow), the event
+    `expiration_cleanup` carries the mandatory field `job` (FR-1.4/FR-1.5).
     """
     note_id = _insert_note_with_ttl(
         settings, "просроченная заметка", "2000-01-01T00:00:00Z"
     )
     worker = make_worker(settings)
     spec = build_expiration_job(worker, settings)
-    state = worker._backoff["expiration"]  # боевое состояние джобы воркера
+    state = worker._backoff["expiration"]  # the live state of the job of the worker
     real_process = worker.process_expired_notes
     calls = 0
 
@@ -271,9 +271,9 @@ async def test_expiration_loop_keeps_fixed_300(
             run_loop(spec, lambda: calls >= 3, state), timeout=2.0
         )
     assert calls == 3
-    assert delays == [300.0, 300.0, 300.0]  # фиксированные 300 с, без роста
+    assert delays == [300.0, 300.0, 300.0]  # fixed 300 s, without a growth
     assert state.interval == float(EXPIRATION_CLEANUP_INTERVAL_SEC)
-    # Зачистка выполнена (уборка идёт), событие несёт поле job.
+    # The cleanup is done (the removal went on), the event carries the field job.
     assert _counts(settings, note_id)["notes"] == 0
     events = [
         record
@@ -284,15 +284,15 @@ async def test_expiration_loop_keeps_fixed_300(
     assert events[0].count == 1
 
 
-# --- чтение связей после физического удаления (no46-03) ----------------------
+# --- the reading of the links after a physical deletion (no46-03) ----------------------
 
 
 def test_links_read_hides_deleted(settings) -> None:
-    """no46-03: физически удалённая заметка не видна в чтении связей.
+    """no46-03: a physically deleted note is not visible in the reading of the links.
 
-    До удаления связь уровня 1 видна (заметки в разных узлах), после
-    физического удаления — строк `links` с её id нет, а выдача `related`
-    её не показывает (отсечение на чтении + уборка в той же транзакции).
+    Before the deletion the link of level 1 is visible (the notes in different nodes), after
+    the physical deletion — there are no `links` rows with its id, and the output `related`
+    does not show it (the cutoff on the reading + the removal in the same transaction).
     """
     NamespaceService(settings).create("work", "Узел для проверки чтения связей.")
     reader = _insert_plain_note(settings, "заметка-читатель связей")
@@ -310,7 +310,7 @@ def test_links_read_hides_deleted(settings) -> None:
             (reader,),
         )
     links = LinksService(settings)
-    assert [row["id"] for row in links.related(reader)] == [gone]  # связь видна
+    assert [row["id"] for row in links.related(reader)] == [gone]  # the link is visible
     with session(settings) as conn, transaction(conn):
         delete_note_physical(conn, gone)
     with session(settings) as conn:
@@ -318,4 +318,4 @@ def test_links_read_hides_deleted(settings) -> None:
             "SELECT COUNT(*) FROM links WHERE note_a = ? OR note_b = ?",
             (gone, gone),
         ).fetchone()[0] == 0
-    assert links.related(reader) == []  # удалённую не показываем
+    assert links.related(reader) == []  # we do not show the deleted one
