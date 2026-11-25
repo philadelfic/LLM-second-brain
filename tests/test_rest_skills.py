@@ -1,17 +1,17 @@
-"""Тесты REST-зеркал области навыков (lsb-0007-05, arch lsb-0007 §3.7).
+"""Tests for the REST mirrors of the skills area (lsb-0007-05, arch lsb-0007 §3.7).
 
-Операторская поверхность навыков: тот же Bearer и тот же сервисный слой, что
-у MCP, но выдачи полные — без среза белыми списками. Коды: 201 — создание,
-200 — чтение/правка/удаление, 422 — валидация формы и мягкие отказы сервиса
-(текст = дословный hint), 404 — навык не найден/удалён (soft delete). Архив
-копий версий и глобальный `instruction_template` — только REST. Реестр в
-фикстуре `client` пуст (сид skill-создателя снят conftest), поэтому первый
-созданный навык — id=1.
+Operator surface of skills: the same Bearer and the same service layer as
+in MCP, but the outputs are full — no allowlist slicing. Codes: 201 — creation,
+200 — read/edit/delete, 422 — form validation and soft service refusals
+(the text is the verbatim hint), 404 — skill not found/deleted (soft delete). The archive
+of version copies and the global `instruction_template` are REST-only. The registry in
+the `client` fixture is empty (the skill-creator seed is removed by conftest), so the first
+created skill is id=1.
 
-Антисинонимия создания проверяется на детерминированном `HashEmbedder`:
-в тестовом окружении внешний кодировщик недоступен (NFR-3), префильтр
-деградирует и пропускает создание, поэтому фикстуру сервиса точечно
-заменяем фейком (DI-эмбеддер — штатный путь сервиса).
+Creation anti-synonymy is checked on the deterministic `HashEmbedder`:
+in the test environment the external encoder is unavailable (NFR-3), the prefilter
+degrades and lets creation through, so we point-replace the service fixture
+with a fake (the DI embedder is the service's standard path).
 """
 
 from __future__ import annotations
@@ -27,11 +27,11 @@ from app.services.skills import (
 from app.storage.db import INSTRUCTION_TEMPLATE_SEED
 from fakes import HashEmbedder
 
-DIM = 64  # форма вектора антисинонимии: vec0 при создании не пишется
+DIM = 64  # shape of the anti-synonymy vector: vec0 is not written on creation
 
 
 def form(**overrides: object) -> dict:
-    """Валидная форма навыка (как в test_skills_service); overrides правят поля."""
+    """A valid skill shape (as in test_skills_service); overrides edit fields."""
     payload: dict = {
         "name": "Deploy the service",
         "description": "How to deploy this service",
@@ -58,8 +58,8 @@ class TestSkillsCrud:
     def test_create_get_404(self, client: TestClient, token: str) -> None:
         assert _create(client, token) == {"id": 1, "created": True, "version": 1}
         record = client.get("/skills/1", headers=_headers(token)).json()
-        # Полная запись + композит: секции формы, extra (нет полей — нет ключа)
-        # и глобальный instruction_template из skills_meta.
+        # Full record + composite: form sections, extra (no fields — no key)
+        # and the global instruction_template from skills_meta.
         assert record["id"] == 1 and record["name"] == "Deploy the service"
         assert record["steps"].startswith("1) build")
         assert record["text"] == "Run make deploy, then check /health."
@@ -85,13 +85,13 @@ class TestSkillsCrud:
         )
         assert empty.status_code == 422
         assert empty.json()["detail"] == "skill not saved: name is required"
-        # Ни один отказ не создал навык: валидация идёт до записи.
+        # No refusal created a skill: validation runs before writing.
         assert client.get("/skills", headers=_headers(token)).json()["total"] == 0
 
     def test_create_antiseonymy_422(
         self, client: TestClient, token: str, monkeypatch
     ) -> None:
-        """Слишком похожий навык → 422 с hint канона (записи нет), как в MCP."""
+        """A too-similar skill → 422 with the canon hint (no record), as in MCP."""
         skills = client.app.state.services.skills  # type: ignore[attr-defined]
         monkeypatch.setattr(skills, "_embedding", HashEmbedder(DIM))
         _create(client, token)
@@ -113,7 +113,7 @@ class TestSkillsCrud:
             "/skills", params={"limit": 1, "offset": 1}, headers=_headers(token)
         ).json()
         assert page["total"] == 2 and len(page["items"]) == 1
-        item = page["items"][0]  # полная запись, а не MCP-срез
+        item = page["items"][0]  # full record, not an MCP slice
         assert {"id", "name", "description", "steps", "text",
                 "instruction_template"} <= set(item)
         assert client.get(
@@ -130,7 +130,7 @@ class TestSkillsCrud:
         ).json()
         (hit,) = found["results"]
         assert hit["id"] == 1 and hit["name"] == "Deploy the service"
-        # MCP срезает warning, REST — нет (NFR-3: кодировщик недоступен → FTS-only)
+        # MCP cuts warning, REST does not (NFR-3: encoder unavailable → FTS-only)
         assert found["warning"]
         assert client.get(
             "/skills/search", params={"q": ""}, headers=_headers(token)
@@ -148,7 +148,7 @@ class TestSkillsCrud:
     def test_update_writes_history_not_legacy_archive(
         self, client: TestClient, token: str
     ) -> None:
-        """Правка пишет общую историю; legacy-архив больше не наполняется (§13.7)."""
+        """An edit writes the shared history; the legacy archive is no longer filled (§13.7)."""
         _create(client, token)
         updated = client.put(
             "/skills/1", json=form(text="Run make deploy v2."),
@@ -159,8 +159,8 @@ class TestSkillsCrud:
         assert client.get(
             "/skills/1", headers=_headers(token)
         ).json()["text"] == "Run make deploy v2."
-        # §13.7: псевдоним читает ОБЩУЮ историю и отдаёт прежнюю форму
-        # ответа — правка даёт вторую версию, обе реконструируются.
+        # §13.7: the alias reads the SHARED history and returns the previous answer
+        # shape — the edit yields a second version, both are reconstructed.
         archive = client.get(
             "/skills/1/versions", headers=_headers(token)
         ).json()
@@ -168,7 +168,7 @@ class TestSkillsCrud:
         assert [v["version"] for v in archive["versions"]] == [2, 1]
         assert archive["versions"][0]["text"] == "Run make deploy v2."
         assert archive["versions"][1]["text"] == "Run make deploy, then check /health."
-        # Архив не участвует в выдачах: листинг/поиск тел и копий не несут.
+        # The archive takes no part in outputs: listing/search carry no bodies or copies.
         assert client.get("/skills", headers=_headers(token)).json()["total"] == 1
         assert len(client.get(
             "/skills/search", params={"q": "deploy"}, headers=_headers(token)
@@ -185,7 +185,7 @@ class TestSkillsCrud:
         assert "steps limit" in bad.json()["detail"]
         assert client.get(
             "/skills/1", headers=_headers(token)
-        ).json()["text"] == "Run make deploy, then check /health."  # не тронут
+        ).json()["text"] == "Run make deploy, then check /health."  # untouched
         missing = client.put(
             "/skills/999", json=form(), headers=_headers(token)
         )
@@ -206,7 +206,7 @@ class TestSkillsCrud:
             "/skills/1/versions", headers=_headers(token)
         ).status_code == 404
         again = client.delete("/skills/1", headers=_headers(token))
-        assert again.status_code == 404  # повторное удаление — уже не найден
+        assert again.status_code == 404  # repeated delete — already not found
 
 
 class TestSkillsInstructionTemplate:
@@ -243,14 +243,14 @@ class TestSkillsInstructionTemplate:
         )
         assert empty.status_code == 422
         assert "is required" in empty.json()["detail"]
-        assert client.get(  # шаблон не изменился
+        assert client.get(  # template unchanged
             "/skills/instruction-template", headers=_headers(token)
         ).json()["instruction_template"] == INSTRUCTION_TEMPLATE_SEED
 
 
 class TestSkillsAuth:
     def test_bearer_required(self, client: TestClient) -> None:
-        """Bearer на всё, кроме /health (NFR-2)."""
+        """Bearer on everything except /health (NFR-2)."""
         calls = [
             client.get("/skills"),
             client.get("/skills/search", params={"q": "deploy"}),

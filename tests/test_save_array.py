@@ -1,12 +1,12 @@
-"""memory_save массивом (LSBN-F-23, п. 3): несколько заметок за операцию.
+"""memory_save as an array (LSBN-F-23, p. 3): several notes per operation.
 
-Ручка принимает массив `notes` ПОВЕРХ скалярного контракта: агент, чей
-текст не влезает в мягкий лимит (LSBN-S-1), сохраняет 2–3 самодостаточные
-заметки одним действием; слияние (п. 5) пишет свои части тем же путём.
-Каждая заметка валидируется ПОЭЛЕМЕНТНО — ошибка одной не топит остальные;
-ответ несёт id и title каждой.
+The handler accepts a `notes` array ON TOP of the scalar contract: an agent whose
+text does not fit the soft limit (LSBN-S-1) saves 2–3 self-contained
+notes in one action; merging (p. 5) writes its parts the same way.
+Each note is validated ELEMENT-WISE — an error in one does not sink the others;
+the answer carries each note's id and title.
 
-LLM не вызывается: save синхронен и без моделей (векторизация — фон).
+The LLM is not called: save is synchronous and model-free (vectorization is background).
 """
 
 from __future__ import annotations
@@ -22,12 +22,12 @@ from app.storage.db import init_db, session
 from app.transport.mcp import SAVE_NOTES_MAX, build_mcp, tool_descriptions
 
 
-# 3.4.1 (LSBN-T-26): тексты с числом лимита собираются функциями от
-# настроек — здесь сборка от значений тестового окружения (роль прежних
-# констант; число приходит из Settings, не литерал).
+# 3.4.1 (LSBN-T-26): texts with the limit number are assembled by functions of
+# the settings — here assembly is from test-environment values (the role of the former
+# constants; the number comes from Settings, not a literal).
 TOOL_DESCRIPTIONS = tool_descriptions(get_settings().max_note_chars)
 
-# Граница мягкого отказа в batch-save — из настроек окружения (LSBN-T-26).
+# The soft-refusal boundary in batch-save comes from the environment settings (LSBN-T-26).
 LONG_TEXT = "x" * (get_settings().max_note_chars + 1)
 
 DIM = 64
@@ -71,7 +71,7 @@ async def _call(mcp, name: str, arguments: dict) -> dict:
 class TestSaveArray:
     @pytest.mark.asyncio
     async def test_array_saves_each_and_returns_ids_titles(self, mcp) -> None:
-        """Штатный массив: каждая заметка сохранена, ответ — id+title по каждой."""
+        """Standard array: each note saved, the answer is id+title per each."""
         body = await _call(
             mcp,
             "memory_save",
@@ -94,8 +94,8 @@ class TestSaveArray:
 
     @pytest.mark.asyncio
     async def test_array_validates_each_note_separately(self, mcp) -> None:
-        """Ошибка одного элемента (нет title, текст длиннее лимита) не топит
-        остальные: ответ поэлементный — stored/hint у проблемных."""
+        """An error in one element (no title, text longer than the limit) does not sink
+        the others: the answer is element-wise — stored/hint for the problematic ones."""
         body = await _call(
             mcp,
             "memory_save",
@@ -116,7 +116,7 @@ class TestSaveArray:
 
     @pytest.mark.asyncio
     async def test_array_and_text_are_exclusive(self, mcp) -> None:
-        """Смешивать `notes` и `text` нельзя — мягкий отказ с hint."""
+        """Mixing `notes` and `text` is not allowed — soft refusal with a hint."""
         body = await _call(
             mcp,
             "memory_save",
@@ -132,8 +132,8 @@ class TestSaveArray:
 
     @pytest.mark.asyncio
     async def test_array_item_must_be_object_with_text(self, mcp) -> None:
-        """Не-объект внутри массива бракует СХЕМА вызова (ToolError); объект
-        без текста доходит до поэлементной валидации — отказ с hint."""
+        """A non-object inside the array is rejected by the call SCHEMA (ToolError); an object
+        without text reaches element-wise validation — refusal with a hint."""
         with pytest.raises(Exception, match="valid dictionary"):
             await _call(
                 mcp,
@@ -151,8 +151,8 @@ class TestSaveArray:
 
     @pytest.mark.asyncio
     async def test_array_schema_is_capped(self, mcp) -> None:
-        """Потолок массива — SAVE_NOTES_MAX (порядок ids-потолка memory_get):
-        SAVE_NOTES_MAX+1 элементов бракуются схемой вызова."""
+        """The array ceiling is SAVE_NOTES_MAX (the order of the memory_get id ceiling):
+        SAVE_NOTES_MAX+1 elements are rejected by the call schema."""
         assert SAVE_NOTES_MAX == 20
         with pytest.raises(Exception, match="notes"):
             await _call(
@@ -167,8 +167,8 @@ class TestSaveArray:
             )
 
     def test_description_carries_array_rule(self) -> None:
-        """П. 8: описание ручки несёт правило «не влезает в лимит → несколько
-        самодостаточных заметок одним вызовом через notes»."""
+        """P. 8: the handler description carries the rule "does not fit the limit → several
+        self-contained notes in one call via notes"."""
         text = TOOL_DESCRIPTIONS["memory_save"]
         assert "`notes`" in text and "SEVERAL" in text
         assert "self-contained" in text

@@ -1,9 +1,9 @@
-"""Петля areas воркера (субстрат 3.0.0): pending записи областей → вектора.
+"""The worker's areas loop (substrate 3.0.0): pending area records → vectors.
 
-Постановка 00, пул 3: pending записей skills/terms/user → `embed_texts` по
-тексту области → upsert в vec0 области → `vector_status='ok'`; отказ
-эмбеддера — записи остаются pending и событие `area_embed_failed`; своя
-петля со своим back-off в `run()`.
+Spec 00, pool 3: pending skills/terms/user records → `embed_texts` by
+the area text → upsert into the area vec0 → `vector_status='ok'`; an embedder
+refusal — records remain pending and an `area_embed_failed` event; its own
+loop with its own back-off in `run()`.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ DIM = 8
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД области без записей: сид skill-создателя (lsb-0007-04) снят."""
+    """Area DB without records: the skill-creator seed (lsb-0007-04) is removed."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
@@ -38,7 +38,7 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def fast(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """Как settings, но с PENDING_RETRY_SEC=0 — цикл без пауз."""
+    """Like settings, but with PENDING_RETRY_SEC=0 — a loop without pauses."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     monkeypatch.setenv("PENDING_RETRY_SEC", "0")
@@ -50,7 +50,7 @@ def fast(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _seed_pending_areas() -> None:
-    """По одной pending-записи в каждой области (как их пишут сервисы областей)."""
+    """One pending record in each area (as the area services write them)."""
     with session(get_settings()) as conn, transaction(conn):
         conn.execute(
             "INSERT INTO skills (name, description, steps, text) "
@@ -75,11 +75,11 @@ def _statuses() -> dict[str, str]:
         }
 
 
-# --- партии ------------------------------------------------------------------
+# --- batches ------------------------------------------------------------------
 
 
 def test_process_pending_areas_vectorizes_all_areas(settings) -> None:
-    """Петля закрывает pending на всех трёх областях и пишет их вектора."""
+    """The loop closes pending in all three areas and writes their vectors."""
     _seed_pending_areas()
     worker = BackgroundWorker(settings, HashEmbedder(DIM))
     assert worker.process_pending_areas() == 3
@@ -102,7 +102,7 @@ def test_process_pending_areas_empty_queue(settings) -> None:
 def test_process_pending_areas_failure_keeps_pending_and_logs(
     settings, caplog
 ) -> None:
-    """Отказ эмбеддера: записи остаются pending, событие area_embed_failed."""
+    """Embedder refusal: records remain pending, area_embed_failed event."""
     _seed_pending_areas()
     worker = BackgroundWorker(settings, FailingEmbedder())
     with caplog.at_level("WARNING", logger="app"):
@@ -120,7 +120,7 @@ def test_process_pending_areas_failure_keeps_pending_and_logs(
 
 
 def test_process_pending_areas_skips_trash(settings) -> None:
-    """Trash не до-векторизуется: очередь — только активные записи."""
+    """Trash is not vectorized: the queue holds active records only."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "INSERT INTO skills (name, description, steps, text, deleted_at) "
@@ -137,7 +137,7 @@ def test_process_pending_areas_skips_trash(settings) -> None:
 
 
 def test_process_pending_areas_respects_batch_size(settings, monkeypatch) -> None:
-    """Батч режется по EMBEDDING_BATCH_SIZE (как notes-очередь)."""
+    """The batch is cut by EMBEDDING_BATCH_SIZE (like the notes queue)."""
     monkeypatch.setenv("EMBEDDING_BATCH_SIZE", "1")
     get_settings.cache_clear()
     batched = get_settings()
@@ -156,7 +156,7 @@ def test_process_pending_areas_respects_batch_size(settings, monkeypatch) -> Non
 
 
 class MidFlightAreaEmbedder(HashEmbedder):
-    """Кодировщик, правящий запись области в момент кодирования (гонка update)."""
+    """An encoder that edits an area record during encoding (update race)."""
 
     def __init__(self, dim: int, settings) -> None:
         super().__init__(dim)
@@ -174,7 +174,7 @@ class MidFlightAreaEmbedder(HashEmbedder):
 
 
 def test_process_pending_areas_race_with_update(settings) -> None:
-    """Guard: запись изменилась в полёте — вектор не пишется, статус pending."""
+    """Guard: the record changed in flight — the vector is not written, status pending."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "INSERT INTO skills (name, description, steps, text) "
@@ -191,18 +191,18 @@ def test_process_pending_areas_race_with_update(settings) -> None:
         assert area_vectors.count(conn, SKILLS_AREA.vec_table) == 0
 
 
-# --- петля (asyncio) ---------------------------------------------------------
+# --- loop (asyncio) ---------------------------------------------------------
 
 
 def test_areas_interval_starts_at_configured(settings) -> None:
-    """Своя петля = свой счётчик back-off (независим от заметок)."""
+    """Its own loop = its own back-off counter (independent of notes)."""
     worker = BackgroundWorker(settings, HashEmbedder(DIM))
     assert worker.areas_interval == float(settings.pending_retry_sec)
 
 
 @pytest.mark.asyncio
 async def test_areas_loop_closes_pending_in_all_areas(fast) -> None:
-    """Петля areas в run(): pending на всех трёх областях → ok, интервал сброшен."""
+    """The areas loop in run(): pending in all three areas → ok, interval reset."""
     _seed_pending_areas()
     worker = BackgroundWorker(fast, HashEmbedder(DIM))
     task = asyncio.create_task(worker.run())
@@ -222,17 +222,17 @@ async def test_areas_loop_closes_pending_in_all_areas(fast) -> None:
 
 
 def test_seeded_creator_skill_is_vectorized(tmp_path, monkeypatch) -> None:
-    """Сид skill-создателя (lsb-0007-04) — обычная pending-запись области.
+    """The skill-creator seed (lsb-0007-04) is a regular pending area record.
 
-    Свежая БД несёт навык «Create skills» с `vector_status='pending'`; петля
-    `areas` кодирует его наравне с остальными записями (вектор по
-    `name + description`) — проверка стыка сида и субстрата.
+    A fresh DB carries the "Create skills" skill with `vector_status='pending'`; the `areas`
+    loop encodes it along with the other records (a vector over
+    `name + description`) — a check of the joint between the seed and the substrate.
     """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
-    init_db(settings)  # сид НЕ снимаем — проверяем его штатную векторизацию
+    init_db(settings)  # do NOT remove the seed — we check its regular vectorization
     worker = BackgroundWorker(settings, HashEmbedder(DIM))
     assert worker.process_pending_areas() == 1
     with session(settings) as conn:
@@ -254,7 +254,7 @@ def test_seeded_creator_skill_is_vectorized(tmp_path, monkeypatch) -> None:
 
 
 def test_area_embed_failed_event_carries_job_areas(settings, caplog) -> None:
-    """События джобы areas несут обязательное поле job (FR-1.4)."""
+    """Events of the areas job carry the mandatory job field (FR-1.4)."""
     _seed_pending_areas()
     worker = BackgroundWorker(settings, FailingEmbedder())
     with caplog.at_level("WARNING", logger="app"):
