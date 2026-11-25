@@ -91,20 +91,28 @@ def _chat_transport(contents: list[str], requests: list[dict]):
     return httpx.MockTransport(handler)
 
 
-def _seed_group(settings, count: int = THRESHOLD) -> None:
-    """Default notes with the markup `work/subo` (the trigger's input)."""
+def _seed_group(
+    settings, count: int = THRESHOLD, hint: str = "work/subo", summary: str = "СУБО"
+) -> None:
+    """Default notes with the markup `hint` (the trigger's input)."""
     with session(settings) as conn, transaction(conn):
         for i in range(count):
             conn.execute(
                 "INSERT INTO notes (text, summary, summary_status, namespace, "
                 "hint_path, confidence, classified_at) "
-                "VALUES (?, ?, 'ok', 'default', 'work/subo', 0.7, ?)",
+                "VALUES (?, ?, 'ok', 'default', ?, 0.7, ?)",
                 (
-                    f"заметка {i} про СУБО",
-                    f"суммари {i} по СУБО",
+                    f"заметка {i} про {summary}",
+                    f"суммари {i} по {summary}",
+                    hint,
                     "2026-09-03T00:00:00Z",
                 ),
             )
+
+
+def _events(caplog, name: str) -> list:
+    """The journal records of an event (`caplog`)."""
+    return [r for r in caplog.records if getattr(r, "event", None) == name]
 
 
 def _promotions(settings) -> list:
@@ -165,6 +173,26 @@ class TestDescribeRepair:
         assert description == "Заметки про СУБО 2020."
         assert len(requests) == 1
         assert service.last_attempt_ok is True
+
+    def test_a_claim_is_repaired_into_a_short_description(self, settings, journal) -> None:
+        """3 sentences → the claim (need=2, got=3) → 2 sentences → the answer."""
+        requests: list[dict] = []
+        service = DescriptionService(
+            settings,
+            _chat_transport(
+                ["Первое. Второе. Третье.", "Первое. Второе."], requests
+            ),
+        )
+        try:
+            description = service.describe(["суммари"], "subo", "work")
+        finally:
+            service.close()
+        assert description == "Первое. Второе."
+        assert len(requests) == 2
+        # the claim of round 1 carries the numbers of the violation
+        claim = requests[1]["messages"][-1]["content"]
+        assert "Описание длиннее 2 предложений: 3, максимум 2" in claim
+        assert journal.by_event("repair_result")[0]["outcome"] == "repair_ok"
 
 
 # --- structure_judge ---------------------------------------------------------
@@ -274,6 +302,97 @@ class TestTheCandidateAfterQuarantine:
         assert len(failures) == 1
         assert failures[0]["error"].violation.kind == "missing_path"
         assert promoter.last_attempt_ok is True  # the description itself was fine
+
+
+class TestAMergeTargetOutsideTheRegistry:
+    def test_a_four_level_target_is_a_refusal_not_a_run_failure(
+        self, settings, caplog
+    ) -> None:
+        """`MERGE a/b/c/d` → promotion_failed (judge), the other candidate is processed."""
+        NamespaceService(settings).create("work", "Рабочие заметки.")
+        _seed_group(settings, THRESHOLD + 5, "work/subo", "СУБО")
+        _seed_group(settings, THRESHOLD, "work/srhr", "SRHR")
+        judge = ScriptedStructureJudge(
+            verdicts=[Verdict("merge", "a/b/c/d")],
+            default=Verdict("create"),
+        )
+        promoter = PromotionService(
+            settings,
+            embedding=HashEmbedder(DIM),
+            describer=_FixedDescriber("Описание раздела про СУБО 2020."),
+            judge=judge,
+            namespaces=NamespaceService(settings),
+        )
+        report = promoter.run()  # must not raise (P-21 review I-1, NFR-3)
+        assert report == {"created": ["work/srhr"], "merged": [], "rejected": []}
+        assert len(judge.review_calls) == 2
+        assert _promotions(settings) == []
+        assert NamespaceService(settings).get("work/subo") is None
+        assert promoter.candidates() != []
+        failures = promoter.judge_failures
+        assert len(failures) == 1 and failures[0]["reason"] == "judge"
+        events = [r for r in _events(caplog, "promotion_failed")
+                  if r.reason == "judge"]
+        assert len(events) == 1
+        assert (events[0].domain, events[0].slug) == ("work", "subo")
+
+
+class TestPromotionFailedFields:
+    def test_a_describer_quarantine_carries_its_numbers(self, settings, caplog) -> None:
+        """`promotion_failed` (reason=describer): rounds, stop_reason, violation, need, got."""
+        NamespaceService(settings).create("work", "Рабочие заметки.")
+        _seed_group(settings)
+        describer = DescriptionService(
+            settings,
+            _chat_transport(["Первое. Второе. Третье."], []),
+        )
+        promoter = PromotionService(
+            settings,
+            embedding=HashEmbedder(DIM),
+            describer=describer,
+            judge=ScriptedStructureJudge(default=Verdict("create")),
+            namespaces=NamespaceService(settings),
+        )
+        try:
+            promoter.run()
+        finally:
+            describer.close()
+        events = [r for r in _events(caplog, "promotion_failed")
+                  if r.reason == "describer"]
+        assert len(events) == 1
+        record = events[0]
+        assert record.rounds == 2
+        assert record.stop_reason == "no_progress"
+        assert record.violation == "too_many_sentences"
+        assert (record.need, record.got) == (2, 3)
+        assert record.domain == "work" and record.slug == "subo"
+
+    def test_a_judge_quarantine_carries_its_numbers(self, settings, caplog) -> None:
+        """`promotion_failed` (reason=judge): rounds, stop_reason, violation, need, got."""
+        NamespaceService(settings).create("work", "Рабочие заметки.")
+        _seed_group(settings)
+        judge = StructureJudgeService(
+            settings, _chat_transport(["CREATE REJECT"], [])
+        )
+        promoter = PromotionService(
+            settings,
+            embedding=HashEmbedder(DIM),
+            describer=_FixedDescriber("Описание раздела про СУБО 2020."),
+            judge=judge,
+            namespaces=NamespaceService(settings),
+        )
+        try:
+            promoter.run()
+        finally:
+            judge.close()
+        events = [r for r in _events(caplog, "promotion_failed")
+                  if r.reason == "judge"]
+        assert len(events) == 1
+        record = events[0]
+        assert record.rounds == 2
+        assert record.stop_reason == "no_progress"
+        assert record.violation == "format"
+        assert (record.need, record.got) == (1, 2)
 
 
 class _FixedDescriber:

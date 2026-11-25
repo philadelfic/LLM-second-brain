@@ -62,7 +62,7 @@ import httpx
 
 from app.config import Settings
 from app.services.llm_client import CHECK_OK, LLMClient, LLMError, SlotSpec
-from app.services.namespaces import NamespaceService
+from app.services.namespaces import NamespaceService, NamespaceValidationError
 from app.services.operations import OPERATION_REGISTRY, operation_think
 from app.services.prompts import PromptRegistry
 from app.services.repair import (
@@ -178,7 +178,7 @@ def _run_operation_repair(
     spec = OPERATION_REGISTRY[operation]
     validator = spec.validator
     if validator is None:  # pragma: no cover - the registry always binds one
-        raise RuntimeError(f"{operation}: у операции нет валидатора")
+        raise RuntimeError(f"{operation}: the operation has no validator")
     slot = llm.spec
     return repair(
         call,
@@ -201,6 +201,16 @@ def _run_operation_repair(
     )
 
 
+def _rounds_word(rounds: int | None) -> str:
+    """The Russian plural of «раунд» (the form is unambiguous for 1/2/5)."""
+    count = rounds or 0
+    if count % 10 == 1 and count % 100 != 11:
+        return "раунд"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "раунда"
+    return "раундов"
+
+
 def _quarantine_error(
     error_class: type[DescriberError] | type[StructureJudgeError],
     operation: str,
@@ -214,7 +224,8 @@ def _quarantine_error(
     """
     violation = outcome.violations[0] if outcome.violations else None
     parts = [
-        f"{operation}: ответ не принят за {outcome.rounds} раунд(а)",
+        f"{operation}: ответ не принят за {outcome.rounds} "
+        f"{_rounds_word(outcome.rounds)}",
         f"stop_reason={outcome.stop_reason}",
         f"path={path}",
     ]
@@ -831,10 +842,13 @@ class PromotionService:
     ) -> str | None:
         """The full cycle of one candidate: created|merged|rejected|None.
 
-                    None — a describer/judge failure (transport): the candidate stays
-                    WITHOUT a verdict, a retry at the next run (NFR-3); it does not count
-                    in the summary. A returned verdict is always recorded (cooldown):
-                    merged/rejected — into promotions, created — by a registry node.
+                    None — the candidate keeps its state and retries at the next run
+                    (NFR-3): a transport failure of the describer/judge, a quarantine
+                    of the repair cycle (no description/verdict), a verdict with a
+                    target the registry does not accept, or a candidate the registry
+                    refuses to create. A returned verdict is always recorded
+                    (cooldown): merged/rejected — into promotions, created — by a
+                    registry node.
 
                     `judge_enabled` — False: the structural judge is not called
                     (its breaker is closed — release 3.9.0, LSBN-S-8); the candidate
@@ -907,23 +921,21 @@ class PromotionService:
             # records it at the breaker of the `structure_judge` operation. The
             # candidate itself stays as before (without a verdict, a retry at the
             # next run — NFR-3).
-            self._judge_failures.append(
-                {
-                    "reason": "judge",
-                    "domain": domain,
-                    "slug": slug,
-                    "path": path,
-                    "error": exc,
-                }
-            )
-            logger.warning(
-                "promotion: structure judge failed — candidate kept",
-                extra={"event": "promotion_failed", "domain": domain, "slug": slug,
-                       "reason": "judge", **_failure_fields(exc)},
-            )
+            self._judge_failed(domain, slug, path, exc)
             return None
         if verdict.action == "merge":
-            target = self._namespaces.validate_path(verdict.target or "")
+            try:
+                target = self._namespaces.validate_path(verdict.target or "")
+            except NamespaceValidationError as exc:
+                # P-21 review I-1: a target the registry does not accept (depth
+                # > 3, a segment without latin/digits, nesting under default) is
+                # the JUDGE's refusal, not a run failure. The path contract stays
+                # in ONE place (`NamespaceService.validate_path`): the verdict is
+                # reported as `promotion_failed` (reason=judge), the candidate
+                # stays without a verdict, the other candidates are processed
+                # (NFR-3).
+                self._judge_failed(domain, slug, path, StructureJudgeError(str(exc)))
+                return None
             if target == path:
                 # The judge "merged" the candidate with itself — the verdict is incorrect:
                 # we neither create the candidate nor forbid it forever (no record),
@@ -966,18 +978,56 @@ class PromotionService:
                        "description": description},
             )
             return "rejected"
-        self._create(path, description)
+        if not self._create(path, description):
+            return None
         return "created"
 
-    def _create(self, path: str, description: str) -> None:
-        """Create a provisional leaf and move the group (one UPDATE)."""
-        self._namespaces.create(path, description, status="provisional")
+    def _judge_failed(
+        self, domain: str, slug: str, path: str, error: StructureJudgeError
+    ) -> None:
+        """Record a judge failure of one candidate: the worker's breaker + the event.
+
+                    `promotion_failed` (reason=judge) is the only channel where the
+                    quarantine is visible without the exception's carrier (spec 6.5,
+                    OQ-3): the stop reason, the violation kind and its numbers travel
+                    in `_failure_fields`.
+        """
+        self._judge_failures.append(
+            {
+                "reason": "judge",
+                "domain": domain,
+                "slug": slug,
+                "path": path,
+                "error": error,
+            }
+        )
+        logging.getLogger("app").warning(
+            "promotion: structure judge failed — candidate kept",
+            extra={"event": "promotion_failed", "domain": domain, "slug": slug,
+                   "reason": "judge", **_failure_fields(error)},
+        )
+
+    def _create(self, path: str, description: str) -> bool:
+        """Create a provisional leaf and move the group (one UPDATE); False — refused."""
+        try:
+            self._namespaces.create(path, description, status="provisional")
+        except NamespaceValidationError as exc:
+            # H-5 of the P-21 review: a path/description the registry does not
+            # accept must not cancel the whole run (NFR-3); the candidate keeps
+            # its state, the signal stays in the log.
+            logging.getLogger("app").warning(
+                "promotion: candidate does not pass the registry contract — kept",
+                extra={"event": "promotion_failed", "path": path,
+                       "reason": "invalid_path", **_failure_fields(exc)},
+            )
+            return False
         moved = self._retro_move(path, path)
         logging.getLogger("app").info(
             "promotion: provisional leaf created",
             extra={"event": "node_created", "path": path, "moved": moved,
                    "status": "provisional"},
         )
+        return True
 
     def _merge(self, path: str, canonical: str) -> None:
         """Merge the candidate into the canonical node (one UPDATE + the verdict).
