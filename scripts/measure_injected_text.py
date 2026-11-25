@@ -72,9 +72,9 @@ DEFAULT_OUT_DIR = os.path.join(REPO_ROOT, "release", "3.2.0", "acceptance")
 # The application's mandatory env (app/config.py) — the values as in tests/conftest.py:
 # loopback:1 is guaranteed closed, and no network call is made.
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://127.0.0.1:1",
-    "SUMMARY_BASE_URL": "http://127.0.0.1:1",
-    "SUMMARY_MODEL": "measurement-summary-model",
+    "EMBED_BASE_URL": "http://127.0.0.1:1",
+    "SUMMARIZE_BASE_URL": "http://127.0.0.1:1",
+    "SUMMARIZE_MODEL": "measurement-summary-model",
     "JUDGE_BASE_URL": "http://127.0.0.1:1",
     "JUDGE_MODEL": "measurement-judge-model",
     "MCP_AUTH_TOKEN": "measurement-local-token",

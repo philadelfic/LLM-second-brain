@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 from fakes import FixedSummarizer, HashEmbedder, RecordingDedup
 
-from app.config import Settings, get_settings
+from app.config import ConfigError, Settings, get_settings
 from app.services.llm_client import SlotSpec
 from app.services.operations import (
     CONTRACTS,
@@ -293,3 +293,55 @@ def test_the_worker_breakers_are_keyed_by_the_operation(
     get_settings.cache_clear()
     assert worker._breakers["title"]._open_after == operation.slot_pause_after
     get_settings.cache_clear()
+
+
+# --- the contour on the operation names (release 3.10.0, LSBN-S-21) ----------
+
+
+def test_the_malformed_operation_address_is_fatal(monkeypatch) -> None:
+    """The http(s) check follows the operations: the addresses that are set.
+
+    The env of the contour is the env of the OPERATION — the address of an
+    operation is checked like any other address of the settings.
+    """
+    with pytest.raises(ConfigError, match="summarize_base_url"):
+        load(monkeypatch, SUMMARIZE_BASE_URL="127.0.0.1:1")
+
+
+def test_the_judge_values_are_required(monkeypatch) -> None:
+    """`JUDGE_MODEL` / `JUDGE_BASE_URL` обязательны в каждом контуре.
+
+    `JUDGE_*` is the env of the operation `judge`: a contour that forgot the
+    values would come up with a silently dead dedup judge.
+    """
+    with pytest.raises(ConfigError):
+        load(monkeypatch, JUDGE_MODEL="")
+    with pytest.raises(ConfigError):
+        load(monkeypatch, JUDGE_BASE_URL="")
+
+
+def test_the_decision_address_is_checked_when_the_slot_is_on(monkeypatch) -> None:
+    """The address of the reserve decision slot: its own check.
+
+    The mode-independent list of the addresses must not cover it: the check
+    fires when the operator turns the slot on.
+    """
+    with pytest.raises(ConfigError, match="decision_base_url"):
+        load(
+            monkeypatch,
+            DECISION_ENABLED="true",
+            DECISION_BASE_URL="localhost:11434",
+            DECISION_MODEL="decision-model",
+        )
+
+
+def test_an_unset_operation_model_has_the_source_default(monkeypatch) -> None:
+    """Every operation of the registry: an unset model -> `source=default`.
+
+    An empty value is "not set" (the rule of the config validator): the
+    source of an unset model must be `default`, not `op` (an empty model with
+    the source `op` is a lie).
+    """
+    settings = load(monkeypatch)
+    _values, sources = resolve_operation("summarize", settings)
+    assert sources["model"] == "default"

@@ -31,11 +31,10 @@
 #
 #   The target is an OPERATION name of the registry (`summarize`, `title`,
 #   `merge`, `split`, `classify`, `describe`, `judge`, `structure_judge`,
-#   `embed`, `decision`) or `all`. The legacy slot-group names (`embedding`,
-#   `summary`, `judge`, `decision`) are accepted too — the `legacy` mode lives
-#   until the acceptance — with a hint about the operation name. The gate acts
-#   on the CHANNEL of the operation (the proxy container of its slot group):
-#   the operation names of the summary group share one channel, as before.
+#   `embed`, `decision`) or `all`. The gate addresses the OPERATION: EVERY
+#   operation has its OWN proxy container of the contour, so muting one
+#   operation never closes the channel of a neighbour (release 3.10.0,
+#   LSBN-S-21 — the slot groups are gone, the gate addresses operations).
 #   Without an action the STATE is shown (`status` — read-only, nothing is
 #   changed): `scripts/slot_gate.sh summarize`.
 #
@@ -59,16 +58,17 @@
 #                    unavailable" for the job loop); pause — `docker pause`, where a
 #                    request instead hangs until the slot read timeout, so this
 #                    fallback needs a longer acceptance window
-#   SLOT_GATE_PROXY_EMBED_CONTAINER  (docker only) proxy container of the embedding
-#                    slot (default: lsb-test-model-proxy-embed)
-#   SLOT_GATE_PROXY_SUMMARY_CONTAINER (docker only) proxy container of the summary
-#                    slot (default: lsb-test-model-proxy-summary)
-#   SLOT_GATE_PROXY_JUDGE_CONTAINER  (docker only) proxy container of the judge
-#                    slot (default: lsb-test-model-proxy-judge): every slot has
-#                    its OWN proxy container, so muting one slot never closes
-#                    the channel of another one
+#   SLOT_GATE_PROXY_PREFIX  (docker only) the prefix of the proxy container of
+#                    an operation (default: lsb-test-model-proxy-)
+#   SLOT_GATE_PROXY_<OPERATION>_CONTAINER  (docker only) the proxy container of
+#                    that operation — e.g. SLOT_GATE_PROXY_SUMMARIZE_CONTAINER
+#                    (default: lsb-test-model-proxy-summarize). EVERY operation
+#                    has its OWN proxy container, so muting one operation never
+#                    closes the channel of a neighbour. The decision channel is
+#                    not an operation of the registry: it has its own knob and
+#                    its own name (see below).
 #   SLOT_GATE_PROXY_DEC_CONTAINER    (docker only) proxy container of the DECISION
-#                    slot (default: lsb-test-model-proxy-dec). Ветвь `judge`
+#                    operation (default: lsb-test-model-proxy-dec). Ветвь `judge`
 #                    сценария 2 глушит его вместе с судьёй: решение по паре
 #                    «судья дедупа» может принять decision-слот (LSBN-F-12), и
 #                    тогда одно лишь глушение генеративного судьи ничего не
@@ -76,28 +76,16 @@
 #                    С перерезанным каналом decision продукт по контракту уходит
 #                    на генеративный путь (`decision_fallback
 #                    reason=unavailable`) и упирается в выключенного судью.
-#   SLOT_GATE_ENV    (iptables only) env file with the slot addresses
+#   SLOT_GATE_ENV    (iptables only) env file with the addresses of the operations
 #                    (default: ./.env.test, i.e. beside the contour working copy —
 #                    run the script from there)
 #   SLOT_GATE_CONTAINER  (iptables only) container whose egress is blocked
 #                    (default: lsb-test)
-#   EMBEDDING_BASE_URL / SUMMARY_BASE_URL / JUDGE_BASE_URL  (iptables only)
-#                    slot addresses, e.g. http://host:port; the environment wins
-#                    over the env file. The env of an OPERATION
-#                    (`SUMMARIZE_BASE_URL`, `TITLE_BASE_URL`, `MERGE_BASE_URL`,
-#                    `EMBED_BASE_URL`, ...) is read FIRST — the `operation` mode
-#                    does not read the slot-group env at all.
-#   SLOT_MODEL   the mode of the slot layer of the CONTOUR (`legacy`|`operation`):
-#                    `legacy` — the address of a slot is the env of its GROUP
-#                    (`SUMMARY_BASE_URL`), the env of the operation is read
-#                    first (the chain of that mode: "operation -> group");
-#                    `operation` — the address of a slot is the env of its
-#                    OPERATION (`SUMMARIZE_BASE_URL`); the env of the group
-#                    does not act there, and a leftover group value must not
-#                    send the gate to an address the contour does not use.
-#                    The flag is read from the environment, then from the env
-#                    file, then from the running container; a contour that says
-#                    nothing — the `legacy` default (the historical behaviour).
+#   <OPERATION>_BASE_URL  (iptables only) the address of the operation, e.g.
+#                    SUMMARIZE_BASE_URL=http://host:port; the environment wins
+#                    over the env file. The address of an operation is read
+#                    from the env of THAT operation and of no other (release
+#                    3.10.0: the slot groups are gone).
 #   SLOT_GATE_IPTABLES  (iptables only) iptables binary (default: iptables) — a stub
 #                    may be used to rehearse the logic without touching a real
 #                    firewall
@@ -113,11 +101,9 @@ BACKEND="${SLOT_GATE_MODE:-docker}"
 # ожидания. pause — приостановка (запасной путь, соединение висит до таймаута).
 ACTION="${SLOT_GATE_ACTION:-stop}"
 
-# docker-режим: имена прокси-контейнеров слотов (адресов и токенов в файле нет).
-PROXY_EMBED_CONTAINER="${SLOT_GATE_PROXY_EMBED_CONTAINER:-lsb-test-model-proxy-embed}"
-PROXY_SUMMARY_CONTAINER="${SLOT_GATE_PROXY_SUMMARY_CONTAINER:-lsb-test-model-proxy-summary}"
-PROXY_JUDGE_CONTAINER="${SLOT_GATE_PROXY_JUDGE_CONTAINER:-lsb-test-model-proxy-judge}"
-PROXY_DEC_CONTAINER="${SLOT_GATE_PROXY_DEC_CONTAINER:-lsb-test-model-proxy-dec}"
+# docker-режим: имя прокси-контейнера операции (адресов и токенов в файле нет).
+# У КАЖДОЙ операции свой прокси — глушение одной операции не задевает соседнюю.
+PROXY_CONTAINER_PREFIX="${SLOT_GATE_PROXY_PREFIX:-lsb-test-model-proxy-}"
 
 # iptables-режим (запасной путь): адреса берутся только из окружения/env-файла.
 CHAIN="DOCKER-USER"
@@ -125,83 +111,17 @@ ENV_FILE="${SLOT_GATE_ENV:-./.env.test}"
 CONTAINER="${SLOT_GATE_CONTAINER:-lsb-test}"
 IPTABLES_BIN="${SLOT_GATE_IPTABLES:-iptables}"
 
-SLOT_ORDER=(embedding summary judge decision)
-declare -A SLOT_KEY=(
-    [embedding]=EMBEDDING_BASE_URL
-    [summary]=SUMMARY_BASE_URL
-    [judge]=JUDGE_BASE_URL
-    [decision]=DECISION_BASE_URL
-)
+# The OPERATIONS of the registry — every one of them is a target of the gate.
+OPERATIONS=(summarize title merge split classify describe judge structure_judge embed)
+# `decision` has its own channel (the reserve slot of the pair verdicts) — it is
+# NOT in `all`: the switch "the models are unavailable" does not touch it.
+ALL_OPERATIONS=("${OPERATIONS[@]}" decision)
 
-# The mode of the slot layer of the CONTOUR (`SLOT_MODEL`). It is read ONCE —
-# the gate addresses what the contour really uses: the env of the operation in
-# the `operation` mode, the env of the slot group in the `legacy` mode.
-CONTOUR_MODE=""
-
-# The OPERATIONS of a legacy slot group: in the `operation` mode the name of
-# the group means ALL the operations of the group (they share one channel, as
-# the slots did).
-group_operations() {
-    case "$1" in
-        summary)   printf 'SUMMARIZE TITLE MERGE SPLIT CLASSIFY DESCRIBE\n' ;;
-        judge)     printf 'JUDGE STRUCTURE_JUDGE\n' ;;
-        embedding) printf 'EMBED\n' ;;
-        decision)  printf 'DECISION\n' ;;
-    esac
-}
-
-# The legacy slot-group names: accepted (the `legacy` mode lives until the
-# acceptance), with a hint about the operation name that replaced them.
-legacy_hint() {
-    case "$1" in
-        embedding)
-            echo "note: 'embedding' is the legacy slot-group name — the operation name is 'embed' (the same channel)" >&2 ;;
-        summary)
-            echo "note: 'summary' is the legacy slot-group name — the operation names are 'summarize', 'title', 'merge', 'split', 'classify', 'describe' (the same channel)" >&2 ;;
-    esac
-}
-
-# The group (the channel) of a target: an operation name or a legacy group name.
-# The gate acts on the CHANNEL (the proxy container of the slot group), so an
-# operation name is resolved to its group: the operations of one group share
-# the channel (as the slots did).
-group_of() {
-    case "$1" in
-        summarize|title|merge|split|classify|describe) printf 'summary' ;;
-        judge|structure_judge)                      printf 'judge' ;;
-        embed)                                      printf 'embedding' ;;
-        decision)                                   printf 'decision' ;;
-        embedding|summary)                          printf '%s' "$1" ;;
-    esac
-}
-
-# The env keys of a target (the iptables backend) — the env that ACTS in the
-# mode of the contour:
-#   `legacy`    — the env of the operation first, then the env of the slot
-#                 group (the chain of that mode: "operation -> group");
-#   `operation` — the env of the operation ONLY: the env of the group does not
-#                 act there, and a leftover group value must not send the gate
-#                 to an address the contour does not use. A group name means
-#                 all the operations of the group (one channel, as the slots).
+# The env keys of a target (the iptables backend): the env of the OPERATION and
+# of no other (release 3.10.0: the slot groups are gone — the address of an
+# operation is the env of that operation).
 env_keys_for() {
-    local name="$1" group op
-    case "$name" in
-        summarize|title|merge|split|classify|describe|judge|structure_judge|embed|decision)
-            printf '%s_BASE_URL\n' "${name^^}"
-            if [[ "$CONTOUR_MODE" != "operation" ]]; then
-                group="$(group_of "$name")"
-                printf '%s\n' "${SLOT_KEY[$group]}"
-            fi ;;
-        *)
-            if [[ "$CONTOUR_MODE" == "operation" ]]; then
-                for op in $(group_operations "$name"); do
-                    printf '%s_BASE_URL\n' "$op"
-                done
-            else
-                group="$(group_of "$name")"
-                printf '%s\n' "${SLOT_KEY[$group]:-}"
-            fi ;;
-    esac
+    printf '%s_BASE_URL\n' "${1^^}"
 }
 
 # Шапка-usage — сам этот файл (заголовочный комментарий до первой строки кода).
@@ -225,7 +145,7 @@ for arg in "$@"; do
                 exit 2
             fi
             MODE="$arg" ;;
-        all|embedding|summary|judge|decision|summarize|title|merge|split|classify|describe|structure_judge|embed)
+        all|summarize|title|merge|split|classify|describe|judge|structure_judge|embed|decision)
             TARGET="$arg" ;;
         -*)
             echo "ERROR: unknown option: $arg" >&2
@@ -243,9 +163,13 @@ if [[ -z "$MODE" ]]; then
     MODE="status"
     echo "note: no action given — the state is shown (status, read-only); use 'off'/'on' to change it" >&2
 fi
-# The legacy slot-group names are accepted with a hint about the operation name.
+# The target is an operation of the registry (or `all`).
 case "$TARGET" in
-    embedding|summary) legacy_hint "$TARGET" ;;
+    all|summarize|title|merge|split|classify|describe|judge|structure_judge|embed|decision) ;;
+    *)
+        echo "ERROR: unknown operation: '$TARGET' (${OPERATIONS[*]} decision|all)" >&2
+        usage >&2
+        exit 2 ;;
 esac
 
 # Режим строго из списка: неизвестное значение — ошибка запуска, а не тихий
@@ -268,25 +192,23 @@ case "$ACTION" in
         exit 2 ;;
 esac
 
-# `all` — три СЛОТА МОДЕЛЕЙ (embedding/summary/judge): `decision` в него не входит
-# нарочно — выключатель «модели недоступны» его не трогает (у decision свой
-# маршрут решения и свой прокси, и не на всяком контуре он есть), а ветвь `judge`
-# зовёт его по имени явно.
+# `all` — ВСЕ операции моделей (по одной на операцию): `decision` в него не
+# входит нарочно — выключатель «модели недоступны» его не трогает (у decision
+# свой маршрут решения и свой прокси, и не на всяком контуре он есть), а ветвь
+# `judge` зовёт его по имени явно.
 #
 # The target is the name of an OPERATION (`summarize`, `title`, ..., `embed`,
-# `decision`): the gate works with the CHANNEL (the proxy container of the
-# slot group), so the name of an operation is resolved to its group - the
-# operations of one group share the channel (as the slots did).
-WANTED=(embedding summary judge)
+# `decision`): the gate addresses the OPERATION — its own proxy container.
+WANTED=("${OPERATIONS[@]}")
 if [[ "$TARGET" != "all" ]]; then
-    WANTED=("$(group_of "$TARGET")")
+    WANTED=("$TARGET")
 elif [[ "$MODE" == "status" && "$BACKEND" == "docker" ]]; then
-    # `status` обещает состояние ВСЕХ каналов слота — в том числе decision (иначе
+    # `status` обещает состояние ВСЕХ каналов — в том числе decision (иначе
     # выключенный канал решения не виден оператору). `off|on all` его по-прежнему
-    # не трогает: выключатель «модели недоступны» — про три слота моделей.
+    # не трогает: выключатель «модели недоступны» — про операции моделей.
     # В iptables-режиме decision не добавляем: там нужен DECISION_BASE_URL из
     # env-файла, и его отсутствие уронило бы `status`.
-    WANTED+=(decision)
+    WANTED=("${ALL_OPERATIONS[@]}")
 fi
 
 # --- адреса слотов (iptables-режим) ------------------------------------------
@@ -317,26 +239,6 @@ env_value() {
     fi
     [[ -n "$value" ]] || return 1
     printf '%s' "$value"
-}
-
-# The mode of the slot layer of the CONTOUR (`SLOT_MODEL`). The sources, in
-# order: the explicit SLOT_MODEL of the environment, the SLOT_MODEL of the
-# contour's env file, the flag of the running container; a contour that says
-# nothing — the `legacy` default (the historical behaviour).
-contour_slot_model() {
-    local value=""
-    if [[ -n "${SLOT_MODEL:-}" ]]; then
-        value="$SLOT_MODEL"
-    else
-        value="$(env_value SLOT_MODEL || true)"
-        if [[ -z "$value" ]]; then
-            value="$(docker exec "$CONTAINER" printenv SLOT_MODEL 2>/dev/null || true)"
-        fi
-    fi
-    case "$value" in
-        legacy|operation) printf '%s' "$value" ;;
-        *)                printf '%s' "legacy" ;;
-    esac
 }
 
 # URL слота → «host port». Порт обязателен (правило адресует порт).
@@ -383,17 +285,28 @@ ipt_text() {
 # Бэкенд по умолчанию: выключение прокси-контейнеров слотов (docker stop/start)
 # =============================================================================
 
-# Контейнер-прокси слота: у КАЖДОГО слота свой прокси, поэтому глушение одного
-# слота не задевает соседний. summary и judge могут смотреть на одну и ту же
-# модель (в тест-контуре обе живут на .112), но идут через разные контейнеры.
-proxy_for_slot() {
-    case "$1" in
-        embedding) printf '%s' "$PROXY_EMBED_CONTAINER" ;;
-        summary)   printf '%s' "$PROXY_SUMMARY_CONTAINER" ;;
-        judge)     printf '%s' "$PROXY_JUDGE_CONTAINER" ;;
-        decision)  printf '%s' "$PROXY_DEC_CONTAINER" ;;
-        *)         return 1 ;;
-    esac
+# Контейнер-прокси операции: у КАЖДОЙ операции свой прокси, поэтому глушение
+# одной операции не задевает соседнюю (в тест-контуре операции смотрят на одну
+# и ту же модель, но идут через разные контейнеры).
+proxy_for_operation() {
+    local op="$1" key
+    # The decision channel is NOT an operation of the registry: it has its own
+    # knob and its own name in the contour (`...-dec`) — the generic
+    # `<OPERATION>` knob names the operations of the registry only.
+    if [[ "$op" == "decision" ]]; then
+        if [[ -n "${SLOT_GATE_PROXY_DEC_CONTAINER:-}" ]]; then
+            printf '%s' "${SLOT_GATE_PROXY_DEC_CONTAINER}"
+        else
+            printf '%s%s' "$PROXY_CONTAINER_PREFIX" "dec"
+        fi
+        return 0
+    fi
+    key="SLOT_GATE_PROXY_$(printf '%s' "$op" | tr '[:lower:]' '[:upper:]')_CONTAINER"
+    if [[ -n "${!key:-}" ]]; then
+        printf '%s' "${!key}"
+    else
+        printf '%s%s' "$PROXY_CONTAINER_PREFIX" "$op"
+    fi
 }
 
 # Выключающая и включающая подкоманда docker для выбранного действия — единая
@@ -486,7 +399,7 @@ gate_docker() {
     local -A seen=()
 
     for slot in "${WANTED[@]}"; do
-        name="$(proxy_for_slot "$slot")"
+        name="$(proxy_for_operation "$slot")"
         pairs+=("$slot $name")
         if [[ -z "${seen[$name]:-}" ]]; then
             seen[$name]=1
@@ -537,11 +450,11 @@ gate_docker() {
             read -r slot name <<<"$entry"
             state="$(docker_state "$name")"
             case "$state" in
-                running) printf '[on]      %-9s container=%s state=running\n' "$slot" "$name" ;;
+                running) printf '[on]      %-15s container=%s state=running\n' "$slot" "$name" ;;
                 paused|exited|created)
-                         printf '[off]     %-9s container=%s state=%s\n' "$slot" "$name" "$state" ;;
-                missing) printf '[missing] %-9s container=%s state=missing\n' "$slot" "$name" ;;
-                *)       printf '[off]     %-9s container=%s state=%s\n' "$slot" "$name" "$state" ;;
+                         printf '[off]     %-15s container=%s state=%s\n' "$slot" "$name" "$state" ;;
+                missing) printf '[missing] %-15s container=%s state=missing\n' "$slot" "$name" ;;
+                *)       printf '[off]     %-15s container=%s state=%s\n' "$slot" "$name" "$state" ;;
             esac
         done
         exit 0
@@ -582,7 +495,7 @@ gate_docker() {
     # Печатаем, что именно поняли: слот → контейнер и его текущее состояние.
     for entry in "${pairs[@]}"; do
         read -r slot name <<<"$entry"
-        printf 'slot %s: container %s (state: %s)\n' "$slot" "$name" "$(docker_state "$name")"
+        printf 'operation %s: container %s (state: %s)\n' "$slot" "$name" "$(docker_state "$name")"
     done
 
     # Откат: при сбое посередине отменяем ровно свои изменения обратной
@@ -635,10 +548,8 @@ gate_docker() {
 }
 
 # The addresses of a target (the iptables backend): the lines "<key> <url>".
-# The `legacy` mode: the FIRST address that resolves wins (the chain of that
-# mode: the env of the operation, then the env of the group). The `operation`
-# mode: EVERY env of the target that resolves is a channel of its own — all of
-# them are cut (the operations of a group share the channel).
+# The address of an operation is the env of THAT operation (release 3.10.0: the
+# slot groups are gone — there is no group address any more).
 resolve_addresses() {
     local name="$1" candidate value
     while IFS= read -r candidate; do
@@ -646,9 +557,6 @@ resolve_addresses() {
         value="$(env_value "$candidate" || true)"
         [[ -n "$value" ]] || continue
         printf '%s %s\n' "$candidate" "$value"
-        if [[ "$CONTOUR_MODE" != "operation" ]]; then
-            break
-        fi
     done < <(env_keys_for "$name")
 }
 
@@ -669,14 +577,9 @@ gate_iptables() {
     local running="" ip_out="" ipt_err="" _slot=""
     local -a RULE=()
 
-    # The mode of the slot layer of the contour — it decides which env the
-    # addresses are read from (the operation or the slot group).
-    CONTOUR_MODE="$(contour_slot_model)"
-
     for slot in "${WANTED[@]}"; do
         # The name of the target: a single target - the name of the operation
-        # (its env matters more than the env of the group), `all` - the name of
-        # the slot group.
+        # (the env of THAT operation), `all` - every operation of the registry.
         target_name="$slot"
         [[ "$TARGET" != "all" ]] && target_name="$TARGET"
         found=0
@@ -684,14 +587,20 @@ gate_iptables() {
             [[ -n "$key" && -n "$url" ]] || continue
             found=1
             if ! parsed="$(parse_url "$url" 2>&1)"; then
-                errors+=("the $slot slot address is unusable ($key): $parsed")
+                errors+=("the address of the '$slot' operation is unusable ($key): $parsed")
                 continue
             fi
             read -r host port <<<"$parsed"
             slots+=("$slot $host $port")
         done < <(resolve_addresses "$target_name")
         if [[ "$found" -eq 0 ]]; then
-            errors+=("the $slot slot address is not found: export one of ($(env_keys_for "$target_name" | tr '\n' ' '))or put it into $ENV_FILE")
+            if [[ "$TARGET" == "all" ]]; then
+                # `all` — an operation whose address is not configured is not an
+                # error: the contour may not use every operation.
+                notes+=("the address of the '$slot' operation is not configured — it is skipped")
+            else
+                errors+=("the address of the '$slot' operation is not found: export $(env_keys_for "$target_name" | tr '\n' ' ')or put it into $ENV_FILE")
+            fi
         fi
     done
 
@@ -765,11 +674,11 @@ gate_iptables() {
     # Печатаем, что именно поняли: слоты, IP и уникальные правила.
     for entry in "${slots[@]}"; do
         read -r slot host port <<<"$entry"
-        echo "slot $slot: ${host}:${port}"
+        echo "operation $slot: ${host}:${port}"
     done
     echo "container $CONTAINER: ${container_ips[*]}"
 
-    # Уникальные цели: summary и judge часто сидят на одном адресе — правило одно.
+    # Уникальные цели: две операции часто сидят на одном адресе — правило одно.
     for entry in "${slots[@]}"; do
         read -r _slot host port <<<"$entry"
         for ip in "${container_ips[@]}"; do

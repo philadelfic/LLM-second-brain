@@ -7,25 +7,21 @@
 # an empty token or unreachable LLM slots fail the startup checks.
 # Data directory: mkdir -p data.
 #
-# Phase 11 (v2.1): three LLM slots (embedding / summary / judge) are
-# configured independently — provider, API base URL, model and (optional)
-# API key per slot. Provider: ollama (native API, default) | openai
+# Release 3.10.0 (LSBN-S-21): every OPERATION is configured independently —
+# provider, API base URL, model and (optional) API key per operation
+# (`<OP>_*`). Provider: ollama (native API, default) | openai
 # (OpenAI-compatible, Bearer).
 #
-# IMPORTANT: changing EMBEDDING_PROVIDER / EMBEDDING_MODEL / EMBEDDING_DIM
+# IMPORTANT: changing EMBED_PROVIDER / EMBED_MODEL / EMBEDDING_DIM
 # triggers a FULL automatic reindex at startup: both vector indexes are
 # rebuilt, ALL notes (including trash) go back to pending and the background
 # worker re-encodes them. Search/dedup thresholds are calibrated for
 # qwen3-embedding:8b — recalibrate after switching the embedding model.
 #
-# Release 3.9.0 (LSBN-S-16) — the env NAMES of the operations. Every operation
-# has its own flat env `<OP>_*` (SUMMARIZE_*, TITLE_*, MERGE_*, SPLIT_*,
-# CLASSIFY_*, DESCRIBE_*, JUDGE_*, STRUCTURE_JUDGE_*, EMBED_*). The per-operation
-# block below repeats the values of the slot blocks: the OLD group names
-# (SUMMARY_*, EMBEDDING_*) are still in force in the `legacy` mode (the mode of
-# the contour) and are removed in 3.10.0; in the `operation` mode the slot layer
-# is out of the chain, so the old names do NOT act and the startup warns about
-# them (a warning, not a failure). Keep the two blocks equal until 3.10.0.
+# Release 3.10.0 (LSBN-S-21) — ONE mode: every operation has its own flat env
+# `<OP>_*` (SUMMARIZE_*, TITLE_*, MERGE_*, SPLIT_*, CLASSIFY_*, DESCRIBE_*,
+# JUDGE_*, STRUCTURE_JUDGE_*, EMBED_*, DECISION_*). The env names of the old
+# slot GROUPS (SUMMARY_*, EMBEDDING_*) are gone: they are not read any more.
 
 services:
   second-brain:
@@ -38,29 +34,13 @@ services:
     environment:
       # --- required ---
       MCP_AUTH_TOKEN: "CHANGE_ME"                  # Bearer token for all endpoints except /health; keep the production value in gitignored docker-compose.override.yml
-      # --- the mode switch of release 3.9.0: legacy = the old slot layer (the
-      #     contour's mode), operation = the operation layer (the `<OP>_*` names
-      #     below; the old group names do not act there). The contour stays in
-      #     legacy until the acceptance of the release. ---
-      SLOT_MODEL: "legacy"
-      # --- embedding slot (vectorization) ---
-      EMBEDDING_PROVIDER: "ollama"                 # ollama (default) | openai
-      EMBEDDING_BASE_URL: "http://localhost:11434"  # ollama: /api/embed; openai: /v1/embeddings
-      EMBEDDING_API_KEY: "CHANGE_ME"               # optional; required for the openai provider (otherwise 401/403 hint on call)
-      EMBEDDING_MODEL: "qwen3-embedding:8b"  # change → automatic DB reindex at startup
-      EMBEDDING_DIM: "4096"                  # dimension; fixed in DB (meta), change → reindex
-      # --- embed operation (3.9.0): the new names of the operation layer ---
-      EMBED_PROVIDER: "ollama"                  # the same values as the slot block (keep them equal until 3.10.0)
-      EMBED_BASE_URL: "http://localhost:11434"
-      EMBED_API_KEY: "CHANGE_ME"                # the key is NOT inherited from the slot: repeat it per operation
-      EMBED_MODEL: "qwen3-embedding:8b"         # the same model as the slot (a change → the same reindex)
-      # --- summary slot (summarization + merge + classification + node description) ---
-      SUMMARY_PROVIDER: "ollama"                 # ollama (default) | openai
-      SUMMARY_BASE_URL: "http://localhost:11434"  # ollama: /api/chat; openai: /v1/chat/completions
-      SUMMARY_API_KEY: "CHANGE_ME"               # optional; required for the openai provider
-      SUMMARY_MODEL: "ornith:35b"                # summarization model
-      SUMMARY_MODEL_TYPE: "generation"   # reasoning | generation; declare reasoning to get the budget and thinking guards
-      # --- judge slot (dedup judge + structure judge) ---
+      # --- the embed operation (vectorization) ---
+      EMBED_PROVIDER: "ollama"                  # ollama (default) | openai
+      EMBED_BASE_URL: "http://localhost:11434"  # ollama: /api/embed; openai: /v1/embeddings
+      EMBED_API_KEY: "CHANGE_ME"               # optional; required for the openai provider (otherwise 401/403 hint on call)
+      EMBED_MODEL: "qwen3-embedding:8b"         # change → automatic DB reindex at startup
+      EMBEDDING_DIM: "4096"                     # dimension; fixed in DB (meta), change → reindex
+      # --- the judge operation (dedup judge) ---
       JUDGE_PROVIDER: "ollama"                 # ollama (default) | openai
       JUDGE_BASE_URL: "http://localhost:11434"  # ollama: /api/chat; openai: /v1/chat/completions
       JUDGE_API_KEY: "CHANGE_ME"               # optional; required for the openai provider
@@ -81,11 +61,10 @@ services:
       # держать слот дольше, чем цикл джобы готов ждать).
       JUDGE_TIMEOUT_SEC: "900"
       JUDGE_CONTEXT_TOKENS: "0"        # 0 = неизвестен; с явным JUDGE_NUM_PREDICT не используется
-      # --- the operations of the summary group (3.9.0): the new names ---
-      # The six operations of the summary slot (summarize, title, merge, split,
-      # classify, describe) have their own env; the values repeat the slot
-      # block above (the old names keep working in the `legacy` mode and are
-      # removed in 3.10.0). The API key is NOT inherited from the slot.
+      # --- the generation operations (summarize, title, merge, split,
+      #      classify, describe) ---
+      # Every operation has its OWN env; there is no group env any more (the
+      # groups are gone in 3.10.0). The API key is NOT inherited.
       SUMMARIZE_PROVIDER: "ollama"
       SUMMARIZE_BASE_URL: "http://localhost:11434"
       SUMMARIZE_API_KEY: "CHANGE_ME"
@@ -102,8 +81,7 @@ services:
       TITLE_THINK: "true"
       TITLE_NUM_PREDICT: "0"
       TITLE_TIMEOUT_SEC: "750"
-      # MERGE_* — the merge budget is MERGE_NUM_PREDICT (below, the old block);
-      # the rest of the merge env repeats the slot values.
+      # MERGE_* — the merge budget is MERGE_NUM_PREDICT.
       MERGE_PROVIDER: "ollama"
       MERGE_BASE_URL: "http://localhost:11434"
       MERGE_API_KEY: "CHANGE_ME"
@@ -135,9 +113,8 @@ services:
       DESCRIBE_MODEL: "ornith:35b"
       DESCRIBE_MODEL_TYPE: "generation"
       DESCRIBE_TIMEOUT_SEC: "750"
-      # structure_judge (3.9.0): the structure judge of the judge group; the
-      # values repeat the judge block above (in the `legacy` mode the structure
-      # judge inherits them from the judge slot).
+      # structure_judge: the structure judge — its own env (the values repeat
+      # the judge operation above).
       STRUCTURE_JUDGE_PROVIDER: "ollama"
       STRUCTURE_JUDGE_BASE_URL: "http://localhost:11434"
       STRUCTURE_JUDGE_API_KEY: "CHANGE_ME"
@@ -222,11 +199,7 @@ services:
       # --- summarization (mode "B") ---
       MAX_SUMMARY_CHARS: "150"               # summary length limit: model summary + fallback (gate 2026-09-19)
       SUMMARY_SHORT_TEXT_CHARS: "400"        # a note not longer than N chars is summarized by its own text, no model call (0 = rule off; 3.6.3)
-      SUMMARY_THINK: "true"                  # keep model reasoning; ollama provider only
-      SUMMARY_NUM_PREDICT: "0"               # 0 = as much as fits (auto budget from SUMMARY_CONTEXT_TOKENS); explicit 35000 keeps the old cap
       MERGE_NUM_PREDICT: "0"                 # 0 = as much as fits; explicit 35000 keeps the old merge cap
-      SUMMARY_TIMEOUT_SEC: "750"             # 12.5 min margin for merging 35k-char notes; 900 = the back-off/pause ceiling (15 min): a single call must not hold the slot longer than the job cycle is willing to wait
-      SUMMARY_CONTEXT_TOKENS: "0"            # the model's context window; 0 = unknown → previous per-operation caps
       SLOT_PROMPT_RESERVE_TOKENS: "512"      # prompt-chat-template + tokenizer-drift reserve for the auto budget
       SLOT_MAX_OUTPUT_TOKENS: "32768"        # defensive ceiling of the auto output budget (explicit budgets are never clamped)
       SLOT_REASONING_MIN_OUTPUT_TOKENS: "4096"  # below it a reasoning slot gets a startup WARN: too little room for thinking
@@ -334,8 +307,7 @@ services:
       # NAMESPACE_JUDGE_THINK is unset: the structure judge inherits JUDGE_THINK
       # (thinking). Set "false" for a non-thinking verdict — faster but
       # unstable on borderline candidates in our A/B measurements.
-      # In the `operation` mode the structure judge takes STRUCTURE_JUDGE_THINK
-      # (the operation's own env) — NAMESPACE_JUDGE_THINK stays a legacy source.
+      # The structure judge takes STRUCTURE_JUDGE_THINK (the operation's own env).
     volumes:
       - ./data:/data  # SQLite notes.db, snapshots
       - ./prompts:/app/prompts  # editable prompts (Phase 11)

@@ -525,7 +525,6 @@ def test_operation_think_ignores_the_legacy_source(
     The design, B1: the think flag of the operation `structure_judge` is
     `STRUCTURE_JUDGE_THINK`; `NAMESPACE_JUDGE_THINK` is a legacy source.
     """
-    monkeypatch.setenv("SLOT_MODEL", "operation")
     monkeypatch.setenv("NAMESPACE_JUDGE_THINK", "true")
     monkeypatch.delenv("STRUCTURE_JUDGE_THINK", raising=False)
     get_settings.cache_clear()
@@ -537,7 +536,6 @@ def test_operation_think_is_the_operation_source(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The `operation` mode: the think flag is the operation's own env."""
-    monkeypatch.setenv("SLOT_MODEL", "operation")
     monkeypatch.setenv("NAMESPACE_JUDGE_THINK", "true")
     monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "false")
     get_settings.cache_clear()

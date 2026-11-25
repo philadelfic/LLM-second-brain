@@ -1,11 +1,11 @@
 """Интеграционные тесты Фаз 3–8 — живые Ollama (@pytest.mark.integration).
 
 Маркер `integration` (pyproject). Сервер векторизации берётся из env
-`LIVE_EMBEDDING_URL` (дефолт — рабочий адрес REQUIREMENTS §4); модель и
-размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings; в режиме
-`operation` — `EMBED_MODEL`, LSBN-S-19), размерность проверок —
-`LIVE_EMBEDDING_DIM`; суммаризатор — из
-`LIVE_SUMMARY_URL`/`LIVE_SUMMARY_MODEL` (дефолт localhost, lfm2.5:latest).
+`LIVE_EMBED_URL` (дефолт — рабочий адрес REQUIREMENTS §4); модель и
+размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings), размерность
+проверок —
+`LIVE_EMBED_DIM`; суммаризатор — из
+`LIVE_SUMMARIZE_URL`/`LIVE_SUMMARIZE_MODEL` (дефолт localhost, lfm2.5:latest).
 Запускать удобнее раннером `scripts/run_live_tests.sh` — он выставляет env
 под модели контура. При недоступности — SKIP, а не падение (ARCH §7). Проверяется: форматы живых векторов, качество на русских
 перефразах, дедуп-порог, догон pending фоновым воркером; суммаризация:
@@ -44,17 +44,17 @@ from app.services.summary import SummaryError, SummaryService
 from app.services.worker import BackgroundWorker
 from app.storage import chunks, vectors
 from app.storage.db import init_db, session, transaction
-from scripts.slot_mode import current_slot_model, effective_embed
+from scripts.operation_env import effective_embed
 
 # Дефолт из REQUIREMENTS §4 (операторский адрес); перебить env при другом.
 # Раннер живого яруса (scripts/run_live_tests.sh) выставляет env под модели
-# контура: qwen3-embedding:4b на .109 → dim 2560 (LIVE_EMBEDDING_DIM).
+# контура: qwen3-embedding:4b на .109 → dim 2560 (LIVE_EMBED_DIM).
 LIVE_URL_DEFAULT = "http://localhost:11434"
-DIM = int(os.environ.get("LIVE_EMBEDDING_DIM", "4096"))  # 8b: 4096, 4b: 2560
+DIM = int(os.environ.get("LIVE_EMBED_DIM", "4096"))  # 8b: 4096, 4b: 2560
 
 # Живой суммаризатор — Фаза 4 (REQUIREMENTS §4/§5.5).
-LIVE_SUMMARY_URL_DEFAULT = "http://localhost:11434"
-LIVE_SUMMARY_MODEL_DEFAULT = "lfm2.5:latest"
+LIVE_SUMMARIZE_URL_DEFAULT = "http://localhost:11434"
+LIVE_SUMMARIZE_MODEL_DEFAULT = "lfm2.5:latest"
 
 pytestmark = pytest.mark.integration
 
@@ -89,12 +89,7 @@ _OPERATION_FIELD_NAMES = {
 
 def _acting_fields(**legacy_values) -> dict:
     """The same fields under the names that ACT in the mode of the run."""
-    if current_slot_model() != "operation":
-        return dict(legacy_values)
-    return {
-        _OPERATION_FIELD_NAMES.get(name, name): value
-        for name, value in legacy_values.items()
-    }
+    # The mode of the slot layer is ONE (release 3.10.0) — the live tier runs.
 
 
 def _live_settings(**legacy_values) -> Settings:
@@ -110,12 +105,12 @@ def _live_settings(**legacy_values) -> Settings:
 @pytest.fixture(scope="session")
 def live(tmp_path_factory) -> SimpleNamespace:
     """Живой набор сервисов на доступной Ollama; иначе — SKIP."""
-    url = os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT)
+    url = os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT)
     if not _reachable(url):
         pytest.skip(f"живая Ollama недоступна: {url}")
     db_path = tmp_path_factory.mktemp("live") / "notes.db"
     settings = _live_settings(
-        embedding_base_url=url,
+        embed_base_url=url,
         summary_base_url=url,  # в Фазе 3 суммаризация не вызывается
         summary_model="unused-in-phase-3",
         mcp_auth_token="live-integration-token",
@@ -133,7 +128,7 @@ def live(tmp_path_factory) -> SimpleNamespace:
 
 
 def test_embedding_shape_and_determinism(live) -> None:
-    """/api/embed живой: вектор размерности LIVE_EMBEDDING_DIM; один текст — тот же вектор."""
+    """/api/embed живой: вектор размерности LIVE_EMBED_DIM; один текст — тот же вектор."""
     text = "интеграционная проверка формата живых векторов"
     vector = live.embedding.embed(text)
     assert len(vector) == DIM
@@ -221,7 +216,7 @@ def test_offline_save_then_worker_repairs(live) -> None:
     """Запись мгновенная (Фаза 8): заметка сразу с vector_status=pending;
     живой воркер доводит до ok."""
     offline_settings = live.settings.model_copy(
-        update=_acting_fields(embedding_base_url="http://127.0.0.1:1")
+        update=_acting_fields(embed_base_url="http://127.0.0.1:1")
     )
     notes_broken = NoteService(offline_settings, FailingEmbedder())
     saved = notes_broken.save(
@@ -255,11 +250,11 @@ EN_NOTE = (
 
 
 def _live_summary_url() -> str:
-    return os.environ.get("LIVE_SUMMARY_URL", LIVE_SUMMARY_URL_DEFAULT)
+    return os.environ.get("LIVE_SUMMARIZE_URL", LIVE_SUMMARIZE_URL_DEFAULT)
 
 
 def _live_summary_model() -> str:
-    return os.environ.get("LIVE_SUMMARY_MODEL", LIVE_SUMMARY_MODEL_DEFAULT)
+    return os.environ.get("LIVE_SUMMARIZE_MODEL", LIVE_SUMMARIZE_MODEL_DEFAULT)
 
 
 @pytest.fixture(scope="session")
@@ -274,7 +269,7 @@ def live_summary(tmp_path_factory) -> SimpleNamespace:
     if not _reachable(url):
         pytest.skip(f"живая Ollama суммаризации недоступна: {url}")
     settings = _live_settings(
-        embedding_base_url=os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT),
+        embed_base_url=os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT),
         summary_base_url=url,
         summary_model=model,
         mcp_auth_token="live-summary-token",
@@ -478,7 +473,7 @@ def test_live_summary_timeout_fails_fast(tmp_path_factory) -> None:
         # без живого слота тест скипается, как остальные live-тесты.
         pytest.skip(f"живая Ollama суммаризации недоступна: {url}")
     short = _live_settings(
-        embedding_base_url=os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT),
+        embed_base_url=os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT),
         summary_base_url=url,
         summary_model=_live_summary_model(),
         mcp_auth_token="live-summary-token",
@@ -571,11 +566,11 @@ def live_chunks(tmp_path_factory) -> SimpleNamespace:
     720 с (решение 2026-08-30) дефолты §8 (32×3) влезают, подъёмки идут
     по канону как в проде.
     """
-    url = os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT)
+    url = os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT)
     if not _reachable(url):
         pytest.skip(f"живая Ollama недоступна: {url}")
     settings = _live_settings(
-        embedding_base_url=url,
+        embed_base_url=url,
         summary_base_url=url,
         summary_model="unused-in-phase-7",
         mcp_auth_token="live-chunk-token",
