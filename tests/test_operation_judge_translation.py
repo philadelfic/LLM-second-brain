@@ -46,11 +46,14 @@ from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.promotion import (
     PromotionService,
-    StructureJudgeError,
     StructureJudgeService,
     Verdict,
 )
 from app.services.slot_outcome import SlotOutcome
+from app.services.validators import (
+    ValidationContext,
+    validate_structure_judge,
+)
 from app.services.worker import BackgroundWorker, build_judge_job
 from app.storage.db import init_db, session
 
@@ -381,16 +384,19 @@ def test_dedup_markers_are_parsed_as_before(operation_settings) -> None:
     assert failure.value.outcome is SlotOutcome.OFF_CONTRACT
 
 
-def test_structure_markers_are_parsed_as_before(operation_settings) -> None:
-    """`CREATE`/`MERGE <path>`/`REJECT` — the parser of the code is unchanged."""
-    assert StructureJudgeService._parse("CREATE").action == "create"
-    merged = StructureJudgeService._parse("**MERGE** work/subo")
-    assert merged.action == "merge"
-    assert merged.target == "work/subo"
-    assert StructureJudgeService._parse("REJECT").action == "reject"
-    with pytest.raises(StructureJudgeError) as failure:
-        StructureJudgeService._parse("I do not know")
-    assert failure.value.outcome is SlotOutcome.OFF_CONTRACT
+def test_structure_markers_are_parsed_by_the_operation_validator(
+    operation_settings,
+) -> None:
+    """`CREATE`/`MERGE <path>`/`REJECT` — the parsing moved to the validator (P-09/P-21)."""
+    ctx = ValidationContext(operation="structure_judge", contract="marker")
+    assert validate_structure_judge("CREATE", ctx).value == ("create", None)
+    assert validate_structure_judge("**MERGE work/subo**", ctx).value == (
+        "merge",
+        "work/subo",
+    )
+    assert validate_structure_judge("REJECT", ctx).value == ("reject", None)
+    violations = validate_structure_judge("I do not know", ctx).violations
+    assert [violation.kind for violation in violations] == ["bad_marker"]
 
 
 def test_judge_without_marker_is_off_contract_in_its_breaker(
