@@ -731,7 +731,7 @@ def migrate_slots(settings: Settings, reverse: bool = False) -> dict:
 def migrate_slots_at_startup(settings: Settings) -> dict:
     """The migration of `worker_jobs.slot` at the start of the contour.
 
-            LSBN-S-21 (3.10.0, S-19d9): the canon (3.3.3-Сервисы:64; 4.4:28;
+            LSBN-S-21 (3.10.0, S-19d9): the canon (3.3.3-Services:64; 4.4:28;
             6.5:31) describes the migration as automatic: it runs at the start
             of the contour, in a transaction, idempotently; the event
             `slot_migrated` and the stamp `slot_migration_forward` go into the
@@ -1446,7 +1446,7 @@ class BackgroundWorker:
                     per job).
         """
         # LSBN-S-21 (3.10.0, S-19d9): the migration of `worker_jobs.slot`
-        # runs at the start of the contour (the canon 3.3.3-Сервисы:64):
+        # runs at the start of the contour (the canon 3.3.3-Services:64):
         # the legacy rows of the live base (`summary`/`nodes`) become the
         # operation names. Idempotent - the second start changes nothing
         # and writes no second journal record. A failure is not fatal: the

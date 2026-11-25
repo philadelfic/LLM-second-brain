@@ -36,7 +36,7 @@ def test_model_types_default_generation(monkeypatch) -> None:
     monkeypatch.delenv("DB_PATH", raising=False)
     settings = load(monkeypatch)
     assert settings.judge_model_type == "generation"
-    # LSBN-S-21: тип модели группы вырезан — у операции свой env
+    # LSBN-S-21: the group model type is cut out — the operation has its own env
     assert settings.summarize_model_type is None
 
 

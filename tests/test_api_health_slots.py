@@ -79,7 +79,7 @@ def test_slots_block(client: TestClient) -> None:
 def test_slots_block_paused_until_when_break_open(client: TestClient) -> None:
     """An open slot breaker: last_outcome and paused_until filled."""
     worker = client.app.state.worker  # type: ignore[attr-defined]
-    # LSBN-S-21: ключ breaker'а — имя ОПЕРАЦИИ.
+    # LSBN-S-21: the breaker's key is the name of the OPERATION.
     worker._breakers["embed"].note_failure(SlotOutcome.AUTH)
 
     stat = client.get("/health").json()["slots"]["embed"]
@@ -107,7 +107,7 @@ def test_last_call_diagnostics(client: TestClient, monkeypatch) -> None:
     assert services.judge.judge("новый текст", "кандидат").verdict is True
 
     slots = client.get("/health").json()["slots"]
-    # LSBN-S-21: ключ слота — имя операции.
+    # LSBN-S-21: the slot's key is the name of the operation.
     for name in ("summarize", "judge"):
         stat = slots[name]
         assert stat["last_finish_reason"] == "length"
@@ -180,15 +180,15 @@ def test_operations_block(client: TestClient) -> None:
             "reasoning_source",
         }
         assert snapshot["source"] in ("op", "slot", "default")
-    # LSBN-S-21: у операции `judge` своё env (`JUDGE_*` — имя env операции).
+    # LSBN-S-21: the `judge` operation has its own env (`JUDGE_*` — the name of the operation's env).
     assert body["operations"]["judge"]["model"] == "test-judge-model"
     assert body["operations"]["judge"]["source"] == "op"
 
 
 def test_the_operation_without_its_own_env_has_no_model(monkeypatch) -> None:
-    """Операция без своего env — пустая модель, источник `default` (LSBN-S-21).
+    """An operation without its own env — an empty model, the `default` source (LSBN-S-21).
 
-    Слой групп вне цепочки: значение группы операции не достаётся.
+    The group layer outside the chain: the group value of the operation is not fetched.
     """
     from app.config import get_settings
     from app.main import create_app

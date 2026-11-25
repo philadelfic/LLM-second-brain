@@ -273,17 +273,17 @@ def test_slot_mode_is_the_actual_mode(operation_client) -> None:
 
 
 def test_the_health_form_is_the_operational_one(operation_client) -> None:
-    """Форма `/health` — операционная: снимок ключей верхнего уровня.
+    """The `/health` form — operational: a snapshot of the top-level keys.
 
-            LSBN-S-21 (3.10.0): снимок health в legacy-форме удалён (формы
-            нет), остаётся операционная форма: ключ `slot_mode` на месте
-            (его читают внешние мониторинги) и всегда отвечает `operation`;
-            `slot_migration_pending` остаётся (миграция `worker_jobs.slot`
-            ещё нужна). Ключей из legacy (устаревших агрегатов групп) в
-            ответе нет.
+            LSBN-S-21 (3.10.0): the health snapshot in the legacy form is removed (there is
+            no form), the operational form stays: the `slot_mode` key is in place
+            (external monitors read it) and always answers `operation`;
+            `slot_migration_pending` stays (the migration of `worker_jobs.slot`
+            is still needed). There are no keys from the legacy (the outdated group
+            aggregates) in the answer.
     """
     body = operation_client.get("/health").json()
-    # Верхний уровень: ключи операционной формы.
+    # The top level: the keys of the operational form.
     assert set(body) == {
         "status",
         "version",
@@ -310,7 +310,7 @@ def test_the_health_form_is_the_operational_one(operation_client) -> None:
     }
     assert body["slot_mode"] == "operation"
     assert "slot_migration_pending" in body
-    # Устаревших ключей-агрегатов групп в ответе нет.
+    # There are no outdated group-aggregate keys in the answer.
     assert "slot_model" not in body
     for entry in body["slots"].values():
         assert "deprecated" not in entry

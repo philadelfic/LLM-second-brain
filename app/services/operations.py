@@ -355,7 +355,7 @@ def operation_think(operation: str, settings: "Settings") -> bool | None:
     """The effective think flag of an operation (the inheritance chain).
 
             LSBN-S-21 (3.10.0, S-19d9): the chain of the canon
-            (7.1:35,173; 4.2.8:74; 3.3.3-Сервисы:12) is restored: the think
+            (7.1:35,173; 4.2.8:74; 3.3.3-Services:12) is restored: the think
             flag of the operation `structure_judge` inherits `JUDGE_THINK` when
             the operation does not set its own (`STRUCTURE_JUDGE_THINK`). The
             middle layer acts ONLY when the operator set `JUDGE_THINK`

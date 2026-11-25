@@ -1296,7 +1296,7 @@ class LLMClient:
         # never applied. Proven on the stand: top-level num_predict=4 returned 45
         # tokens, options.num_predict=4 returned 4 (done_reason=length).
         if self.spec.no_output_limits:
-            # No answer cap at all (12.11.2026, О.: «лимиты — только в промптах»):
+            # No answer cap at all (12.11.2026, the author: "limits — only in prompts"):
             # `num_predict` is not sent, the model stops when it is done. The WINDOW
             # stays: without num_ctx the server allocates its own default (262 144
             # on the AI server), the model no longer fits the GPU and generation

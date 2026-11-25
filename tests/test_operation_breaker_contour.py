@@ -231,7 +231,7 @@ def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     # The decision slot: there, but unable to decide, and the fallback is
     # off — the state the decision rule is about (no39-05).
     monkeypatch.setenv("DECISION_FALLBACK", "false")
-    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
     monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()

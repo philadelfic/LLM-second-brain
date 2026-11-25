@@ -120,7 +120,7 @@ def _settings(
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     monkeypatch.setenv("SLOT_PAUSE_AFTER", "1")
     monkeypatch.setenv("SLOT_PAUSE_SEC", "900")
-    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
     monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()

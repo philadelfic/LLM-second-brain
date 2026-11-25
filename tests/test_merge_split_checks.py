@@ -27,7 +27,7 @@ def test_size_hint_counts_parts():
     assert "5000" in hint
 
 
-# --- LSBN-D-13, решение О. 11.11.2026: одна заметка = один факт --------
+# --- LSBN-D-13, the author's decision 11.11.2026: one note = one fact --------
 
 def _facts(text, parts):
     from app.services.summary import facts_coverage
@@ -62,7 +62,7 @@ def test_split_uses_fact_check_not_word_check():
     assert "5000" in prompt
 
 
-# --- вердикт судьи по нарезке (решение О. 11.11.2026) -------------------
+# --- the judge's verdict on the split (the author's decision 11.11.2026) -------------------
 
 def _judge_with(answer):
     import httpx
@@ -70,7 +70,7 @@ def _judge_with(answer):
     from app.services.judge import JudgeService
     from tests.test_summary_service import make_settings
 
-    class _MP:  # минимальная замена monkeypatch: настройки по умолчанию
+    class _MP:  # a minimal monkeypatch replacement: the default settings
         def setenv(self, *_a, **_k):
             pass
 
@@ -103,7 +103,7 @@ def test_verify_split_rejects_garbage():
 
 
 def test_facts_coverage_folds_number_separators():
-    """«5 000» и «5000» — один и тот же факт (живой случай покрытия 0.72)."""
+    """«5 000» and «5000» are the same fact (a live coverage case 0.72)."""
     source = "Лимит 5000 символов, таймаут 3600 с"
     parts = ["Лимит 5 000 символов", "таймаут 3 600 с"]
     assert _facts(source, parts) == 1.0
@@ -118,10 +118,10 @@ def test_split_prompt_forbids_fragments():
 
 
 def test_split_verdict_prompt_judges_facts_only():
-    """Судья судит только потерю фактов, а не форму нарезки (живой замер 12.11).
+    """The judge judges only the loss of facts, not the form of the split (live measurement 12.11).
 
-    Дословная нарезка (тот же текст, ничего не потеряно) получала FRAGMENTS —
-    придирка к форме блокировала любую нарезку длинной заметки.
+    A verbatim split (the same text, nothing lost) got FRAGMENTS —
+    nitpicking the form blocked any split of a long note.
     """
     from app.services.judge import SPLIT_VERDICT_SYSTEM
 

@@ -96,7 +96,7 @@ def _settings(
     monkeypatch.setenv("DECISION_MODEL", "decision-test")
     if decision_fallback is not None:
         monkeypatch.setenv("DECISION_FALLBACK", decision_fallback)
-    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
     monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()

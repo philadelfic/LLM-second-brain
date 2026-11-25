@@ -124,13 +124,13 @@ def test_no_false_reindex_in_the_operation_mode(
 def test_the_meta_matches_the_operation_model_on_a_copy_of_the_db(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Приёмочный критерий П6: `meta.embedding_model` сверяется с моделью
-    операции `embed` — при совпадении реиндекса НЕТ (копия боевой БД).
+    """The acceptance criterion of P6: `meta.embedding_model` is compared with the model
+    of the `embed` operation — on a match there is NO reindex (a copy of the live DB).
 
-                Проба на копии: база, собранная с моделью операции `embed`,
-                открывается с тем же `EMBED_MODEL` — векторы не пересчитываются
-                (нет события `reindex_started`). Смена `EMBED_MODEL` — реиндекс
-                (все векторы пересчитываются: последствие для раскатки).
+                A test on a copy: a base built with the model of the `embed` operation,
+                is opened with the same `EMBED_MODEL` — the vectors are not recalculated
+                (there is no `reindex_started` event). A change of `EMBED_MODEL` — a reindex
+                (all the vectors are recalculated: a consequence for the rollout).
     """
     settings = make_settings(
         monkeypatch,
@@ -141,7 +141,7 @@ def test_the_meta_matches_the_operation_model_on_a_copy_of_the_db(
     init_db(settings)
     assert meta_of(settings)["embedding_model"] == "qwen3-embedding:4b"
 
-    # Копия боевой базы — тот же файл, второй старт.
+    # A copy of the live base — the same file, a second start.
     copy_path = tmp_path / "copy.db"
     copy_path.write_bytes((tmp_path / "notes.db").read_bytes())
     monkeypatch.setenv("DB_PATH", str(copy_path))
@@ -151,11 +151,11 @@ def test_the_meta_matches_the_operation_model_on_a_copy_of_the_db(
     with caplog.at_level(logging.INFO, logger="app"):
         init_db(get_settings())
 
-    # Модель операции совпала с мета-таблицей — реиндекса нет.
+    # The model of the operation matched the meta table — no reindex.
     assert not reindex_events(caplog)
     assert meta_of(get_settings())["embedding_model"] == "qwen3-embedding:4b"
 
-    # А вот смена модели операции — реиндекс (пересчёт всех векторов).
+    # But a change of the operation's model — a reindex (a recalculation of all the vectors).
     caplog.clear()
     monkeypatch.setenv("EMBED_MODEL", "qwen3-embedding:0.6b")
     get_settings.cache_clear()

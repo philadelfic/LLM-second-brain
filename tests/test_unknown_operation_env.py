@@ -162,7 +162,7 @@ def test_the_docs_carry_the_transition_table() -> None:
 def test_the_old_group_names_are_not_read_by_the_configuration(
     clean_env: pytest.MonkeyPatch,
 ) -> None:
-    """Имя группы не читается вовсе: такого поля в конфигурации нет."""
+    """The group name is not read at all: there is no such field in the configuration."""
     settings = _settings(
         clean_env,
         SUMMARY_MODEL="old-model",
