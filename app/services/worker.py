@@ -3496,6 +3496,9 @@ class BackgroundWorker:
                     the carrier predicate excludes it (release 3.10.0, P-17/D-4).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS pending, "
@@ -3518,6 +3521,9 @@ class BackgroundWorker:
                     (release 3.10.0, P-17/D-4).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS pending, "
@@ -4440,6 +4446,9 @@ class BackgroundWorker:
         batch = (
             limit if limit is not None else self._settings.embedding_batch_size
         )
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             rows = conn.execute(
                 "SELECT id, text FROM notes "
@@ -4580,6 +4589,9 @@ class BackgroundWorker:
         batch = (
             limit if limit is not None else self._settings.embedding_batch_size
         )
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap; the release step already did).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             rows = conn.execute(
                 "SELECT id, text, namespace, classified_at FROM notes "
@@ -5187,6 +5199,9 @@ class BackgroundWorker:
             # the model is NOT called, the notes stay candidates of the next
             # run (the work is not lost).
             return 0
+        # The carrier predicate reads worker_jobs (P-17) — the table exists
+        # lazily; make sure it is there before the sample (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             rows = conn.execute(_NODES_CLASSIFY_SELECT, (limit,)).fetchall()
         known = self._namespaces.list_all()["namespaces"]
