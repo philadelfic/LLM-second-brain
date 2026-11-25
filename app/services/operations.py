@@ -41,6 +41,7 @@ from app.services.slot_budget import resolve_budgets
 
 if TYPE_CHECKING:  # annotations only - the module stays pure
     from app.config import Settings
+    from app.services.validators import AnswerValidator, ValidationContext, Verdict
 
 # The override fields (the brief's decision No1): the flat env `<OP>_<FIELD>`.
 # The order is part of the contract (/health and the tests list the sources this way).
@@ -90,6 +91,54 @@ DEFAULT_PROVIDER = "ollama"
 SLOT_MODEL_OPERATION = "operation"
 
 
+class BoundValidator:
+    """The validator of an operation, bound on the first call.
+
+    Release 3.10.0 (LSBN-E-2, P-06b): the registry of the operations knows
+    its validators (FR-39.1). The binding is LATE, because the import graph
+    is `app.services.validators -> app.services.prompts ->
+    app.services.decision -> app.services.llm_client -> app.services.operations`
+    and this module is ALWAYS loaded during the import of
+    `app.services.decision` (the package `__init__` pulls classifier ->
+    decision -> llm_client -> operations). Importing the validators here
+    would close that cycle and die with "cannot import name 'DECISION_KINDS'
+    from partially initialized module 'app.services.decision'".
+
+    The class implements the protocol `AnswerValidator` (a callable of the
+    answer and the context), so the field of `OperationSpec` keeps the type
+    of the contract; the target is the very function of
+    `app.services.validators` (the guard test checks the identity).
+    """
+
+    __slots__ = ("function_name",)
+
+    def __init__(self, function_name: str) -> None:
+        self.function_name = function_name
+
+    @property
+    def target(self) -> AnswerValidator:
+        """The validator function itself (resolved on every call).
+
+        No cache (M-2, review P-06b): a cached target made a monkeypatched
+        validator depend on whether the field had been called before.
+        """
+        from app.services import validators
+
+        return getattr(validators, self.function_name)
+
+    def __call__(self, answer: str, ctx: ValidationContext) -> Verdict:
+        return self.target(answer, ctx)
+
+    def __eq__(self, other: object) -> bool:
+        """Value semantics (M-3): same bound target - equal fields."""
+        if not isinstance(other, BoundValidator):
+            return NotImplemented
+        return self.target is other.target
+
+    def __hash__(self) -> int:
+        return hash(self.target)
+
+
 @dataclass(frozen=True)
 class OperationSpec:
     """One operation of the registry (release 3.9.0, LSBN-S-5).
@@ -104,7 +153,11 @@ class OperationSpec:
             pause_after / pause_sec - the code defaults of the operation's
             thresholds: None = "not set" -> the global base applies (the
             owner's decision, 15.11.2026: base + override - a numeric default
-            would always beat the base).
+            would always beat the base);
+            validator - the validator of the operation (release 3.10.0,
+            LSBN-E-2, P-06b, FR-39.1): the callable that checks and parses the
+            answer of the operation. None = the operation has no validator
+            (`embed` returns a vector, `decision` a probability).
 
     """
 
@@ -114,6 +167,7 @@ class OperationSpec:
     fields: tuple[str, ...]
     pause_after: int | None = None
     pause_sec: int | None = None
+    validator: AnswerValidator | None = None
 
 
 # The registry of the ten operations (release 3.9.0, LSBN-S-5). The order is
@@ -124,48 +178,56 @@ OPERATION_REGISTRY: dict[str, OperationSpec] = {
         contract="text",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_summarize"),
     ),
     "title": OperationSpec(
         name="title",
         contract="text",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_title"),
     ),
     "merge": OperationSpec(
         name="merge",
         contract="parts-by-delimiter",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_merge"),
     ),
     "split": OperationSpec(
         name="split",
         contract="parts-by-delimiter",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_split"),
     ),
     "classify": OperationSpec(
         name="classify",
         contract="label",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_classify"),
     ),
     "describe": OperationSpec(
         name="describe",
         contract="text",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_describe"),
     ),
     "judge": OperationSpec(
         name="judge",
         contract="marker",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_judge"),
     ),
     "structure_judge": OperationSpec(
         name="structure_judge",
         contract="marker",
         enabled=True,
         fields=OPERATION_FIELDS,
+        validator=BoundValidator("validate_structure_judge"),
     ),
     "embed": OperationSpec(
         name="embed",
@@ -187,19 +249,26 @@ OPERATION_REGISTRY: dict[str, OperationSpec] = {
     ),
 }
 
+
+def generative_operations(registry: dict[str, OperationSpec]) -> tuple[str, ...]:
+    """The names of the operations that carry a validator - the order of the registry."""
+    return tuple(
+        name for name, spec in registry.items() if spec.validator is not None
+    )
+
+
+# The generative operations by the VALIDATOR binding (release 3.10.0, LSBN-E-2,
+# P-06b, FR-39.1): the operations of the registry that carry a validator. The
+# order is the order of the registry. `embed` (a vector) and `decision` (a
+# probability) have no validator and are NOT among them.
+GENERATIVE_OPERATIONS: tuple[str, ...] = generative_operations(OPERATION_REGISTRY)
+
 # The operations of the registry that own a client of the pipeline (the order
 # is the contract of `/health.operations` and of the clients' assembly). The
 # `decision` operation is not among them: the reserve slot (F-12) has its own
 # client (`SlotSpec.for_decision`) and its own health entry.
 OPERATION_NAMES: tuple[str, ...] = tuple(
     name for name in OPERATION_REGISTRY if name != "decision"
-)
-
-# The generative operations (release 3.10.0, LSBN-E-2): the eight with a
-# generation contract. `embed` (a vector) and `decision` (a probability) are
-# NOT among them (FR-41.15): they keep the capped budget and the old requests.
-GENERATIVE_OPERATION_NAMES: tuple[str, ...] = tuple(
-    name for name in OPERATION_REGISTRY if name not in ("embed", "decision")
 )
 
 # An operation field -> a SlotSpec attribute (llm_client.SlotSpec): the operation timeout
