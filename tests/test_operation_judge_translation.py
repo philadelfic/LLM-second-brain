@@ -52,6 +52,7 @@ from app.services.promotion import (
 from app.services.slot_outcome import SlotOutcome
 from app.services.validators import (
     ValidationContext,
+    validate_judge,
     validate_structure_judge,
 )
 from app.services.worker import BackgroundWorker, build_judge_job
@@ -375,13 +376,18 @@ def test_structure_judge_failure_is_visible_in_the_breaker(operation_settings) -
 
 
 def test_dedup_markers_are_parsed_as_before(operation_settings) -> None:
-    """`DUPLICATE`/`NOT DUPLICATE` — the parser of the code is unchanged."""
-    assert JudgeService._verdict("**DUPLICATE**") is True
-    assert JudgeService._verdict("**NOT DUPLICATE**") is False
-    assert JudgeService._verdict("DUPLICATE") is True
-    with pytest.raises(JudgeError) as failure:
-        JudgeService._verdict("maybe")
-    assert failure.value.outcome is SlotOutcome.OFF_CONTRACT
+    """The markers are parsed by the operation validator (P-08); the dedup
+    semantics is unchanged."""
+    ctx = ValidationContext(operation="judge", contract="marker")
+    duplicate = validate_judge("**DUPLICATE**", ctx)
+    assert duplicate.violations == ()
+    assert duplicate.value is True
+    not_duplicate = validate_judge("**NOT DUPLICATE**", ctx)
+    assert not_duplicate.violations == ()
+    assert not_duplicate.value is False
+    assert validate_judge("DUPLICATE", ctx).violations == ()
+    violations = validate_judge("maybe", ctx).violations
+    assert [violation.kind for violation in violations] == ["bad_marker"]
 
 
 def test_structure_markers_are_parsed_by_the_operation_validator(
