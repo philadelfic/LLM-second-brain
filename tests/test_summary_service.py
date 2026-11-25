@@ -384,19 +384,19 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
         assert service.last_attempt_ok is False
 
 
-def test_empty_content_with_thinking_is_truncated(monkeypatch) -> None:
-    """LSBN-T-33: content пуст, а thinking был — «бюджет съеден рассуждением»:
-    исход TRUNCATED (внимание человеку), не EMPTY; клиент уже сделал свой
-    авто-ретрай (здесь контекст неизвестен — ретрая нет)."""
+def test_empty_content_with_thinking_is_empty(monkeypatch) -> None:
+    """Release 3.10.0 (P-13, spec 6.7): content пуст при `stop` и thinking —
+    это `empty` (нарушение `empty_with_thinking`, ремонт в треде волны 3),
+    а не «съеденный бюджет»: исход EMPTY."""
     from app.services.slot_outcome import SlotOutcome
 
     settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body(""))]
     )
-    with pytest.raises(SummaryError, match="съеден рассуждением") as exc_info:
+    with pytest.raises(SummaryError, match="пустой content") as exc_info:
         service.summarize(NOTE)
-    assert exc_info.value.outcome is SlotOutcome.TRUNCATED
+    assert exc_info.value.outcome is SlotOutcome.EMPTY
     assert service.last_attempt_ok is False
 
 

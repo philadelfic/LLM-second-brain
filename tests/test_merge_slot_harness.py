@@ -37,11 +37,12 @@ SLOT_PAUSE_AFTER = 2  # пауза слота наступает раньше at
 #: (это часть ответа, а не отказ). Сломанный ответ ломает ВЫЗОВ клиента: пустой
 #: content. Характеры:
 #:   prose — пустой ответ без рассуждения (модель ответила в пустоту);
-#:   empty-reasoning — пустой ответ, бюджет съеден рассуждением;
+#:   empty-reasoning — пустой ответ при рассуждении и `stop` (spec 6.7, P-13:
+#:                   это `empty` / `empty_with_thinking`, не съеденный бюджет);
 #:   cut — пустой ответ, обрезанный по лимиту вывода.
 EXPECTED_OUTCOME = {
     "prose": "empty",  # content пуст, ответа нет
-    "empty-reasoning": "truncated",  # content пуст, рассуждение съело бюджет
+    "empty-reasoning": "empty",  # stop + пустой content: empty_with_thinking
     "cut": "truncated",  # ответ обрезан по лимиту вывода
 }
 
