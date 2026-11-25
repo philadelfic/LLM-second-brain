@@ -24,8 +24,11 @@
     Invoked only by the background worker after summarizing a default note
     (sequentially, not in parallel — ollama_slot serializes calls to one
     base_url). Failure — `ClassificationError`: the note stays in default,
-    `classified_at` is not set, a retry comes after `memory_update` (anti-looping
-    §5.7). `last_attempt_ok` — like the summarizer (NFR-4, /health).
+    `classified_at` is not set. A repair-cycle quarantine (the invalid answers
+    did not converge, runaway, timeout) carries the `RepairOutcome` and the
+    worker freezes the note/task for attention — the work waits for a human;
+    other failures leave the note a candidate of the next run.
+    `last_attempt_ok` — like the summarizer (NFR-4, /health).
 
     Release 3.10.0 (P-20): the generative path goes through the shared
     `repair()` cycle with the `classify` validator (spec 6.2): an invalid answer
@@ -33,12 +36,12 @@
     carrying the `RepairOutcome`. `known_paths` of the validator is the same
     node list the prompt is built from.
 
-    Prompt: the user message carries the known nodes (path: description) —
-    "if an existing one fits, use it; if specific and nothing fits — a new slug
-    (latin-digits-hyphen); generic — null". Slug consistency grows together with
-    the list of known nodes. The text comes from the prompt registry (Phase 11,
-    decision #7): `classifier_system` is a baked-in constant, never created by
-    files.
+    Prompt: the user message carries the known nodes (path: description); the
+    answer must take the path VERBATIM from that list — a path outside the
+    list is a claim, a new slug is NOT a valid answer (spec 6.2; the ruling
+    of 26.11: no new-slug freedom); generic — null. The text comes from the
+    prompt registry (Phase 11, decision #7): `classifier_system` is a
+    baked-in constant, never created by files.
 
     Unit tests — transport without the network: `transport` accepts
     httpx.MockTransport or a handler (passed into the slot's LLMClient).
@@ -67,7 +70,7 @@ from app.services.repair import (
     repair,
 )
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
-from app.services.validators import ValidationContext
+from app.services.validators import ValidationContext, Violation
 
 # Call parameters not configurable via env (ARCH §4.7): a small JSON-tagging
 # budget; think:false — an explicit no-reasoning switch (faster). #49: this is
@@ -118,6 +121,29 @@ class ClassificationError(RuntimeError):
         # P-20: the quarantine of the repair cycle travels as one object.
         self.repair = repair
 
+    @property
+    def stop_reason(self) -> str | None:
+        """The stop reason of the repair quarantine (None — no quarantine).
+
+        The flat view of `self.repair` (the fix-cycle 1 review, N-1): the
+        worker reads it the same way it reads `SummaryError.stop_reason`.
+        """
+        return self.repair.stop_reason if self.repair is not None else None
+
+    @property
+    def violation(self) -> Violation | None:
+        """The last violation of the quarantine (None — no quarantine)."""
+        if self.repair is None or not self.repair.violations:
+            return None
+        return self.repair.violations[0]
+
+    @property
+    def rounds(self) -> int:
+        """The rounds spent in the repair cycle (0 — no quarantine)."""
+        if self.repair is None:
+            return 0
+        return int(self.repair.rounds or 0)
+
 
 def _quarantine_error(outcome: RepairOutcome) -> ClassificationError:
     """The service error of a quarantine (P-20, AC-40.8).
@@ -145,6 +171,7 @@ def _quarantine_error(outcome: RepairOutcome) -> ClassificationError:
 @dataclass(frozen=True)
 class Classification:
     """Tagging of a default note (internal data, §5.7)."""
+
     hint_path: str | None  # full path of 1..3 slugs or null (generic)
     confidence: float  # 0..1
     meta: ChatMeta | None = None  # #49: call metadata (filled by the service)
@@ -314,8 +341,10 @@ class ClassificationService:
                 invalid answer goes back to the same thread as a claim; a quarantine
                 (no progress, exhausted rounds, runaway, timeout) is
                 `ClassificationError` carrying the `RepairOutcome`. `known_paths` is
-                the same node list the prompt is built from. The carrier is not
-                connected here (stage 2 of the step does it in the worker).
+                the same node list the prompt is built from. The carrier of the
+                journal is `attention`: every classify quarantine in the worker
+                freezes the note/task for attention (stage 2), the `repair_result`
+                record names it (spec 6.10; the fix-cycle 1 review, M-2).
         """
         system = self._prompts.classifier_system
         user_text = self._user_message(text, known_nodes)
@@ -353,6 +382,10 @@ class ClassificationService:
                 operation="classify",
                 job="classify",
                 max_rounds=slot.max_rounds,
+                # Every classify quarantine in the worker freezes the note/task
+                # for attention (stage 2): the journal names the carrier
+                # honestly (spec 6.10; the fix-cycle 1 review, M-2).
+                carrier="attention",
                 # The note text is NOT a journal source: `source_record` keeps the
                 # full text, and the note content must never reach the logs.
                 model=slot.model,

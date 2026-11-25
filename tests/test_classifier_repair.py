@@ -9,6 +9,7 @@ list (`known_paths`).
 from __future__ import annotations
 
 import json
+import logging
 
 import httpx
 import pytest
@@ -64,6 +65,20 @@ class Recorder:
         return json.loads(self.requests[call].read().decode())["messages"]
 
 
+class _RoundsCapture(logging.Handler):
+    """The records of the `app.rounds` channel, whatever the propagation."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def events(self, name: str) -> list[logging.LogRecord]:
+        return [r for r in self.records if getattr(r, "event", None) == name]
+
+
 def make_service(settings, actions: list) -> tuple[ClassificationService, Recorder]:
     recorder = Recorder(actions)
     service = ClassificationService(
@@ -101,7 +116,8 @@ def test_invalid_json_claim_then_valid(monkeypatch) -> None:
         "user",
     ]
     assert messages[2]["content"] == "просто текст"
-    assert messages[3]["content"].strip()
+    # The fix cycle (N-4): the claim names the defect, not a stub.
+    assert "не JSON" in messages[3]["content"]
 
     # The metadata of the job travels on the result: two rounds, the reason.
     assert result.meta is not None
@@ -119,8 +135,13 @@ def test_runaway_is_one_call_and_quarantine(monkeypatch) -> None:
     body = ok_body('{"hint_path": "work", "confidence": 0.9}')
     body["done_reason"] = "length"
     service, recorder = make_service(settings, [httpx.Response(200, json=body)])
-    with pytest.raises(ClassificationError) as exc_info:
-        service.classify(NOTE, KNOWN)
+    rounds = _RoundsCapture()
+    logging.getLogger("app.rounds").addHandler(rounds)
+    try:
+        with pytest.raises(ClassificationError) as exc_info:
+            service.classify(NOTE, KNOWN)
+    finally:
+        logging.getLogger("app.rounds").removeHandler(rounds)
     error = exc_info.value
     assert recorder.calls == 1
     assert service.last_attempt_ok is False
@@ -129,7 +150,51 @@ def test_runaway_is_one_call_and_quarantine(monkeypatch) -> None:
     assert error.repair.watchdog == "length_unlimited"
     assert error.repair.rounds == 1
     assert "stop_reason=runaway" in str(error)
+    # The fix cycle (M-2): every classify quarantine freezes for attention —
+    # the terminal record of the job names the carrier.
+    results = rounds.events("repair_result")
+    assert len(results) == 1
+    assert getattr(results[0], "carrier") == "attention"
     service.close()
+
+
+# --- the note text never reaches the journal --------------------------------
+
+
+def test_note_text_never_reaches_rounds_journal(monkeypatch) -> None:
+    """The fix cycle (M-3): `sources` is NOT passed on classify — in success
+    and in quarantine alike no record of the channel carries the note text."""
+    settings = make_settings(monkeypatch)
+    rounds = _RoundsCapture()
+    logging.getLogger("app.rounds").addHandler(rounds)
+    try:
+        saved, _ = make_service(
+            settings,
+            [
+                httpx.Response(
+                    200, json=ok_body('{"hint_path": "work", "confidence": 0.85}')
+                )
+            ],
+        )
+        result = saved.classify(NOTE, KNOWN)
+        assert result.hint_path == "work"
+        saved.close()
+
+        quarantined, _ = make_service(
+            settings, [httpx.Response(200, json=ok_body("не JSON"))]
+        )
+        with pytest.raises(ClassificationError):
+            quarantined.classify(NOTE, KNOWN)
+        quarantined.close()
+    finally:
+        logging.getLogger("app.rounds").removeHandler(rounds)
+
+    jobs = rounds.events("repair_job")
+    assert len(jobs) == 2
+    for job in jobs:
+        assert getattr(job, "sources") == []
+    for record in rounds.records:
+        assert NOTE not in str(vars(record))
 
 
 # --- the known nodes of the validator are the prompt's list ------------------------
@@ -192,6 +257,10 @@ def test_slug_variant_is_claimed_then_verbatim_path_accepted(monkeypatch) -> Non
         "user",
     ]
     assert "work/SBOS 2020" in messages[3]["content"]
+    # The fix cycle (N-4): the claim names the WHOLE node list, not the
+    # offending path only.
+    assert "projects, work" in messages[3]["content"]
+    assert "всего 2" in messages[3]["content"]
     assert result.meta is not None
     assert result.meta.rounds == 2
     assert result.meta.repair_reasons == ("bad_path",)

@@ -149,6 +149,27 @@ def test_payload_small_num_predict_and_think_false(monkeypatch) -> None:
 # normalization). The case/collar/fence normalizations stay below.
 
 
+def test_hint_path_normalized(monkeypatch) -> None:
+    """The known-path variants normalize to the registry string: ` Work `,
+    `/work/`, ` work ` all carry the canonical `work` (the ruling of 26.11 —
+    the validator compares normalized and saves the canonical path).
+
+        The fix cycle (M-4): the test is back under its name with the edge
+        spaces/slashes subvariants; the framing subvariants stay in
+        `test_code_fence_stripped` and `test_thinking_response_wrapper_stripped`,
+        the slug variant is a claim, not a normalization (the file comment above).
+    """
+    settings = make_settings(monkeypatch)
+    for content in (
+        '{"hint_path": " Work ", "confidence": 0.9}',
+        '{"hint_path": "/work/", "confidence": 0.9}',
+        '{"hint_path": "Work", "confidence": 0.9}',
+    ):
+        service, _ = make_service(settings, [httpx.Response(200, json=ok_body(content))])
+        assert service.classify(NOTE, KNOWN).hint_path == "work"
+        service.close()
+
+
 def test_single_segment_hint_normalized(monkeypatch) -> None:
     """A depth-1 hint (the domain) is normalized (the case/the hyphens)."""
     settings = make_settings(monkeypatch)
