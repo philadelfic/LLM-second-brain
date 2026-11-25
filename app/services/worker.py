@@ -3934,8 +3934,12 @@ class BackgroundWorker:
                     retry-later precedent); otherwise a "hanging" provider would burn up
                     to 32 × 900 s per batch. Release 3.10.0 (P-19, FR-40.15): a repair-loop
                     quarantine stop (`QUARANTINE_STOPS`) freezes the PAIR row right away
-                    (`_quarantine_job`, `attention`, no attempt counter) — the sibling
-                    jobs keep going. A stale note (deleted/the vector not ready) —
+                    (`_quarantine_job`, `attention`, no attempt counter). The routes differ:
+                    `no_progress`/`rounds_exhausted`/`budget_eaten_by_reasoning` — the
+                    sibling jobs keep going; `runaway`/`timeout` — the batch is released
+                    (the outcome is in `_BATCH_ABORT_OUTCOMES`): the sibling jobs stay
+                    pending and are picked up on the next pass. A stale note (deleted/the
+                    vector not ready) —
                     the job is released.
                     A note with a timer (TTL, no46-03) — also released, but BEFORE the
                     judge and without model calls (a `dedup_skipped` event,
@@ -4509,8 +4513,9 @@ class BackgroundWorker:
                     sorted).
 
                     JudgeError is propagated — process_judge_pending treats a judge
-                    failure as a merge failure (the work stays pending, a retry on
-                    back-off, NFR-3): uncertainty is never turned into "not duplicate".
+                    failure as a merge failure: the work stays pending (NFR-3) or, for
+                    a repair-loop quarantine stop (P-19), the PAIR row is frozen for
+                    attention: uncertainty is never turned into "not duplicate".
 
                     by_id — freshly read notes rows (id → row): the judge compares the
                     pair's texts (the fresh one, the candidate) — the argument order is

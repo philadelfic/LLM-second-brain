@@ -111,7 +111,11 @@ def test_judge_false_on_not_duplicate(monkeypatch) -> None:
 
 
 def test_verdict_without_markdown_bold(monkeypatch) -> None:
-    """An answer without the markdown bold and with an explanatory tail is parsed too."""
+    """An answer without the markdown bold is parsed too.
+
+    The strict contract of release 3.10.0 (P-19): only the marker, no explanatory
+    tail — a tail is a `format` violation (`test_judge_repair.py`).
+    """
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body("DUPLICATE"))]

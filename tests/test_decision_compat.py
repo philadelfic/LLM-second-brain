@@ -2,8 +2,9 @@
 
     Regression: the judge's external contracts (`DUPLICATE`/`NOT DUPLICATE`) and
     the classifier's (`hint_path`+`confidence`) did NOT change after the move to
-    the decision slot; the "duplicate / not duplicate" set on a fixed fake
-    transport gives the same verdicts; the jobs journal is backward compatible —
+    the decision slot (the strict marker contract of the shared repair cycle -
+    P-19 - is pinned in `test_judge_repair.py`); the "duplicate / not duplicate"
+    set on a fixed fake transport gives the same verdicts; the jobs journal is backward compatible —
     the block-2 mandatory fields (`event`/`job`/`slot`/`outcome`) in place, new
     fields only added, old ones not removed.
 """
@@ -44,8 +45,6 @@ def test_judge_and_classifier_contracts(monkeypatch) -> None:
     # The judge: the decision comes from decision, but the verdict — the same bool.
     judge, _, _, _ = make_judge(settings, [noul(0.95)], [chat_body()])
     assert judge.judge(TEXT_NEW, TEXT_CANDIDATE).verdict is True
-    assert JudgeService._verdict("**DUPLICATE**") is True
-    assert JudgeService._verdict("**NOT DUPLICATE**") is False
     # The classifier: the label → `hint_path`; the label's probability → `confidence` 0..1.
     classifier, _, _, _ = make_classifier(
         settings, [choice("life", {"life": 0.9})], [classify_body()]

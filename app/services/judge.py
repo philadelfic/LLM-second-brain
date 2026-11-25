@@ -21,8 +21,9 @@
     `message.content` is marked bold — `**DUPLICATE**` / `**NOT DUPLICATE**`
     (markdown `**` is stripped, then a substring search; "NOT DUPLICATE" first —
     otherwise it would match "DUPLICATE"). Answers without a verdict — a failure
-    (safer "not to merge"): the worker keeps both notes and retries on back-off
-    (NFR-3).
+    (safer "not to merge"): release 3.10.0 (P-19) the judge runs on the shared
+    `repair()` cycle - a repair-loop quarantine stop freezes the PAIR row for
+    attention (no back-off retry).
 
     `think` in the request — a history of decisions: at Stage 3.1 the judge did not
     think (fast); after the Phase 8 end-to-end test (2026-08-30) reasoning was
@@ -101,8 +102,13 @@ def _quarantine_message(outcome: RepairOutcome) -> str:
     violation = outcome.violations[0] if outcome.violations else None
     if violation is not None:
         parts.append(f"violation={violation.kind}")
-        if violation.need is not None or violation.got is not None:
-            parts.append(f"need={violation.need} got={violation.got}")
+        numbers = [
+            f"{name}={getattr(violation, name)}"
+            for name in ("need", "got")
+            if getattr(violation, name) is not None
+        ]
+        if numbers:
+            parts.append(" ".join(numbers))
         if violation.detail:
             parts.append(f"detail={violation.detail}")
     return ", ".join(parts)
@@ -164,8 +170,9 @@ class Judge(Protocol):
     def judge(self, text_new: str, text_candidate: str) -> JudgeResult:
         """A verdict on a pair of texts: True — duplicate, False — not duplicate.
 
-                    Inability to give a verdict — a failure (safer "not to merge"): the
-                    worker keeps both notes and retries on back-off (NFR-3).
+                    Inability to give a verdict — a failure (safer "not to merge"):
+                    release 3.10.0 (P-19) — a repair-loop quarantine stop freezes
+                    the PAIR row for attention (no back-off retry).
         """
         ...
 
@@ -309,8 +316,9 @@ class JudgeService:
     def judge(self, text_new: str, text_candidate: str) -> JudgeResult:
         """A verdict on a pair of texts: True — duplicate, False — not duplicate.
 
-                    Inability to give a verdict — a failure (safer "not to merge"): the
-                    worker keeps both notes and retries on back-off (NFR-3).
+                    Inability to give a verdict — a failure (safer "not to merge"):
+                    release 3.10.0 (P-19) — a repair-loop quarantine stop freezes
+                    the PAIR row for attention (no back-off retry).
         """
         if not text_new or not text_new.strip():
             raise ValueError("judge: пустая заметка недопустима")
@@ -526,21 +534,3 @@ class JudgeService:
 
     # --- internal -------------------------------------------------------------
 
-    @staticmethod
-    def _verdict(content: str) -> bool:
-        """Parse the verdict from content (the brief's format: `**DUPLICATE**/…`).
-
-                    Markdown-bold is stripped, case does not matter; search "NOT DUPLICATE"
-                    first (the substring contains "DUPLICATE"), then "DUPLICATE". An answer
-                    without a verdict — a failure: uncertainty is never turned into
-                    "not duplicate".
-        """
-        normalized = " ".join(content.replace("*", " ").upper().split())
-        if "NOT DUPLICATE" in normalized:
-            return False
-        if "DUPLICATE" in normalized:
-            return True
-        raise JudgeError(
-            f"judge gave no verdict DUPLICATE/NOT DUPLICATE: {content[:120]}",
-            outcome=SlotOutcome.OFF_CONTRACT,
-        )
