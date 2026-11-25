@@ -110,23 +110,33 @@ class BoundValidator:
     `app.services.validators` (the guard test checks the identity).
     """
 
-    __slots__ = ("function_name", "_target")
+    __slots__ = ("function_name",)
 
     def __init__(self, function_name: str) -> None:
         self.function_name = function_name
-        self._target: AnswerValidator | None = None
 
     @property
     def target(self) -> AnswerValidator:
-        """The validator function itself (resolved once, then cached)."""
-        if self._target is None:
-            from app.services import validators
+        """The validator function itself (resolved on every call).
 
-            self._target = getattr(validators, self.function_name)
-        return self._target
+        No cache (M-2, review P-06b): a cached target made a monkeypatched
+        validator depend on whether the field had been called before.
+        """
+        from app.services import validators
+
+        return getattr(validators, self.function_name)
 
     def __call__(self, answer: str, ctx: ValidationContext) -> Verdict:
         return self.target(answer, ctx)
+
+    def __eq__(self, other: object) -> bool:
+        """Value semantics (M-3): same bound target - equal fields."""
+        if not isinstance(other, BoundValidator):
+            return NotImplemented
+        return self.target is other.target
+
+    def __hash__(self) -> int:
+        return hash(self.target)
 
 
 @dataclass(frozen=True)
@@ -259,16 +269,6 @@ GENERATIVE_OPERATIONS: tuple[str, ...] = generative_operations(OPERATION_REGISTR
 # client (`SlotSpec.for_decision`) and its own health entry.
 OPERATION_NAMES: tuple[str, ...] = tuple(
     name for name in OPERATION_REGISTRY if name != "decision"
-)
-
-# The generative operations (release 3.10.0, LSBN-E-2): the eight with a
-# generation contract. `embed` (a vector) and `decision` (a probability) are
-# NOT among them (FR-41.15): they keep the capped budget and the old requests.
-# The set is the same as `GENERATIVE_OPERATIONS` (P-06b) - this one is cut by
-# the excluded pair, that one by the validator binding; the guard test of the
-# registry keeps them equal.
-GENERATIVE_OPERATION_NAMES: tuple[str, ...] = tuple(
-    name for name in OPERATION_REGISTRY if name not in ("embed", "decision")
 )
 
 # An operation field -> a SlotSpec attribute (llm_client.SlotSpec): the operation timeout

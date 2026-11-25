@@ -14,7 +14,7 @@ import pytest
 
 from app.config import ConfigError, Settings, get_settings
 from app.services.llm_client import SlotSpec
-from app.services.operations import GENERATIVE_OPERATION_NAMES
+from app.services.operations import GENERATIVE_OPERATIONS
 
 # The eight generative operations (the order of the registry).
 OPERATIONS: tuple[str, ...] = (
@@ -82,8 +82,8 @@ def test_the_defaults_without_the_new_env(tmp_path, monkeypatch) -> None:
 def test_embed_and_decision_stay_capped(tmp_path, monkeypatch) -> None:
     """`embed` and `decision` are not generative - their budget is capped."""
     settings = _settings(tmp_path, monkeypatch)
-    assert "embed" not in GENERATIVE_OPERATION_NAMES
-    assert "decision" not in GENERATIVE_OPERATION_NAMES
+    assert "embed" not in GENERATIVE_OPERATIONS
+    assert "decision" not in GENERATIVE_OPERATIONS
     for operation in ("embed", "decision"):
         assert _spec(operation, settings).budget_mode == "capped"
     # FR-41.15: the real decision slot (the factory of the client) is capped.

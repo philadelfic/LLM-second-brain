@@ -74,7 +74,7 @@ import httpx
 from app.config import Settings
 from app.services.operations import (
     DEFAULT_PROVIDER,
-    GENERATIVE_OPERATION_NAMES,
+    GENERATIVE_OPERATIONS,
     OPERATION_FIELD_DEFAULTS,
     OPERATION_REGISTRY,
     SPEC_FIELDS,
@@ -272,7 +272,7 @@ def _budget_mode_and_reason(
             of the judge: the limit is not sent).
 
     """
-    mode = "unlimited" if operation in GENERATIVE_OPERATION_NAMES else "capped"
+    mode = "unlimited" if operation in GENERATIVE_OPERATIONS else "capped"
     reason: str | None = None
     explicit_mode = str(values.get("budget_mode") or "").strip().lower()
     if explicit_mode == "capped":
@@ -414,7 +414,7 @@ class SlotSpec:
         # P-04: the effective window of the operation - the declared context or
         # the code default (the warning at startup says so).
         declared = int(values.get("context_tokens") or 0)
-        if operation in GENERATIVE_OPERATION_NAMES:
+        if operation in GENERATIVE_OPERATIONS:
             updates["window_tokens"] = (
                 declared if declared > 0 else DEFAULT_CONTEXT_TOKENS
             )
