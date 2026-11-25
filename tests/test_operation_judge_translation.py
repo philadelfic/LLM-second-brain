@@ -41,7 +41,7 @@ from fakes import (
 
 from app.config import get_settings
 from app.services.classifier import Classification
-from app.services.judge import JudgeError, JudgeService
+from app.services.judge import JudgeService
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.promotion import (
