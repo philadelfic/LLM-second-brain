@@ -28,6 +28,12 @@ from typing import TYPE_CHECKING, NamedTuple
 # this module (a cycle is not possible).
 SLOT_MODEL_OPERATION = "operation"
 
+# The default effective context window (release 3.10.0, LSBN-E-2, P-04): the
+# window of a generative operation when the operator did not declare
+# `<OP>_CONTEXT_TOKENS` (the warning at startup says so - the D-14 guard).
+# The request always carries it (`options.num_ctx`).
+DEFAULT_CONTEXT_TOKENS = 32768
+
 if TYPE_CHECKING:  # annotation only - the module stays pure (no domain)
     from app.config import Settings
 
@@ -102,6 +108,12 @@ class Budgets(NamedTuple):
     sent_budget: int
     answer_source: str
     reasoning_source: str
+    # Release 3.10.0 (LSBN-E-2, P-02): the budget mode of the call and the
+    # reason of a degradation to `capped` (spec 6.6). The mode says what the
+    # transport does with the limit: `unlimited` - no limit is sent at all;
+    # `capped` - the limit is sent, as before.
+    budget_mode: str = "capped"
+    budget_mode_reason: str | None = None
 
 
 def resolve_budgets(
@@ -114,6 +126,9 @@ def resolve_budgets(
     reserve_tokens: int,
     defensive_cap: int,
     think_enabled: bool,
+    budget_mode: str = "capped",
+    budget_mode_reason: str | None = None,
+    window_tokens: int | None = None,
 ) -> Budgets:
     """The split answer and reasoning budgets (LSBN-T-33, arch §6.1).
 
@@ -152,18 +167,49 @@ def resolve_budgets(
         reasoning_source = SOURCE_CONTEXT
     else:
         reasoning_budget, reasoning_source = 0, SOURCE_LEGACY
+    sent_limit: int | None = None
+    if budget_mode == "unlimited":
+        # Release 3.10.0 (LSBN-E-2, P-02): the unlimited mode - the limit of the
+        # generation is NOT sent, so `sent_budget` is only the target of the
+        # check: the room of the effective window (P-04: the declared context
+        # or the code default).
+        effective = window_tokens if window_tokens is not None else context_tokens
+        room = effective - prompt_tokens - reserve_tokens
+        if room > 0:
+            return Budgets(
+                answer_budget=answer_budget,
+                reasoning_budget=reasoning_budget,
+                sent_budget=max(1, min(room, defensive_cap)),
+                answer_source=answer_source,
+                reasoning_source=reasoning_source,
+                budget_mode="unlimited",
+                budget_mode_reason=budget_mode_reason,
+            )
+        # The window does not fit the prompt and the reserve - the previous
+        # (capped) mechanism, with an explicit reason (spec 6.6).
+        budget_mode = "capped"
+        budget_mode_reason = budget_mode_reason or "window_too_small"
+        # LSBN-F-41 (M-4): the sent limit must fit the window - the known
+        # window (the code default 32768) is the bound of the degradation; the
+        # sent limit is counted from the window, not from the legacy cap.
+        sent_limit = effective
+
     if not think_enabled or context_tokens <= 0:
         sent_budget = answer_budget
     else:
         sent_budget = max(
             1, min(answer_budget + reasoning_budget, window, defensive_cap)
         )
+    if sent_limit is not None and sent_limit > 0:
+        sent_budget = min(sent_budget, sent_limit)
     return Budgets(
         answer_budget=answer_budget,
         reasoning_budget=reasoning_budget,
         sent_budget=sent_budget,
         answer_source=answer_source,
         reasoning_source=reasoning_source,
+        budget_mode="capped",
+        budget_mode_reason=budget_mode_reason,
     )
 
 
@@ -260,6 +306,26 @@ FINGERPRINT_FIELDS: tuple[str, ...] = (
     "decision_model",
     "decision_threshold",
     "decision_uncertainty_zone",
+    # Release 3.10.0 (LSBN-E-2, P-22): the budget knobs of the eight generative
+    # operations - the rounds of the repair cycle and the budget mode. A change
+    # of either is "the cause went away" too (the order of the fields above is
+    # not changed).
+    "summarize_max_rounds",
+    "summarize_budget_mode",
+    "title_max_rounds",
+    "title_budget_mode",
+    "merge_max_rounds",
+    "merge_budget_mode",
+    "split_max_rounds",
+    "split_budget_mode",
+    "classify_max_rounds",
+    "classify_budget_mode",
+    "describe_max_rounds",
+    "describe_budget_mode",
+    "judge_max_rounds",
+    "judge_budget_mode",
+    "structure_judge_max_rounds",
+    "structure_judge_budget_mode",
 )
 
 # The decision-slot field defaults (arch §8). The slot itself arrives with the

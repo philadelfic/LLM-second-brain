@@ -117,8 +117,13 @@ def test_known_nodes_in_user_message(monkeypatch) -> None:
 
 
 def test_payload_small_num_predict_and_think_false(monkeypatch) -> None:
-    """Маленький бюджет JSON-разметки и think:false (без рассуждений)."""
-    settings = make_settings(monkeypatch)
+    """Маленький бюджет JSON-разметки и think:false (без рассуждений).
+
+    Релиз 3.10.0 (LSBN-E-2, P-03): режим бюджета по умолчанию — `unlimited`
+    (лимит генерации не отправляется), поэтому тест контракта тела запроса
+    включает режим `capped` явно.
+    """
+    settings = make_settings(monkeypatch, CLASSIFY_BUDGET_MODE="capped")
     body = ok_body('{"hint_path": null, "confidence": 0.0}')
     service, recorder = make_service(settings, [httpx.Response(200, json=body)])
     service.classify(NOTE, KNOWN)

@@ -182,7 +182,9 @@ def test_think_field_absent_when_enabled(monkeypatch) -> None:
 
 
 def test_stream_disabled_and_generation_params(monkeypatch) -> None:
-    settings = make_settings(monkeypatch)
+    # Релиз 3.10.0 (LSBN-E-2, P-03): контракт тела запроса — в режиме
+    # `capped` (по умолчанию режим бюджета — `unlimited`).
+    settings = make_settings(monkeypatch, JUDGE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.judge(TEXT_NEW, TEXT_CANDIDATE)
     payload = last_payload(recorder)
@@ -195,8 +197,12 @@ def test_stream_disabled_and_generation_params(monkeypatch) -> None:
 def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
     """Ollama-пейлоад прежний МИНУС keep_alive (решение №6): ключи и их
     порядок как в v2.0 (model, messages, stream, num_predict, temperature)
-    плюс "think": false в конце (дефолт JUDGE_THINK=false)."""
-    settings = make_settings(monkeypatch)
+    плюс "think": false в конце (дефолт JUDGE_THINK=false).
+
+    Релиз 3.10.0 (LSBN-E-2, P-03): контракт тела запроса — в режиме
+    `capped` (по умолчанию режим бюджета — `unlimited`).
+    """
+    settings = make_settings(monkeypatch, JUDGE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.judge(TEXT_NEW, TEXT_CANDIDATE)
     expected = {
@@ -211,7 +217,12 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
             },
         ],
         "stream": False,
-        "options": {"num_predict": 256, "temperature": 0.1},
+        "options": {
+            "num_predict": 256,
+            "temperature": 0.1,
+            # LSBN-E-2 (P-04): окно объявлено всегда — умолчание кода.
+            "num_ctx": 32768,
+        },
         "think": False,
     }
     assert recorder.requests[0].read() == json.dumps(

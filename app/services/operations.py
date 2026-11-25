@@ -58,6 +58,11 @@ OPERATION_FIELDS: tuple[str, ...] = (
     "timeout_sec",
     "context_tokens",
     "model_type",
+    # Release 3.10.0 (LSBN-E-2, P-01): the budget knobs of the operation -
+    # `<OP>_BUDGET_MODE`, `<OP>_MAX_ROUNDS`, `<OP>_WATCHDOG_SEC`.
+    "budget_mode",
+    "max_rounds",
+    "watchdog_sec",
 )
 
 # --- the operation registry (release 3.9.0, LSBN-S-5) ----------------------
@@ -190,6 +195,13 @@ OPERATION_NAMES: tuple[str, ...] = tuple(
     name for name in OPERATION_REGISTRY if name != "decision"
 )
 
+# The generative operations (release 3.10.0, LSBN-E-2): the eight with a
+# generation contract. `embed` (a vector) and `decision` (a probability) are
+# NOT among them (FR-41.15): they keep the capped budget and the old requests.
+GENERATIVE_OPERATION_NAMES: tuple[str, ...] = tuple(
+    name for name in OPERATION_REGISTRY if name not in ("embed", "decision")
+)
+
 # An operation field -> a SlotSpec attribute (llm_client.SlotSpec): the operation timeout
 # lands in the client read timeout; the rest map by name.
 SPEC_FIELDS: dict[str, str] = {
@@ -203,6 +215,10 @@ SPEC_FIELDS: dict[str, str] = {
     "timeout_sec": "read_timeout",
     "context_tokens": "context_tokens",
     "model_type": "model_type",
+    # Release 3.10.0 (LSBN-E-2, P-01): the budget knobs of the operation.
+    "budget_mode": "budget_mode",
+    "max_rounds": "max_rounds",
+    "watchdog_sec": "watchdog_sec",
 }
 
 # The code defaults of the operation fields (the lowest chain layer - BEFORE the SlotSpec default):
@@ -388,6 +404,10 @@ def resolve_operation(
     values: dict[str, object] = {}
     for field in OPERATION_FIELDS:
         value = getattr(settings, _settings_field(operation, field), None)
+        if field == "budget_mode" and isinstance(value, str):
+            # The mode is a closed set - the value is normalized here, so the
+            # chain and the client see the same spelling.
+            value = value.strip().lower()
         if value is None or (isinstance(value, str) and not value.strip()):
             # LSBN-S-19: an empty value is "not set" (the rule of the config
             # validator) — the source of an unset value must be `default`,
