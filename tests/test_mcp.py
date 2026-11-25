@@ -54,13 +54,17 @@ TOKEN = TEST_ENV["MCP_AUTH_TOKEN"]
 # живут per-worker: фиксированные порты сталкивались между воркерами (тесты
 # коннектились к чужому серверу/БД). Шаг 4 = 3 порта этого файла + 1 слот
 # module-фикстуре test_logging.py, чтобы и между файлами порты не пересекались.
+# LSBN-D-28: порт chunk-сервера был 18768 — тот же, что у test_logging.py
+# (LOG_SERVER_PORT = 18768 + 4*worker): файлы делили порт, и module-фикстура
+# test_logging отвечала на /health запросом ЧУЖОГО сервера, а её собственный
+# subprocess падал на bind. Chunk-сервер уведён в отдельный диапазон.
 _XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "")
 _WORKER_INDEX = int(_XDIST_WORKER[2:]) if _XDIST_WORKER else 0
 PORT_STRIDE = 4
 SERVER_PORT = 18765 + PORT_STRIDE * _WORKER_INDEX
 CUSTOM_PORT = 18766 + PORT_STRIDE * _WORKER_INDEX
 NS_PORT = 18767 + PORT_STRIDE * _WORKER_INDEX
-CHUNK_PORT = 18768 + PORT_STRIDE * _WORKER_INDEX
+CHUNK_PORT = 18900 + PORT_STRIDE * _WORKER_INDEX
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
