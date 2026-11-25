@@ -3,7 +3,8 @@
     One place where each of the eight generative operations CHECKS and PARSES
     the model's answer in a single call (design D-1: today every service fuses
     the check with the parse - `classifier._parse`, `promotion._parse`,
-    `judge._verdict`, `summary._incomplete_reason`; splitting the two roles
+    `judge._verdict`, `summary._incomplete_reason` (for the last one the parts
+    formulas now come from `parts_contract`, P-10); splitting the two roles
     apart would let them drift, so one callable answers both questions and
     `validate()` is a thin wrapper over it).
 
@@ -21,12 +22,11 @@
     the empty/normalization contract; P-07 - summarize/title; P-08 -
     judge/structure_judge; P-09 - classify/describe; P-10b - merge/split.
 
-    Integration note: the parts-coverage helpers and the delimiter parser are
-    imported from `summary.py` until lot D lands `parts_contract.py` (P-10);
-    wave 3 re-points this import when the services move onto the shared repair
-    loop (P-15/P-18). The formulas stay literally the same as the live
-    merge/split checks (`summary._incomplete_reason`) so the validator and the
-    parser cannot diverge.
+    Integration note: the parts-coverage helpers and the delimiter parser live
+    in `parts_contract.py` (P-10, landed with lot C) and are imported from
+    there; they are the live formulas the merge/split checks use
+    (`summary._incomplete_reason`, which moves onto the shared repair loop in
+    wave 3, P-15/P-18), so the validator and the parser cannot diverge (D-1).
 """
 
 from __future__ import annotations
@@ -744,25 +744,27 @@ def _validate_parts(answer: str, ctx: ValidationContext, operation: str) -> Verd
             value - the list of the parts' texts (the titles are a separate
             `title` operation, not part of this answer contract).
 
-            The summary-module import is deliberately LAZY: `summary` moves onto
-            the shared repair loop in wave 3 (P-15/P-18) and `repair` imports
-            this module - a module-level import would close a cycle. The
-            imported names (`facts_coverage`, `merge_coverage`,
-            `_parse_parts_by_delimiter`, the coverage constants) are THE live
-            formulas, so the validator cannot diverge from the parser (D-1);
-            when lot D lands `parts_contract.py` (P-10) this import re-points
-            there.
+            The import is deliberately LAZY: the parts contract leaf
+            (`parts_contract`, P-10) is the shared source now, while `summary`
+            (only `SummaryError` is still needed from it) must stay lazy -
+            `summary` moves onto the shared repair loop in wave 3 (P-15/P-18)
+            and `repair` imports this module, so a module-level import would
+            close a cycle. The imported names (`facts_coverage`,
+            `merge_coverage`, `_parse_parts_by_delimiter`, the coverage
+            constants) are THE live formulas, so the validator cannot diverge
+            from the parser (D-1); lot C has landed `parts_contract.py` and
+            this import points there.
     """
-    from app.services.summary import (
+    from app.services.parts_contract import (
         MERGE_COVERAGE_MIN,
         SPLIT_FACTS_FLOOR,
-        SPLIT_PART_MIN_CHARS,
         SPLIT_PARTS_SLACK,
-        SummaryError,
         _parse_parts_by_delimiter,
         facts_coverage,
         merge_coverage,
     )
+    from app.services.prompts import SPLIT_PART_MIN_CHARS
+    from app.services.summary import SummaryError
 
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
