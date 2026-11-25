@@ -28,7 +28,9 @@ Fields of an operation (append to the prefix): `_PROVIDER`, `_BASE_URL`,
 `_API_KEY`, `_MODEL`, `_MODEL_TYPE`, `_THINK`, `_NUM_PREDICT`,
 `_REASONING_NUM_PREDICT`, `_TIMEOUT_SEC`, `_CONTEXT_TOKENS`, `_ENABLED`,
 `_PAUSE_SEC`, `_PAUSE_AFTER`. Every field has its own default; there is no
-inherited group value any more.
+inherited group value any more. The only chain left is between two
+OPERATIONS (`STRUCTURE_JUDGE_THINK` -> `JUDGE_THINK`) — it is written in the
+Judge table below.
 
 - **Provider** is `ollama` (native API) or `openai` (OpenAI-compatible API
   with Bearer). Validation: `*_PROVIDER` ∈ {`ollama`, `openai`};
@@ -175,7 +177,7 @@ operation names starts without them.
 | `JUDGE_TIMEOUT_SEC` | `30` | client read timeout (prod — `900`) |
 | `JUDGE_CONTEXT_TOKENS` | `0` | the context window of the judge model (`0` = unknown) |
 | `JUDGE_NO_OUTPUT_LIMITS` | `false` | the judge answers without the output limits (the release 3.10.0 made the flag act on the `judge` operation itself) |
-| `STRUCTURE_JUDGE_*` | — | the same fields for the structural gate (it inherits `JUDGE_THINK` while `STRUCTURE_JUDGE_THINK` is unset) |
+| `STRUCTURE_JUDGE_*` | — | the fields of the structural gate (its own env; `STRUCTURE_JUDGE_THINK` wins, an explicitly set `JUDGE_THINK` is the fallback — the chain of the OPERATIONS, not of a group) |
 
 ### Answer vs reasoning budget (3.5, LSBN-T-33)
 

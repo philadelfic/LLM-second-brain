@@ -22,6 +22,7 @@ from app.services.operations import (
     OPERATION_FIELDS,
     OPERATION_REGISTRY,
     env_name,
+    resolve_operation,
     unknown_operation_warnings,
 )
 
@@ -153,3 +154,57 @@ def test_the_docs_carry_the_transition_table() -> None:
     assert "EMBEDDING_MODEL" in text
     assert "EMBED_MODEL" in text
     assert "3.10.0" in text
+
+
+# --- the old group names are inert (release 3.10.0, LSBN-S-21) ---------------
+
+
+def test_the_old_group_names_are_not_read_by_the_configuration(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """Имя группы не читается вовсе: такого поля в конфигурации нет."""
+    settings = _settings(
+        clean_env,
+        SUMMARY_MODEL="old-model",
+        EMBEDDING_MODEL="old-embed",
+        SUMMARY_BASE_URL="http://old.test:9",
+    )
+    for field in (
+        "summary_model",
+        "embedding_model",
+        "summary_base_url",
+        "embedding_base_url",
+    ):
+        assert field not in type(settings).model_fields
+        assert not hasattr(settings, field)
+
+
+def test_the_old_group_name_does_not_reach_the_operation(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """The value of the group does not act: the operation keeps its own."""
+    settings = _settings(clean_env, SUMMARY_MODEL="old-model")
+    _values, sources = resolve_operation("summarize", settings)
+    assert sources["model"] == "default"
+
+
+def test_the_startup_with_the_old_name_is_not_fatal(
+    clean_env: pytest.MonkeyPatch,
+) -> None:
+    """The contour comes up: a leftover group value is not a fatal error."""
+    settings = _settings(clean_env, SUMMARY_MODEL="old-model")
+    assert settings.summarize_model != "old-model"
+
+
+def test_the_old_group_names_are_not_operation_names() -> None:
+    """The old groups are the prefixes no operation claims."""
+    for group in ("summary", "embedding"):
+        assert group not in OPERATION_REGISTRY
+        assert group not in KNOWN_ENV_PREFIXES
+
+
+def test_no_new_env_prefix_was_introduced() -> None:
+    """No OPERATION_* / SLOT_MODEL_* env name: the names are `<OP>_*` only."""
+    for field in Settings.model_fields:
+        assert not field.upper().startswith("OPERATION_")
+        assert not field.upper().startswith("SLOT_MODEL_")
