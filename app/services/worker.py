@@ -4290,6 +4290,39 @@ class BackgroundWorker:
                 )
                 continue
             except SummaryError as exc:
+                if getattr(exc, "stop_reason", None) in QUARANTINE_STOPS:
+                    # I-1 (release 3.10.0 review; FR-40.14): the cycle
+                    # quarantine of merge (a timeout / eaten budget — one
+                    # round) carries `deferred` (OQ-4) in repair_result: the
+                    # pair is DEFERRED with the numbers, not retried as
+                    # dedup_merge_failed.
+                    self._mark_job_done(job["id"])
+                    done += 1
+                    self._log_slot_failure(
+                        self._job_name("merge"),
+                        self._operation_slot("merge"),
+                        outcome_of(exc),
+                        event="dedup_merge_deferred",
+                        message=(
+                            "dedup: merge quarantined by the repair cycle "
+                            f"after {getattr(exc, 'rounds', 0)} round(s) "
+                            f"({getattr(exc, 'stop_reason', None)}) — "
+                            "pair deferred, both notes kept"
+                        ),
+                        older_id=older_id,
+                        note_id=note_id,
+                        detail=str(exc),
+                        meta=getattr(exc, "meta", None),
+                    )
+                    self._defer_merge_pair(
+                        older_id,
+                        note_id,
+                        reason=str(exc),
+                        rounds=int(getattr(exc, "rounds", 0) or 0),
+                        stop_reason=getattr(exc, "stop_reason", None),
+                        violation=getattr(exc, "violation", None),
+                    )
+                    continue
                 self._log_slot_failure(
                     self._job_name("merge"),
                     self._operation_slot("merge"),

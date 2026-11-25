@@ -356,14 +356,14 @@ def test_non_object_json_raises(monkeypatch) -> None:
     content из такого ответа не извлечь — отказ, не суммари."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=[1, 2])])
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
 def test_missing_message_raises(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json={"done": True})])
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
@@ -382,7 +382,7 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
         service, _ = make_service(
             settings, [httpx.Response(200, json=_empty_body(content))]
         )
-        with pytest.raises(SummaryError, match="пустой content"):
+        with pytest.raises(SummaryError, match="nothing saved"):
             service.summarize(NOTE)
         assert service.last_attempt_ok is False
 
@@ -390,16 +390,20 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
 def test_empty_content_with_thinking_is_empty(monkeypatch) -> None:
     """Release 3.10.0 (P-13, spec 6.7): content пуст при `stop` и thinking —
     это `empty` (нарушение `empty_with_thinking`, ремонт в треде волны 3),
-    а не «съеденный бюджет»: исход EMPTY."""
+    а не «съеденный бюджет»: ремонт в треде, без прогресса — карантин
+    цикла (no_progress); исход — по `outcome_for`."""
     from app.services.slot_outcome import SlotOutcome
 
     settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body(""))]
     )
-    with pytest.raises(SummaryError, match="пустой content") as exc_info:
+    with pytest.raises(SummaryError, match="nothing saved") as exc_info:
         service.summarize(NOTE)
-    assert exc_info.value.outcome is SlotOutcome.EMPTY
+    assert exc_info.value.outcome is SlotOutcome.OFF_CONTRACT
+    assert exc_info.value.stop_reason == "no_progress"
+    assert exc_info.value.violation is not None
+    assert exc_info.value.violation.kind == "empty_with_thinking"
     assert service.last_attempt_ok is False
 
 
@@ -408,7 +412,7 @@ def test_non_string_content_raises(monkeypatch) -> None:
     service, _ = make_service(
         settings, [httpx.Response(200, json={"message": {"content": 42}})]
     )
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
@@ -427,7 +431,7 @@ def test_read_timeout_raises(monkeypatch) -> None:
     """Таймаут > SUMMARIZE_TIMEOUT_SEC — отказ (бюджет времени не бесконечен)."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.ReadTimeout("медленно", request=None)])
-    with pytest.raises(SummaryError, match="недоступен"):
+    with pytest.raises(SummaryError, match="(timeout)"):
         service.summarize(NOTE)
 
 
@@ -607,7 +611,7 @@ def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
     service, _ = make_service(
         make_settings(monkeypatch), [httpx.Response(200, json=_empty_body(""))]
     )
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete after"):
         service.merge(TEXT_A, TEXT_B)
 
     service, _ = make_service(
@@ -685,7 +689,7 @@ def test_empty_runaway_is_a_summary_error(monkeypatch, thinking) -> None:
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
     with pytest.raises(SummaryError) as excinfo:
         service.summarize(NOTE)
-    assert excinfo.value.outcome == SlotOutcome.TRUNCATED
+    assert excinfo.value.outcome == SlotOutcome.TIMEOUT  # outcome_for("runaway")
     assert excinfo.value.meta is not None
     assert excinfo.value.meta.stop_reason == "runaway"
     assert service.last_attempt_ok is False

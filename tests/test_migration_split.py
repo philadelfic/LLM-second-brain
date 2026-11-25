@@ -282,6 +282,65 @@ class TestSplitJob:
         assert stat["attention"] == 2
         assert _service(summarizer).queue_empty() is False
 
+    def test_nested_title_quarantine_attends_immediately(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """I-2 (ревью 3.10.0; OQ-5, FR-40.15): карантин ВЛОЖЕННОГО title
+        (SummaryError от split с stop_reason из QUARANTINE_STOPS) — неудача
+        всей нарезки: attention СРАЗУ, на первом проходе, а не лестница из
+        8 попыток; запись несёт числа нарушения и ФАКТИЧЕСКОЕ число попыток
+        (M-3). Настоящий SummaryService: части валидны с первого раунда,
+        заголовок части дважды невалиден (TITLE_MAX_ROUNDS=2)."""
+        _split_settings(monkeypatch, TITLE_MAX_ROUNDS="2")
+        # Свой источник: части обязаны НАКРЫВАТЬ исход (порог фактов), иначе
+        # нарезка уйдёт в карантин по low_coverage, не дойдя до заголовков.
+        settings = get_settings()
+        sentence = (
+            "Заметка про миграцию: бэкап кластера завершён в 03:00, "
+            "хост db.internal:5432, релиз 3.6.3 проверен. "
+        )
+        source = sentence * 20  # ~2000 знаков > 1500 — кандидат нарезки
+        init_db(settings, note_chars=20000)
+        with session(settings) as conn, transaction(conn):
+            conn.execute("INSERT INTO notes(id, text) VALUES (2, ?)", (source,))
+        _env(monkeypatch, 1500)
+        run_startup_migration(get_settings(), startup_plan(get_settings()))
+        half = sentence * 10  # ~1000 знаков — обе части в лимите, накрытие 1.0
+        bad_title = _title_body("Слишком длинный заголовок части из шести слов")
+        recorder = _Recorder(
+            [
+                _parts_body([{"text": half}, {"text": half}]),
+                bad_title,
+                bad_title,
+            ]
+        )
+        service = SummaryService(
+            get_settings(), transport=httpx.MockTransport(recorder.handler)
+        )
+        with caplog.at_level(logging.INFO, logger="app"):
+            assert _service(service).process_batch() == 1  # только заметка 2
+
+        assert recorder.calls == 3  # нарезка + 2 раунда заголовка части
+        assert _statuses()[2][0] == "карантин"
+        events = [
+            r
+            for r in caplog.records
+            if getattr(r, "event", None) == "migration_split_attention"
+        ]
+        assert len(events) == 1  # attention на ПЕРВОМ проходе (FR-40.15)
+        assert getattr(events[0], "attempts") == 1  # фактическое число (M-3)
+        assert getattr(events[0], "violation_kind") == "too_many_words"
+        assert getattr(events[0], "need") is not None
+        assert getattr(events[0], "got") is not None
+        with session(get_settings()) as conn:
+            row = conn.execute(
+                f"SELECT attention FROM {MIGRATION_NOTES_TABLE} WHERE old_id = 2"
+            ).fetchone()
+        assert int(row["attention"]) == 1
+        # Повторный проход не берёт ничего и НЕ зовёт модель.
+        assert _service(service).process_batch() == 0
+        assert recorder.calls == 3
+
     def test_judge_transient_reuses_cached_parts(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -466,7 +525,9 @@ def _parts_body(parts: list[dict]) -> httpx.Response:
     LSBN-S-21 (3.10.0): контракт операции `split` — разделитель (свободный
     текст); заголовки частей приходят отдельным вызовом операции `title`.
     """
-    content = SPLIT_PARTS_DELIMITER.join(part["text"] for part in parts)
+    content = f"\n{SPLIT_PARTS_DELIMITER}\n".join(
+        part["text"] for part in parts
+    )
     return httpx.Response(
         200,
         json={

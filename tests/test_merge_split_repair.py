@@ -160,9 +160,58 @@ def test_claim_names_part_number_and_sizes(
     # whitespace stripped).
     oversized_len = len(oversized.strip())
     claim = provider.bodies[1]["messages"][3]["content"]
-    assert "2" in claim
+    # M-2 (review): the claim must DISTINGUISH the part it names — a bare "2"
+    # substring is true for a claim to any part (it also matches "5312").
+    assert "Часть 2" in claim
+    assert "Часть 1" not in claim
     assert str(oversized_len) in claim
     assert "5000" in claim
+
+
+def test_empty_answer_gets_the_no_parts_claim_round(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR-40.13 for merge: empty content (done_reason=stop) is the `no_parts`
+    violation — the cycle continues with a claim (4 messages on round 2),
+    not a SummaryError back-off retry."""
+    settings = _settings(tmp_path, monkeypatch, MERGE_MAX_ROUNDS="2")
+    round2 = f"{TEXT_A}\n{DELIMITER}\n{TEXT_B}"
+    provider = _ScriptedProvider({"merge": ["", round2]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    result = service.merge(TEXT_A, TEXT_B)
+
+    assert provider.calls["merge"] == 2
+    assert result.rounds == 2
+    messages = provider.bodies[1]["messages"]
+    assert len(messages) == 4
+    assert messages[2]["content"] == "(пустой ответ)"  # the empty answer, quoted by its marker
+    assert messages[3]["role"] == "user"
+    assert messages[3]["content"]  # the no_parts claim is there
+
+
+def test_split_twice_invalid_is_merge_incomplete_with_numbers(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-5 (review): the split quarantine through the SHARED loop, on the REAL
+    service: two invalid answers — `MergeIncompleteError` with the loop's
+    numbers (`rounds`, `stop_reason`, `violation`)."""
+    settings = _settings(tmp_path, monkeypatch, SPLIT_MAX_ROUNDS="2")
+    provider = _ScriptedProvider(
+        {"split": ["ответ без разделителя", "совсем другой ответ без разделителя"]}
+    )
+    service = SummaryService(settings, transport=provider.transport)
+
+    with pytest.raises(MergeIncompleteError) as exc_info:
+        service.split(TEXT_A)
+
+    assert provider.calls["split"] == 2
+    assert exc_info.value.rounds == 2
+    assert exc_info.value.stop_reason == "rounds_exhausted"
+    assert exc_info.value.violation is not None
+    # A delimiter-less answer parses as ONE scrap part (below the floor):
+    # the validator's first violation is `short_part` (+ low_coverage).
+    assert exc_info.value.violation.kind == "short_part"
 
 
 def test_part1_violated_after_part2_claim(

@@ -110,6 +110,7 @@ from app.services.repair import (
     NO_PROGRESS,
     ROUNDS_EXHAUSTED,
     STATUS_OK,
+    RepairError,
     RepairOutcome,
     outcome_for,
     repair,
@@ -670,24 +671,51 @@ class SummaryService:
                 system_prompt, user_text, operation=operation, followups=pairs
             )
 
-        return repair(
-            call,
-            system_prompt,
-            user_text,
-            validator,
-            ctx,
-            operation=operation,
-            job=operation,
-            max_rounds=spec.max_rounds,
-            carrier=self._carrier_of(operation),
-            sources=tuple(sources),
-            slot=spec.name,
-            model=spec.model,
-            provider=spec.provider,
-            model_type=spec.model_type,
-            budget_mode=spec.budget_mode,
-            budget_mode_reason=spec.budget_mode_reason,
-        )
+        try:
+            return repair(
+                call,
+                system_prompt,
+                user_text,
+                validator,
+                ctx,
+                operation=operation,
+                job=operation,
+                max_rounds=spec.max_rounds,
+                carrier=self._carrier_of(operation),
+                sources=tuple(sources),
+                slot=spec.name,
+                model=spec.model,
+                provider=spec.provider,
+                model_type=spec.model_type,
+                budget_mode=spec.budget_mode,
+                budget_mode_reason=spec.budget_mode_reason,
+            )
+        except LLMError as exc:
+            # A client refusal the cycle cannot act on (auth, unreachable,
+            # HTTP 5xx) escapes the loop (`repair` re-raises it): the domain
+            # error for the callers' `except SummaryError` blocks. The client
+            # text is preserved (decision #4: the HTTP status, the slot
+            # address, the {SLOT}_API_KEY hint); the call outcome —
+            # `classify_llm_error` (#39, arch §6.4).
+            raise SummaryError(
+                str(exc), outcome=classify_llm_error(exc), meta=exc.meta
+            ) from exc
+        except RepairError as exc:
+            # The validator crash (NFR-11) is a wiring bug, not a model's
+            # answer: the loop has already written the type, the message and
+            # the traceback to the journal; here it becomes the domain error
+            # with the round's numbers, so the existing `except SummaryError`
+            # blocks work (the design §4.3 promise). `stop_reason=off_contract`
+            # — the acting non-transient route (attention / deferral at the
+            # ceiling), not a repeat of the same answer.
+            job_outcome = exc.outcome
+            raise SummaryError(
+                f"{operation}: {exc}",
+                outcome=SlotOutcome.OFF_CONTRACT,
+                meta=job_outcome.meta if job_outcome is not None else None,
+                rounds=job_outcome.rounds if job_outcome is not None else 0,
+                stop_reason=exc.stop_reason,
+            ) from exc
 
     @staticmethod
     def _carrier_of(operation: str) -> str:
@@ -928,13 +956,15 @@ class SummaryService:
                 followups=followups,
             )
         except LLMError as exc:
-            # The client text is preserved: HTTP status, the slot address, the
-            # {SLOT}_API_KEY hint on an auth failure (decision #4). The call outcome
-            # (#39, arch §6.4) — a single outcome type at the service boundary.
-            self.last_meta = exc.meta  # call metadata for diagnostics
-            raise SummaryError(
-                str(exc), outcome=classify_llm_error(exc), meta=exc.meta
-            ) from exc
+            # Call metadata for diagnostics; the refusal itself stays an
+            # LLMError — the REPAIR CYCLE classifies the transport facts
+            # (empty → a claim round, timeout / eaten budget / the client's
+            # stop_reason → a one-round quarantine, FR-40.13/40.14). The
+            # translation into the domain SummaryError happens OUTSIDE
+            # `repair()` (`_repair_job`) — the pre-cycle conversion here made
+            # the cycle's branches dead (the review I-1).
+            self.last_meta = exc.meta
+            raise
         self.last_meta = result.meta
         # The thinking/reasoning_content field goes only into the call metadata:
         # we read only content. The character safety net is no longer needed here:

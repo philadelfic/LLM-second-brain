@@ -75,6 +75,7 @@ from app.services import jobs
 from app.services.judge import JudgeError
 from app.services.slot_outcome import SlotOutcome, outcome_of
 from app.services.parts_contract import SPLIT_FACTS_FLOOR, facts_coverage
+from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
     MergeIncompleteError,
     SummaryError,
@@ -483,9 +484,33 @@ class MigrationService:
                         f"{getattr(exc, 'rounds', 0)} round(s) "
                         f"({getattr(exc, 'stop_reason', None)})"
                     ),
+                    attempts=attempts,
+                    violation=getattr(exc, "violation", None),
                 )
                 return "quarantined"
             except SummaryError as exc:
+                if getattr(exc, "stop_reason", None) in QUARANTINE_STOPS:
+                    # I-2 (release 3.10.0 review; OQ-5, FR-40.15): the cycle
+                    # quarantine of the split itself (a timeout / eaten
+                    # budget) or of the NESTED title (rounds exhausted) is
+                    # the failure of the whole split — attention IMMEDIATELY,
+                    # not the attempt ladder: the ladder re-splits and
+                    # re-titles the note up to slot_max_attempts ×
+                    # (1 + TITLE_MAX_ROUNDS) model answers.
+                    self._clear_cached(active, old_id)
+                    self._to_attention(
+                        active,
+                        old_id,
+                        str(exc),
+                        why=(
+                            "the split was quarantined by the repair cycle: "
+                            f"{getattr(exc, 'rounds', 0)} round(s) "
+                            f"({getattr(exc, 'stop_reason', None)})"
+                        ),
+                        attempts=attempts,
+                        violation=getattr(exc, "violation", None),
+                    )
+                    return "quarantined"
                 return self._slot_failure(active, old_id, exc, attempts)
             parts = [(part.title, part.text) for part in result.parts]
             self._store_cached(active, old_id, text, parts)
@@ -630,6 +655,8 @@ class MigrationService:
         reason: str,
         *,
         why: str = "attempts exhausted",
+        attempts: int | None = None,
+        violation: Any = None,
     ) -> None:
         """Freeze the note in attention (#39; release 3.10.0, OQ-5: also the
         immediate freeze of a split that did not converge).
@@ -639,7 +666,12 @@ class MigrationService:
                     the cached parts are dropped (a human will re-decide), the
                     warnings record carries the reason. `why` names the cause for
                     the journal line (the attempt-ladder ceiling or the OQ-5
-                    immediate attention).
+                    immediate attention). `attempts` — the row's count BEFORE the
+                    freeze (the SQL below bumps it): the record carries the
+                    ACTUAL number, not the ceiling constant (the review M-3);
+                    None — the ladder ceiling, where slot_max_attempts IS the
+                    fact. `violation` — the last violation of the cycle
+                    quarantine: its kind and need/got go into the record.
         """
         active.execute(
             f"UPDATE {MIGRATION_NOTES_TABLE} "
@@ -649,12 +681,23 @@ class MigrationService:
             f"WHERE old_id = ?",
             (reason[:500], old_id),
         )
+        if attempts is not None:
+            actual_attempts = int(attempts) + 1  # the UPDATE above bumps it
+        else:
+            actual_attempts = self._settings.slot_max_attempts
+        fields: dict[str, Any] = {
+            "old_id": old_id,
+            "attempts": actual_attempts,
+            "detail": reason[:300],
+        }
+        if violation is not None:
+            fields["violation_kind"] = violation.kind
+            fields["need"] = violation.need
+            fields["got"] = violation.got
         self._log(
             f"migration: split {why} — note moved to attention",
             "migration_split_attention",
-            old_id=old_id,
-            attempts=self._settings.slot_max_attempts,
-            detail=reason[:300],
+            **fields,
         )
         self._open_warning(old_id, f"требует внимания: {reason}")
 
