@@ -26,8 +26,11 @@ not read any more, and there is no flag that switches a mode.
 
 Fields of an operation (append to the prefix): `_PROVIDER`, `_BASE_URL`,
 `_API_KEY`, `_MODEL`, `_MODEL_TYPE`, `_THINK`, `_NUM_PREDICT`,
-`_REASONING_NUM_PREDICT`, `_TIMEOUT_SEC`, `_CONTEXT_TOKENS`, `_ENABLED`,
-`_PAUSE_SEC`, `_PAUSE_AFTER`. Every field has its own default; there is no
+`_REASONING_NUM_PREDICT`, `_TIMEOUT_SEC`, `_CONTEXT_TOKENS`, `_BUDGET_MODE`,
+`_MAX_ROUNDS`, `_WATCHDOG_SEC`, `_ENABLED`, `_PAUSE_SEC`, `_PAUSE_AFTER`.
+The last three before `_ENABLED` belong to the eight generative operations
+only (`embed` and `decision` keep their requests as they are) — see
+Rounds, budgets and the soft watchdog below. Every field has its own default; there is no
 inherited group value any more. The only chain left is between two
 OPERATIONS (`STRUCTURE_JUDGE_THINK` -> `JUDGE_THINK`) — it is written in the
 Judge table below.
@@ -203,6 +206,114 @@ while thinking was present, the client raises a distinct error and retries
 **once** with a doubled send budget — a request-shaping retry, not a slot
 failure (the back-off and the slot breaker are not involved).
 
+### Rounds, budgets and the soft watchdog (3.10.0, LSBN-E-2)
+
+Every generative operation (the eight of the table above, `embed` and
+`decision` excluded) owns three more knobs: the rounds of the repair cycle,
+the generation cap and the base of the soft deadline. An unset env means the
+code default; there is no group value. The knobs are validated at startup:
+`_BUDGET_MODE` ∉ {`unlimited`, `capped`} or `_MAX_ROUNDS` outside 1..10 is a
+fatal configuration error listing every violation.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `<OP>_BUDGET_MODE` | `unlimited` | `unlimited` — the call carries no generation cap; `capped` — the cap (the answer budget, `num_predict`/`max_tokens`) is sent on every call |
+| `<OP>_MAX_ROUNDS` | `3` | rounds of the repair cycle (integer 1..10; anything else refuses to start) |
+| `<OP>_WATCHDOG_SEC` | `0` | the base of the soft deadline, seconds; `0` — by the median of the operation |
+
+- **`capped`** keeps the request-shaping retry of the reasoning budget
+  working: an empty answer while thinking was present retries once with a
+  doubled send budget. In `unlimited` there is no limit to double — a runaway
+  is classified by the watchdog surface instead.
+- **Auto-degradation**: a provider that rejects a request without a limit
+  (HTTP 400) gets one immediate retry of the same call in `capped`, and the
+  operation stays `capped` for the lifetime of the process
+  (`provider_rejected_unlimited`); the operation breaker is not touched. A
+  restart returns the configured mode.
+- **The soft watchdog**: the hard deadline is `<OP>_TIMEOUT_SEC`; the soft
+  deadline is `min(hard, max(base × 3, 30))`, where the base is
+  `<OP>_WATCHDOG_SEC` when set, otherwise the median of the last 20 successful
+  (`stop`) calls of the operation. Fewer than 3 successful calls and no
+  explicit base — the wall is inactive. When the soft deadline is not below
+  the hard one, the hard one acts. A fired wall is visible in the journal
+  record (`soft_wall`; `length_unlimited` for an unlimited answer) and the
+  window of every operation is in `/health`.
+- **`<OP>_MAX_ROUNDS=1`** disables the repair: one call, no follow-up rounds.
+
+**Rolling back without code changes.** Three dials cover the failure modes:
+
+1. A provider that cannot take an unlimited request → `<OP>_BUDGET_MODE=capped`
+   (the state the auto-degradation lands in, but explicit).
+2. A wall that fires too eagerly, or an unpredictable median → set
+   `<OP>_WATCHDOG_SEC` explicitly; any base with `max(base × 3, 30)` at or
+   above `<OP>_TIMEOUT_SEC` makes the wall unable to fire before the hard
+   timeout.
+3. A suspect repair loop → `<OP>_MAX_ROUNDS=1` (one call, no repair).
+
+**The transitional two rounds.** Until the polygon (T-45) produces the
+three-round numbers for the parts operations, the contour keeps the 3.9.0
+behaviour of merge and split:
+
+```yaml
+MERGE_MAX_ROUNDS: "2"
+SPLIT_MAX_ROUNDS: "2"
+```
+
+To return to the default three rounds, drop both lines (or set them to `"3"`)
+and restart — an env edit, no code change.
+
+Supporting knobs the mechanisms above read (validated at startup):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SLOT_PROMPT_RESERVE_TOKENS` | `512` | prompt reserve of the auto budget (must stay below a declared context) |
+| `SLOT_MAX_OUTPUT_TOKENS` | `32768` | defensive cap of the sent budget |
+| `SLOT_MAX_ATTEMPTS` | `8` | attempts of a job before "requires attention" |
+| `SLOT_ATTENTION_RESET_ON_START` | `true` | the startup fingerprint check that clears attention after a config change |
+| `<OP>_TIMEOUT_SEC` / `<OP>_CONTEXT_TOKENS` / `<OP>_NUM_PREDICT` | per operation | the hard deadline, the declared window and the answer budget — the inputs of the mechanisms above |
+
+### The quarantine carriers (3.10.0)
+
+The operations without task rows of their own — `summarize`, `title` and the
+`classify` sweep — freeze a failure on a NOTE-carrying row of `worker_jobs`
+(`slot = kind = operation`, `note_id`). A frozen note is not taken by any
+loop and is not counted in `pending`: the work waits for a human.
+
+What the operator sees in the attention lists (`/health` and
+`GET /jobs/attention`): the row carries `attempts` at `SLOT_MAX_ATTEMPTS`,
+`attention_at`, a masked `last_error` (≤ 160 characters) and a `payload`
+with the cause: `reason` (why the operation stopped without a result),
+`kind` / `need` / `got` (the violation's numbers), `rounds` (how many rounds
+ran) and `note_text_fp` (a short fingerprint of the text the model failed
+on). Model answers are not written to the database.
+
+A released carrier row is CLOSED (`status = 'done'` — nobody processes it),
+and the purge removes closed rows after the retention window:
+
+| Release | When |
+|---|---|
+| startup | the slot-config fingerprint changed — the attention of the operation is cleared |
+| edit | the note text changed since the freeze — compared by the stored fingerprint at the beginning of every summarize run; the released note is taken by the same run at once |
+| trash | the note went to the trash — the carriers' hygiene closes its rows in the purge |
+| operator | a manual release of the row |
+
+### The rounds journal (3.10.0)
+
+The journal of the repair rounds is the channel `app.rounds` — one JSON
+record per round, next to the main log but never in it. With `LOG_FILE` set,
+the records go to a rotating file next to it (`app.log` → `app.rounds.log`)
+with the same rotation (`LOG_MAX_BYTES`, `LOG_BACKUPS` — up to 250 MB per
+channel at the defaults). Without `LOG_FILE` the channel goes to stdout
+(`docker logs`).
+
+**The channel carries sensitive texts.** The full source text and the full
+answer of every round are written there on purpose (the repair needs the
+originals); the secrets are masked (every `<OP>_API_KEY` and the
+`MCP_AUTH_TOKEN`, 4 characters + `***`), the note content is not. Without
+`LOG_FILE` these texts reach `docker logs` — treat the container log
+accordingly. The journal lives only in the log files: the database receives
+nothing.
+
 ### HTTP / MCP / storage
 
 | Variable | Default | Meaning |
@@ -290,6 +401,9 @@ its queue stays visible in `/health`.
 | `PENDING_RETRY_SEC` | `30` | initial worker poll interval (×2 → 15 min) |
 | `SHUTDOWN_TIMEOUT_SEC` | `30` | the SIGTERM bound, seconds (1..30) |
 | `LOG_LEVEL` | `INFO` | log level |
+| `LOG_FILE` | *(empty)* | a rotating JSON log next to stdout; empty — stdout only. The rounds journal writes `app.rounds.log` next to it (see The rounds journal) |
+| `LOG_MAX_BYTES` | `50000000` | rotation size of each log file, bytes (50 MB) |
+| `LOG_BACKUPS` | `5` | rotated backups kept (up to 250 MB per channel at the defaults) |
 | `AUTHOR_DEFAULT` | `unknown` | author if the harness sent none |
 | `BACKUP_DIR` | `/data/backups` | backup snapshot directory |
 | `BACKUP_INTERVAL_SEC` | `86400` | start pause between snapshot runs |
@@ -386,6 +500,28 @@ volumes:
 environment:
   PROMPTS_DIR: "/app/prompts"
 ```
+
+## Code constants (not env)
+
+The numbers of the rounds/watchdog wave are pinned in code — an operator
+cannot move them by env (a change is a release):
+
+| Constant | Value | Meaning (home) |
+|---|---|---|
+| `DEFAULT_CONTEXT_TOKENS` | `32768` | the effective window of an operation that declared none (`app/services/slot_budget.py`) |
+| `WATCHDOG_FACTOR` / `WATCHDOG_MIN_SEC` | `3` / `30` | the soft-deadline formula `min(hard, max(base × 3, 30))` (`app/services/llm_client.py`) |
+| `WATCHDOG_WINDOW` / `WATCHDOG_MIN_SAMPLES` | `20` / `3` | the median window and its activity guard (`app/services/llm_client.py`) |
+| `LANG_MIN_LETTERS` / `LANG_MIN_SHARE` | `20` / `0.5` | the language validator of texts (`app/services/validators.py`) |
+| `MERGE_COVERAGE_MIN` | `1.0` | the merge coverage floor (`app/services/parts_contract.py`) |
+| `SPLIT_FACTS_FLOOR` / `SPLIT_PARTS_SLACK` | `0.3` / `2` | the split acceptance numbers (`app/services/parts_contract.py`) |
+| `SPLIT_PART_MIN_CHARS` | `100` | the part length floor (`app/services/prompts.py`) |
+| `TITLE_MAX_WORDS` | `5` | the note title word cap (`app/config.py`) |
+
+The rounds of the merge/split loops are not a constant any more: the loop is
+driven by `<OP>_MAX_ROUNDS` (the env above; the transitional values in
+Rounds, budgets and the soft watchdog). The historical constant
+`MERGE_MAX_ROUNDS` survives only in the diagnostics of `MergeIncompleteError`
+(`app/services/summary.py`).
 
 ## Notes
 
