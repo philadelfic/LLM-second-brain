@@ -24,6 +24,7 @@ from app.services import summary as summary_mod
 from app.services import worker as worker_mod
 from app.services.llm_client import SlotSpec
 from app.services.operations import operation_think
+from app.services.promotion import StructureJudgeService
 from app.services.prompts import EDITABLE_PROMPTS, SEED_VERSION, PromptRegistry
 from app.storage.db import session, transaction
 
@@ -95,6 +96,26 @@ def test_the_own_think_flag_of_the_structure_judge_wins(
     settings = _settings()
     spec, _ = SlotSpec.for_operation("structure_judge", settings)
     assert spec.think is False
+
+
+def test_the_think_chain_of_the_structure_judge_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`StructureJudgeService._think` - the service point of the chain.
+
+    The spec is checked above; the live path of the judge is the service -
+    the same chain: STRUCTURE_JUDGE_THINK -> JUDGE_THINK -> the client's
+    default (None).
+    """
+    monkeypatch.delenv("JUDGE_THINK", raising=False)
+    monkeypatch.delenv("STRUCTURE_JUDGE_THINK", raising=False)
+    assert StructureJudgeService(_settings())._think() is None
+
+    monkeypatch.setenv("JUDGE_THINK", "false")
+    assert StructureJudgeService(_settings())._think() is False
+
+    monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "true")
+    assert StructureJudgeService(_settings())._think() is True
 
 
 # --- 2. the migration of `worker_jobs.slot` -----------------------------------
