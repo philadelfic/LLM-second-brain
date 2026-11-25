@@ -1,15 +1,15 @@
-"""Чтение истории из MCP (№41, постановка no41-04, §7.1/§13.14).
+"""Reading the history from MCP (№41, statement no41-04, §7.1/§13.14).
 
-История отдаётся агенту РОВНО ДВУМЯ общими инструментами —
-`history_list` (список версий без тел, FR-5.1) и `history_get` (содержимое
-одной версии, FR-5.2); ручек истории по областям нет (поверхность 21 → 23,
-бюджет F-11). История не подмешивается в обычные выдачи
-(`memory_get`/`skills_get`/`terms_get`/`user_get`, FR-5.5), `session` версии в
-MCP не выводится (§13.4), откат модели не даётся (§13.6). Неизвестная
-сущность/версия — мягкий `{…, hint}`, без исключения.
+The history is served to the agent by EXACTLY TWO common tools —
+`history_list` (a list of the versions without the bodies, FR-5.1) and `history_get` (the content of
+one version, FR-5.2); there are no per-area history handles (the surface 21 → 23,
+the budget F-11). The history is not mixed into the regular outputs
+(`memory_get`/`skills_get`/`terms_get`/`user_get`, FR-5.5), the `session` of a version is
+not exposed in MCP (§13.4), the model rollback is not given (§13.6). An unknown
+entity/version — a soft `{…, hint}`, without an exception.
 
-Дополнение постановки: при `HISTORY_ENABLED=false` (§8) версии не пишутся, а
-оба инструмента отдают пусто с hint «history is off».
+Addition to the statement: with `HISTORY_ENABLED=false` (§8) the versions are not written and
+both tools return empty with the hint "history is off".
 """
 
 from __future__ import annotations
@@ -32,9 +32,9 @@ from app.storage.db import init_db, session
 from app.transport.mcp import TOOL_NAMES, build_mcp, tool_descriptions
 
 
-# 3.4.1 (LSBN-T-26): тексты с числом лимита собираются функциями от
-# настроек — здесь сборка от значений тестового окружения (роль прежних
-# констант; число приходит из Settings, не литерал).
+# 3.4.1 (LSBN-T-26): the texts with the char limit are collected by the functions from
+# the settings — here the collection from the values of the test environment (the role of
+# the former constants; the number comes from Settings, not from a literal).
 TOOL_DESCRIPTIONS = tool_descriptions(get_settings().max_note_chars)
 
 DIM = 64
@@ -48,12 +48,12 @@ SKILL_FORM = {
 
 
 def unique(text: str) -> str:
-    """Уникальный текст: дословный дедуп не должен блокировать запись."""
+    """A unique text: the verbatim dedup must not block the write."""
     return f"{text} [{uuid.uuid4().hex[:8]}]"
 
 
 def _services(settings, embedding) -> Services:
-    """In-process MCP с детерминированным эмбеддером (без внешних LLM)."""
+    """In-process MCP with a deterministic embedder (without external LLMs)."""
     return Services(
         notes=NoteService(settings, embedding),
         search=None,
@@ -74,7 +74,7 @@ def _services(settings, embedding) -> Services:
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД теста: реестр навыков пуст (сид skill-создателя снят)."""
+    """The test DB: the skill registry is empty (the skill-creator seed is removed)."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -85,13 +85,13 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def mcp_history(settings):
-    """In-process MCP с включённым слоем истории (дефолт)."""
+    """In-process MCP with the history layer enabled (the default)."""
     return build_mcp(settings, _services(settings, HashEmbedder(DIM)))
 
 
 @pytest.fixture
 def mcp_history_off(monkeypatch: pytest.MonkeyPatch):
-    """In-process MCP при `HISTORY_ENABLED=false` (§8)."""
+    """In-process MCP with `HISTORY_ENABLED=false` (§8)."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     monkeypatch.setenv("HISTORY_ENABLED", "false")
     get_settings.cache_clear()
@@ -102,7 +102,7 @@ def mcp_history_off(monkeypatch: pytest.MonkeyPatch):
 
 
 async def _call(mcp, name: str, arguments: dict) -> dict:
-    """Вызвать инструмент и вернуть структурированную (компактную) выдачу."""
+    """Call the tool and return the structured (compact) output."""
     return (await mcp.call_tool(name, arguments)).structured_content
 
 
@@ -115,11 +115,11 @@ async def _save_note(mcp, text: str, title: str = "History note") -> int:
 class TestHistoryTools:
     @pytest.mark.asyncio
     async def test_history_pair_registered(self, mcp_history) -> None:
-        """Пара общих инструментов истории; поверхность 21 → 23 (FR-5.3)."""
+        """A pair of common history tools; the surface 21 → 23 (FR-5.3)."""
         names = {tool.name for tool in await mcp_history.list_tools()}
         assert {"history_list", "history_get"} <= names
-        # Логи (f10-02/03) в этой DI-сборке не собраны (`services.logs is None`):
-        # их ручек в поверхности нет, остальное совпадает со словарём TOOL_NAMES.
+        # The logs (f10-02/03) are not collected in this DI build (`services.logs is None`):
+        # their handles are not in the surface, the rest matches the TOOL_NAMES dict.
         assert set(TOOL_NAMES) - {
             "logs_save",
             "logs_get",
@@ -135,7 +135,7 @@ class TestHistoryTools:
 
     @pytest.mark.asyncio
     async def test_history_list_tool(self, mcp_history) -> None:
-        """`history_list` компактен (тел нет); `has_more`/`total` верны."""
+        """`history_list` is compact (no bodies); `has_more`/`total` are correct."""
         note_id = await _save_note(mcp_history, unique("first text"))
         await _call(
             mcp_history, "memory_update", {"id": note_id, "text": unique("second text")}
@@ -146,10 +146,10 @@ class TestHistoryTools:
         assert [item["version"] for item in body["versions"]] == [2, 1]
         for item in body["versions"]:
             assert set(item) == {"version", "created_at", "event", "source", "changed"}
-            # In-process вызов не проходит HTTP-middleware источника (§13.4):
-            # версия несёт источник правки живого сервера (`mcp`) либо дефолт.
+            # An in-process call does not go through the source HTTP middleware (§13.4):
+            # the version carries the source of a live server edit (`mcp`) or the default.
             assert item["source"] in {"mcp", "unknown"}
-            assert "text" not in item and "session" not in item  # тел и сессии нет
+            assert "text" not in item and "session" not in item  # no bodies and no session
         assert body["versions"][0]["changed"] == ["text"]
         assert body["versions"][1]["event"] == "baseline"
         page = await _call(
@@ -163,7 +163,7 @@ class TestHistoryTools:
 
     @pytest.mark.asyncio
     async def test_history_get_tool_content(self, mcp_history) -> None:
-        """`history_get` отдаёт поля версии; нет сущности/версии — мягкий hint."""
+        """`history_get` returns the fields of the version; no entity/version — a soft hint."""
         first = unique("first text")
         note_id = await _save_note(mcp_history, first)
         await _call(
@@ -188,7 +188,7 @@ class TestHistoryTools:
 
     @pytest.mark.asyncio
     async def test_history_not_in_normal_reads(self, mcp_history) -> None:
-        """Обычные выдачи историю не несут (FR-5.5/FR-9.2)."""
+        """The regular outputs do not carry the history (FR-5.5/FR-9.2)."""
         note_id = await _save_note(mcp_history, unique("read text"))
         skill_id = (await _call(mcp_history, "skills_save", SKILL_FORM))["id"]
         term_id = (
@@ -219,7 +219,7 @@ class TestHistoryTools:
 class TestHistoryGate:
     @pytest.mark.asyncio
     async def test_history_off_writes_nothing(self, mcp_history_off) -> None:
-        """При выключенном гейте MCP-правка версий не создаёт (§8)."""
+        """With the gate off the MCP edit creates no versions (§8)."""
         note_id = await _save_note(mcp_history_off, unique("gate text"))
         await _call(
             mcp_history_off,
@@ -236,7 +236,7 @@ class TestHistoryGate:
 
     @pytest.mark.asyncio
     async def test_history_off_reads_empty_with_hint(self, mcp_history_off) -> None:
-        """При выключенном гейте оба инструмента отдают пусто + hint (§8)."""
+        """With the gate off both tools return empty + a hint (§8)."""
         note_id = await _save_note(mcp_history_off, unique("gate text"))
         listing = await _call(
             mcp_history_off, "history_list", {"entity": "note", "id": note_id}
@@ -252,7 +252,7 @@ class TestHistoryGate:
 
 
 def _mcp_with_areas(monkeypatch: pytest.MonkeyPatch, **flags: str):
-    """In-process MCP при заданных флагах областей (env → настройки)."""
+    """In-process MCP with the given area flags (env → settings)."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     for name, value in flags.items():
         monkeypatch.setenv(name, value)
@@ -265,20 +265,20 @@ def _mcp_with_areas(monkeypatch: pytest.MonkeyPatch, **flags: str):
 
 @pytest.mark.asyncio
 async def test_history_tool_entity_gated(monkeypatch: pytest.MonkeyPatch) -> None:
-    """№40 (§7.1/§13.10): сущность выключенной области — «неизвестная».
+    """№40 (§7.1/§13.10): an entity of a disabled area — "unknown".
 
-    Допустимый словарь `entity` выводится из флагов: `note` — всегда,
-    `skill`/`term`/`user_fact` — по флагу своей области. Запрос по сущности
-    выключенной области неотличим от опечатки: мягкий `{…, hint}`, и подсказка
-    НЕ раскрывает выключенную область. Ядровые `memory_*` гейту не подлежат.
+    The allowed `entity` dict is derived from the flags: `note` — always,
+    `skill`/`term`/`user_fact` — by the flag of their area. A request for an entity
+    of a disabled area is indistinguishable from a typo: a soft `{…, hint}`, and the hint
+    does NOT reveal the disabled area. The core `memory_*` gates are not subject to it.
     """
     mcp = _mcp_with_areas(monkeypatch, AREA_TERMS_ENABLED="false")
-    # Ядровая сущность работает при любых флагах.
+    # A core entity works under any flags.
     note_id = await _save_note(mcp, unique("gated note"))
     listing = await _call(mcp, "history_list", {"entity": "note", "id": note_id})
     assert listing["total"] == 1 and "hint" not in listing
 
-    # Сущность выключенной области — как неизвестная: hint без раскрытия.
+    # An entity of a disabled area — like an unknown one: a hint without a disclosure.
     for name, args in (
         ("history_list", {"entity": "term", "id": 1}),
         ("history_get", {"entity": "term", "id": 1, "version": 1}),
@@ -288,13 +288,13 @@ async def test_history_tool_entity_gated(monkeypatch: pytest.MonkeyPatch) -> Non
         assert out.get("versions", []) == [] and "fields" not in out
         assert "term" not in out["hint"]
 
-    # Включённые области не задеты: их сущности «известны» (пустая выдача без
-    # подсказки про неизвестную сущность; записи для id=1 нет).
+    # The enabled areas are not affected: their entities are "known" (an empty output without
+    # a hint about an unknown entity; there is no record for id=1).
     for entity in ("skill", "user_fact"):
         out = await _call(mcp, "history_list", {"entity": entity, "id": 1})
         assert out["versions"] == [] and "hint" not in out, out
 
-    # Схема `entity` тоже собирается от флагов — выключенной области в ней нет.
+    # The `entity` schema is also collected from the flags — the disabled area is not in it.
     tools = {tool.name: tool for tool in await mcp.list_tools()}
     props = tools["history_list"].input_schema["properties"]
     description = props["entity"]["description"]
@@ -306,11 +306,11 @@ async def test_history_tool_entity_gated(monkeypatch: pytest.MonkeyPatch) -> Non
 async def test_history_entity_assistant_log_gated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """LSBN-F-10 (f10-04, §10/§13.10): `assistant_log` — под флагом области логов.
+    """LSBN-F-10 (f10-04, §10/§13.10): `assistant_log` — under the flag of the logs area.
 
-    Включённая область отдаёт историю записи лога общей парой
-    (`history_list`/`history_get`); выключенная — сущность для агента
-    неотличима от опечатки: мягкий `{…, hint}` без раскрытия области.
+    The enabled area returns the history of a log entry with the common pair
+    (`history_list`/`history_get`); the disabled one — the entity for the agent
+    is indistinguishable from a typo: a soft `{…, hint}` without a disclosure of the area.
     """
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()

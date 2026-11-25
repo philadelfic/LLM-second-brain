@@ -1,14 +1,14 @@
-"""Пере-чанковка при автореиндексации (Фаза 7, шаг 6): brief §6.
+"""Re-chunking on auto-reindexing (Phase 7, step 6): brief §6.
 
-Смена чанк-параметров или модели/размерности поверх живой БД пересчитывает
-тексты чанков ВСЕХ заметок (включая trash), дропает notes_chunks_vec (все
-чанки → pending, воркер догоняет) и обновляет meta. Вектора полного текста
-при чисто чанковой смене остаются валидными (notes_vec не трогается), при
-смене модели — дропаются как раньше (b972386). Reuse единичного чанка
-≤ CHUNK_SIZE применяется прямо при пере-чанковке: вектор чанка копируется
-из notes_vec без кодирования (при смене модели notes_vec пуст — reuse сам
-не срабатывает). Согласованности между заметками: дедуп-полный текст —
-не зона теста (уже покрыт шагом 3).
+A change of the chunk parameters or of the model/dimension over a live DB recomputes
+the chunk texts of ALL the notes (including trash), drops notes_chunks_vec (all the
+chunks → pending, the worker catches up) and updates meta. The vectors of the full text
+on a purely chunk-related change stay valid (notes_vec is not touched), on a
+model change they are dropped as before (b972386). The reuse of a single chunk
+≤ CHUNK_SIZE is applied right at the re-chunking: the chunk vector is copied
+from notes_vec without the encoding (on a model change notes_vec is empty — the reuse itself
+does not fire). The consistency between the notes: the full-text dedup —
+is not in the scope of the test (already covered by step 3).
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ DEFS = {"chunk_size": 1024, "chunk_overlap": 180, "chunk_min_target": 200}
 
 
 class NoDedup:
-    """Отключённый дедуп: длинные тексты-фикстуры почти идентичны (дедуп
-    реализуется и проверяется в шаге 3, воркеру/миграции он шумит)."""
+    """Disabled dedup: the long fixture texts are almost identical (the dedup
+    is implemented and checked in step 3, it only adds noise to the worker/migration)."""
 
     def find_by_text(
         self,
@@ -65,18 +65,18 @@ def settings(tmp_path, monkeypatch):
 
 
 def test_chunk_size_change_rechunks_all_notes(settings, monkeypatch, caplog) -> None:
-    """Смена CHUNK_SIZE: пере-чанковка ВСЕХ (вкл. trash) по новым параметрам,
-    вектора чанков сброшены, notes_vec и статусы заметок нетронуты, meta
-    обновлена, события reindex_started/done в логе, воркер догоняет."""
+    """A change of CHUNK_SIZE: the re-chunking of ALL (incl. trash) by the new parameters,
+    the chunk vectors are reset, notes_vec and the note statuses are untouched, meta
+    is updated, the reindex_started/done events are in the log, the worker catches up."""
     notes = make_notes(settings)
-    short_text = text_with_tokens(500)  # 1 чанк и после смены (500 ≤ 512)
+    short_text = text_with_tokens(500)  # 1 chunk before and after the change (500 ≤ 512)
     long_text = text_with_tokens(2500)
     trash_text = text_with_tokens(1800)
     short_id = notes.save(short_text)["id"]
     long_id = notes.save(long_text)["id"]
     trash_id = notes.save(trash_text)["id"]
-    # Фаза 8: полный вектор строит воркер — ДО удаления trash (очередь
-    # обслуживает только активные), чтобы у всех трёх был notes_vec.
+    # Phase 8: the full vector is built by the worker — BEFORE the deletion of trash (the queue
+    # serves only the active ones), so that all three have a notes_vec.
     assert vectorize_notes(settings, HashEmbedder(8)) == 3
     notes.delete(trash_id)
 
@@ -98,20 +98,20 @@ def test_chunk_size_change_rechunks_all_notes(settings, monkeypatch, caplog) -> 
         assert chunks.get_note_chunks(conn, short_id)[0][2] == short_text
         assert len(chunks.get_note_chunks(conn, long_id)) == expected_long
         assert len(chunks.get_note_chunks(conn, trash_id)) == expected_trash
-        # reuse при пере-чанковке: единственный чанк ≤ CHUNK_SIZE получил
-        # копию полного вектора из notes_vec, без вызова кодировщика
+        # the reuse on the re-chunking: the single chunk ≤ CHUNK_SIZE got
+        # a copy of the full vector from notes_vec, without a call to the encoder
         assert chunks.count_vectors(conn) == 1
         assert chunks.get_vector(
             conn, chunks.get_note_chunks(conn, short_id)[0][0]
         ) == pytest.approx(HashEmbedder(8).embed(short_text), abs=1e-6)
         assert chunks.count_pending(conn) == expected_long + expected_trash
-        # notes_vec и статусы заметок не тронуты (текст не менялся)
-        # notes_vec и статусы активных заметок нетронуты (текст не менялся);
-        # у trash статус тоже 'ok' (он таким и был: trash вектора живы)
+        # notes_vec and the note statuses are not touched (the text did not change)
+        # notes_vec and the statuses of the active notes are untouched (the text did not change);
+        # for trash the status is 'ok' too (it was like that: the vectors of trash are alive)
         assert conn.execute(
             "SELECT COUNT(*) FROM notes WHERE vector_status = 'ok'",
         ).fetchone()[0] == 3
-        assert vectors.count(conn) == 3  # полные вектора живы
+        assert vectors.count(conn) == 3  # the full vectors are alive
         stored = {k: v for k, v in conn.execute("SELECT key, value FROM meta")}
         assert stored["chunk_size"] == "512"
     started = [
@@ -125,7 +125,7 @@ def test_chunk_size_change_rechunks_all_notes(settings, monkeypatch, caplog) -> 
     assert started[0].to_chunk_size == "512"  # type: ignore[attr-defined]
     assert done[0].notes_rechunked == 3  # type: ignore[attr-defined]
 
-    # воркер догоняет: только чанки без reuse-векторов
+    # the worker catches up: only the chunks without a reuse vector
     worker = BackgroundWorker(get_settings(), HashEmbedder(8))
     assert asyncio.run(worker.process_pending_chunks()) == expected_long + expected_trash
     with session(get_settings()) as conn:
@@ -133,9 +133,9 @@ def test_chunk_size_change_rechunks_all_notes(settings, monkeypatch, caplog) -> 
 
 
 def test_overlap_change_shifts_windows(settings, monkeypatch) -> None:
-    """Смена CHUNK_OVERLAP: окна сдвигаются, число чанков меняется."""
+    """A change of CHUNK_OVERLAP: the windows shift, the number of chunks changes."""
     notes = make_notes(settings)
-    note_id = notes.save(text_with_tokens(2100))["id"]  # 3 чанка при overlap 180
+    note_id = notes.save(text_with_tokens(2100))["id"]  # 3 chunks at overlap 180
     with session(settings) as conn:
         assert chunks.count_chunks(conn) == 3
     monkeypatch.setenv("CHUNK_OVERLAP", "0")
@@ -151,13 +151,13 @@ def test_overlap_change_shifts_windows(settings, monkeypatch) -> None:
         pending, vectorized = chunks.count_pending(conn), chunks.count_vectors(conn)
     assert len(rows) == len(token_windows(count_tokens(text_with_tokens(2100)), **new_defs)) == 2
     assert pending == 2
-    assert vectorized == 0  # 2100 > CHUNK_SIZE — reuse не применим
+    assert vectorized == 0  # 2100 > CHUNK_SIZE — the reuse is not applicable
 
 
 def test_model_and_chunk_change_together(settings, monkeypatch, caplog) -> None:
-    """Смена модели/размерности И чанк-параметров одним рестартом: один
-    reindex_started/done, ОБА индекса пересозданы, все заметки pending,
-    чанки пере-разбиты, reuse не применим (полных векторов нет)."""
+    """A change of the model/dimension AND the chunk parameters in one restart: one
+    reindex_started/done, BOTH indexes are recreated, all the notes are pending,
+    the chunks are re-split, the reuse is not applicable (there are no full vectors)."""
     notes = make_notes(settings)
     note_id = notes.save(text_with_tokens(2500))["id"]
     caplog.clear()
@@ -172,7 +172,7 @@ def test_model_and_chunk_change_together(settings, monkeypatch, caplog) -> None:
         ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='notes_vec'").fetchone()[0]
         assert "float[16]" in ddl
         assert len(chunks.get_note_chunks(conn, note_id)) == expected
-        assert chunks.count_vectors(conn) == 0  # reuse невозможен: notes_vec пуст
+        assert chunks.count_vectors(conn) == 0  # the reuse is impossible: notes_vec is empty
         assert chunks.count_pending(conn) == expected
         assert conn.execute(
             "SELECT vector_status FROM notes WHERE id = ?", (note_id,)
@@ -184,23 +184,23 @@ def test_model_and_chunk_change_together(settings, monkeypatch, caplog) -> None:
 
 
 def test_identity_restart_is_noop(settings, tmp_path, monkeypatch, caplog) -> None:
-    """Идемпотентность: рестарт с теми же параметрами не пере-чанкует и
-    не пишет reindex-события, догонённые вектора не сбрасываются."""
+    """The idempotence: a restart with the same parameters does not re-chunk and
+    does not write the reindex events, the caught-up vectors are not reset."""
     notes = make_notes(settings)
     note_id = notes.save(text_with_tokens(2500))["id"]
-    assert vectorize_notes(settings, HashEmbedder(8)) == 1  # notes_vec: воркер
+    assert vectorize_notes(settings, HashEmbedder(8)) == 1  # notes_vec: the worker
     worker = BackgroundWorker(settings, HashEmbedder(8))
-    assert asyncio.run(worker.process_pending_chunks()) == 3  # 2500 → 3 чанка
+    assert asyncio.run(worker.process_pending_chunks()) == 3  # 2500 → 3 chunks
     with session(settings) as conn:
         before = (chunks.count_chunks(conn), chunks.count_vectors(conn))
         pk_vector = vectors.get_vector(conn, note_id)
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="app"):
-        init_db(settings)  # те же env — ранний выход «всё совпало»
+        init_db(settings)  # the same env — an early exit "everything matched"
     with session(settings) as conn:
         after = (chunks.count_chunks(conn), chunks.count_vectors(conn))
     assert before == after
-    assert pk_vector is not None  # полный вектор не сброшен идемпотентным соком
+    assert pk_vector is not None  # the full vector is not reset by the idempotent run
     assert pk_vector == pytest.approx(HashEmbedder(8).embed(text_with_tokens(2500)), abs=1e-6)
     assert not [r for r in caplog.records if getattr(r, "event", None) == "reindex_started"]
 
@@ -208,24 +208,24 @@ def test_identity_restart_is_noop(settings, tmp_path, monkeypatch, caplog) -> No
 def test_legacy_note_gets_chunks_on_chunk_param_change(
     tmp_path, monkeypatch
 ) -> None:
-    """Заметка эпохи до Фазы 7 (без чанков, полный вектор есть) при смене
-    чанк-параметров чанкуется впервые; для многочанковой это только тексты
-    (вектора чанков — pending воркеру)."""
+    """A note of the pre-Phase-7 era (without chunks, with a full vector) on a change of
+    the chunk parameters is chunked for the first time; for a multi-chunk one only the texts
+    (the chunk vectors — pending for the worker)."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     monkeypatch.setenv("MAX_NOTE_CHARS", "20000")
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
-    legacy_text = text_with_tokens(2500)  # 3 чанка при дефолтных параметрах
+    legacy_text = text_with_tokens(2500)  # 3 chunks at the default parameters
     with session(settings) as conn:
         conn.execute(
             "INSERT INTO notes (id, text, vector_status) VALUES (?, ?, 'ok')",
             (1, legacy_text),
         )
         vectors.upsert(conn, 1, HashEmbedder(8).embed(legacy_text))
-        assert chunks.count_chunks(conn) == 0  # легаси без чанков
-    # пере-чанковка по смене CHUNK_SIZE охватывает и легаси
+        assert chunks.count_chunks(conn) == 0  # a legacy note without chunks
+    # the re-chunking on a change of CHUNK_SIZE covers the legacy ones too
     monkeypatch.setenv("CHUNK_SIZE", "512")
     get_settings.cache_clear()
     init_db(get_settings())
@@ -236,8 +236,8 @@ def test_legacy_note_gets_chunks_on_chunk_param_change(
         vectorized = chunks.count_vectors(conn)
         pending = chunks.count_pending(conn)
         note_vector = vectors.get_vector(conn, 1)
-    assert len(rows) == expected  # чанкуются впервые, по новым параметрам
-    assert rows[0][2].startswith(legacy_text[:40])  # тексты — от сплиттера
-    assert vectorized == 0  # многочанковая: reuse не применим
-    assert pending == expected  # чанковая очередь подхватит
-    assert note_vector is not None  # полный вектор легаси не трогается
+    assert len(rows) == expected  # chunked for the first time, by the new parameters
+    assert rows[0][2].startswith(legacy_text[:40])  # the texts — from the splitter
+    assert vectorized == 0  # multi-chunk: the reuse is not applicable
+    assert pending == expected  # the chunk queue will pick it up
+    assert note_vector is not None  # the full vector of the legacy note is not touched

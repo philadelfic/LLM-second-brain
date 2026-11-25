@@ -1,20 +1,20 @@
-"""Поверхности истории: REST оператора и псевдоним архива навыков (№41, no41-04).
+"""The history surfaces: the operator's REST and the alias of the skill archive (№41, no41-04).
 
-Операторская поверхность истории (§7.2): список версий (`GET /history/{entity}/
-{id}`, без тел), чтение конкретной версии (`GET /history/{entity}/{id}/
-{version}`, нет — 404), статистика (`GET /history/stats`) и откат
-(`POST /history/{entity}/{id}/rollback`). Откат реализован через ШТАТНЫЙ путь
-правки сущности под `bind_origin("rest", …, rollback_to=N)`: FTS-триггеры
-заметок срабатывают сами, перевекторизация идёт тем же кодом
-(`vector_status='pending'` + дроп вектора), а история получает НОВУЮ версию
-(`event='rollback'`, `restore_from=N`) — историю откат не переписывает
-(§7.3/§13.6). Псевдоним `GET /skills/{id}/versions` после no41-03 читает ту же
-общую историю (`read_versions`/`read_version` по сущности `skill`) и отдаёт
-ПРЕЖНЮЮ форму ответа (§13.7).
+The operator's history surface (§7.2): the list of the versions (`GET /history/{entity}/
+{id}`, without the bodies), the reading of a specific version (`GET /history/{entity}/{id}/
+{version}`, none — 404), the statistics (`GET /history/stats`) and the rollback
+(`POST /history/{entity}/{id}/rollback`). The rollback is implemented through the STANDARD path
+of the edit of the entity under `bind_origin("rest", …, rollback_to=N)`: the FTS triggers
+of the notes fire themselves, the re-vectorization goes by the same code
+(`vector_status='pending'` + the drop of the vector), and the history gets a NEW version
+(`event='rollback'`, `restore_from=N`) — the rollback does not rewrite the history
+(§7.3/§13.6). The alias `GET /skills/{id}/versions` after no41-03 reads the same
+common history (`read_versions`/`read_version` by the entity `skill`) and returns
+the FORMER form of the answer (§13.7).
 
-Дополнения постановки (закрывают открытые вопросы): гейт `HISTORY_ENABLED`
-(§8) — при `false` версии не пишутся ни одним путём, а чтение отдаёт пусто с
-hint «history is off»; и перевод псевдонима на общую историю.
+The additions of the statement (they close the open questions): the gate `HISTORY_ENABLED`
+(§8) — with `false` the versions are written by no path, and the reading returns empty with
+the hint "history is off"; and the move of the alias to the common history.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ CREATOR_FORM = {
 
 
 def unique(text: str) -> str:
-    """Уникальный текст: дословный дедуп не должен блокировать запись."""
+    """A unique text: the verbatim dedup must not block the write."""
     return f"{text} [{uuid.uuid4().hex[:8]}]"
 
 
@@ -69,7 +69,7 @@ def _update_note(client: TestClient, token: str, note_id: int, text: str) -> Non
 
 
 def _versions(entity: str, entity_id: int) -> list[sqlite3.Row]:
-    """Строки истории записи по возрастанию номера (проверки в БД)."""
+    """The rows of the history of the record in the ascending order of the number (the checks in the DB)."""
     with session(get_settings()) as conn:
         return list(
             conn.execute(
@@ -82,11 +82,11 @@ def _versions(entity: str, entity_id: int) -> list[sqlite3.Row]:
 
 @pytest.fixture
 def history_off_client(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch):
-    """Приложение, собранное при `HISTORY_ENABLED=false` (§8): версии не пишутся.
+    """The app built with `HISTORY_ENABLED=false` (§8): the versions are not written.
 
-    Гейт читается слоем истории из текущих настроек, а поверхность REST
-    замыкает `settings` на момент сборки — поэтому выключенный слой проверяем
-    на отдельном приложении (штатный путь эксплуатации — конфигурация контура).
+    The gate is read by the history layer from the current settings, and the REST surface
+    closes `settings` at the moment of the build — therefore the switched-off layer is checked
+    on a separate app (the standard operation path — the configuration of the contour).
     """
     monkeypatch.setenv("HISTORY_ENABLED", "false")
     get_settings.cache_clear()
@@ -101,17 +101,17 @@ def history_off_client(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 
 
 def test_rest_list_versions(client: TestClient, token: str) -> None:
-    """Список версий записи без тел: метаданные + «что изменилось» (FR-5.1)."""
+    """The list of the versions of the record without the bodies: the metadata + "what has changed" (FR-5.1)."""
     note_id = _create_note(client, token, unique("first text"))
     _update_note(client, token, note_id, unique("second text"))
     body = client.get(
         f"/history/note/{note_id}", headers=_headers(token)
     ).json()
     assert body["entity"] == "note" and body["id"] == note_id
-    assert [item["version"] for item in body["versions"]] == [2, 1]  # новые → старые
+    assert [item["version"] for item in body["versions"]] == [2, 1]  # the new → the old
     assert body["total"] == 2 and body["has_more"] is False
     for item in body["versions"]:
-        # Полных тел в списке нет (FR-5.1); source — путь правки.
+        # There are no full bodies in the list (FR-5.1); the source — the path of the edit.
         assert set(item) == {
             "version",
             "created_at",
@@ -124,20 +124,20 @@ def test_rest_list_versions(client: TestClient, token: str) -> None:
     assert body["versions"][0]["event"] == "content"
     assert body["versions"][1]["event"] == "baseline"
     assert body["versions"][0]["changed"] == ["text"]
-    # Страница — по контракту lsb-0013.
+    # The page — by the contract of lsb-0013.
     page = client.get(
         f"/history/note/{note_id}", params={"limit": 1}, headers=_headers(token)
     ).json()
     assert len(page["versions"]) == 1 and page["has_more"] is True
     assert page["next_offset"] == 1
-    # Неизвестная сущность — 404, а не 500 из слоя.
+    # An unknown entity — 404, and not a 500 from the layer.
     assert (
         client.get("/history/unknown/1", headers=_headers(token)).status_code == 404
     )
 
 
 def test_rest_read_version_content(client: TestClient, token: str) -> None:
-    """Чтение конкретной версии отдаёт реконструированные поля (FR-5.2)."""
+    """The reading of a specific version returns the reconstructed fields (FR-5.2)."""
     first = unique("original text")
     note_id = _create_note(client, token, first)
     _update_note(client, token, note_id, unique("changed text"))
@@ -152,7 +152,7 @@ def test_rest_read_version_content(client: TestClient, token: str) -> None:
         "title": "History note",
         "namespace": "default",
         "expires_at": None,
-        "comment": None,  # no24-01 (3.2.0): контентное поле версионирования
+        "comment": None,  # no24-01 (3.2.0): a content field of the versioning
     }
     missing = client.get(
         f"/history/note/{note_id}/99", headers=_headers(token)
@@ -161,7 +161,7 @@ def test_rest_read_version_content(client: TestClient, token: str) -> None:
 
 
 def test_rest_rollback_creates_new_version(client: TestClient, token: str) -> None:
-    """Откат на v1 создаёт НОВУЮ голову; старые версии на месте (§13.6)."""
+    """A rollback to v1 creates a NEW head; the old versions stay in place (§13.6)."""
     first, second = unique("alpha text"), unique("beta text")
     note_id = _create_note(client, token, first)
     _update_note(client, token, note_id, second)
@@ -174,7 +174,7 @@ def test_rest_rollback_creates_new_version(client: TestClient, token: str) -> No
     assert response.json() == {
         "entity": "note",
         "id": note_id,
-        "version": 3,  # новая голова, а не перезапись v1
+        "version": 3,  # a new head, and not an overwrite of v1
         "restored_from": 1,
         "revectorized": True,
     }
@@ -186,7 +186,7 @@ def test_rest_rollback_creates_new_version(client: TestClient, token: str) -> No
     head = body["versions"][0]
     assert head["event"] == "rollback" and head["source"] == "rest"
     assert head["changed"] == ["text"]
-    # История не переписана: v1/v2 читаются как были.
+    # The history is not rewritten: v1/v2 are read as they were.
     assert client.get(
         f"/history/note/{note_id}/1", headers=_headers(token)
     ).json()["fields"]["text"] == first
@@ -195,7 +195,7 @@ def test_rest_rollback_creates_new_version(client: TestClient, token: str) -> No
     ).json()["fields"]["text"] == second
     rows = _versions(ENTITY_NOTE, note_id)
     assert len(rows) == 3 and int(rows[-1]["restore_from"]) == 1
-    # Нет версии / нет записи — 404.
+    # No version / no record — 404.
     assert (
         client.post(
             f"/history/note/{note_id}/rollback",
@@ -215,12 +215,12 @@ def test_rest_rollback_creates_new_version(client: TestClient, token: str) -> No
 
 
 def test_rollback_revectorizes(client: TestClient, token: str) -> None:
-    """После отката `text` — `vector_status='pending'` и вектор удалён (§7.3)."""
+    """After the rollback `text` — `vector_status='pending'` and the vector is deleted (§7.3)."""
     settings = get_settings()
     first = unique("alpha text")
     note_id = _create_note(client, token, first)
     _update_note(client, token, note_id, unique("beta text"))
-    # Вектор готов: окно pending закрыто — откат обязан вернуть его снова.
+    # The vector is ready: the pending window is closed — the rollback must open it again.
     embedder = HashEmbedder(settings.embedding_dim)
     with session(settings) as conn, transaction(conn):
         conn.execute("UPDATE notes SET vector_status = 'ok' WHERE id = ?", (note_id,))
@@ -245,10 +245,10 @@ def test_rollback_revectorizes(client: TestClient, token: str) -> None:
 
 
 def test_rollback_namespace_revectorizes(client: TestClient, token: str) -> None:
-    """Откат `namespace` тоже перевекторизует: `text` передаётся целиком (§7.3)."""
+    """A rollback of `namespace` also re-vectorizes: `text` is passed as a whole (§7.3)."""
     settings = get_settings()
     note_id = _create_note(client, token, unique("namespace text"))
-    # Переезд узла — сервисным слоем (REST PUT namespace не принимает).
+    # The move of the node — by the service layer (REST PUT does not accept namespace).
     assert client.post(
         "/namespaces",
         json={"path": "work", "description": "Working notes"},
@@ -276,7 +276,7 @@ def test_rollback_namespace_revectorizes(client: TestClient, token: str) -> None
 
 
 def test_rollback_keeps_fts_consistent(client: TestClient, token: str) -> None:
-    """После отката FTS ищет по новому тексту и не находит по прежнему (§13.6)."""
+    """After the rollback the FTS searches by the new text and does not find the former one (§13.6)."""
     settings = get_settings()
     first, second = unique("unique alpha phrase"), unique("unique beta phrase")
     note_id = _create_note(client, token, first)
@@ -293,16 +293,16 @@ def test_rollback_keeps_fts_consistent(client: TestClient, token: str) -> None:
         found_beta = conn.execute(
             "SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?", ('"beta"',)
         ).fetchall()
-        # integrity-check не падает: индекс внешнего контента не разъехался.
+        # the integrity-check does not fail: the external content index has not diverged.
         conn.execute("INSERT INTO notes_fts(notes_fts) VALUES('integrity-check')")
     assert [row[0] for row in found_alpha] == [note_id]
     assert found_beta == []
 
 
 def test_rollback_areas(client: TestClient, token: str) -> None:
-    """Откат навыка/термина/факта/шаблона даёт новую версию и pending (§7.3)."""
+    """A rollback of a skill/term/fact/template gives a new version and pending (§7.3)."""
     settings = get_settings()
-    # Навык.
+    # A skill.
     skill_id = client.post(
         "/skills", json=CREATOR_FORM, headers=_headers(token)
     ).json()["id"]
@@ -326,7 +326,7 @@ def test_rollback_areas(client: TestClient, token: str) -> None:
     assert client.get(f"/skills/{skill_id}", headers=_headers(token)).json()[
         "text"
     ] == CREATOR_FORM["text"]
-    # Термин.
+    # A term.
     term_id = client.post(
         "/terms",
         json={"term": "LSB", "context": "проект", "definition": "Память."},
@@ -345,7 +345,7 @@ def test_rollback_areas(client: TestClient, token: str) -> None:
     assert client.get(f"/terms/{term_id}", headers=_headers(token)).json()[
         "definition"
     ] == "Память."
-    # Факт о пользователе.
+    # A fact about the user.
     fact_id = client.post(
         "/user-facts",
         json={"name": "Moscow timezone", "body": "Oleg is in Moscow."},
@@ -364,7 +364,7 @@ def test_rollback_areas(client: TestClient, token: str) -> None:
     assert client.get(f"/user-facts/{fact_id}", headers=_headers(token)).json()[
         "body"
     ] == "Oleg is in Moscow."
-    # Шаблон инструкции навыков (skill_template, id 0).
+    # The instruction template of the skills (skill_template, id 0).
     client.put(
         "/skills/instruction-template",
         json={"instruction_template": "First wording."},
@@ -384,7 +384,7 @@ def test_rollback_areas(client: TestClient, token: str) -> None:
     assert client.get(
         "/skills/instruction-template", headers=_headers(token)
     ).json()["instruction_template"] == "First wording."
-    # Перевекторизация записей областей — штатным путём (pending).
+    # The re-vectorization of the area records — by the standard path (pending).
     with session(settings) as conn:
         for table, row_id in (("skills", skill_id), ("terms", term_id),
                               ("user_facts", fact_id)):
@@ -397,7 +397,7 @@ def test_rollback_areas(client: TestClient, token: str) -> None:
 
 
 def test_rest_stats(client: TestClient, token: str) -> None:
-    """`GET /history/stats` — ненулевые счётчики по каждой сущности (FR-10.3)."""
+    """`GET /history/stats` — non-zero counters for each entity (FR-10.3)."""
     _create_note(client, token, unique("stats text"))
     client.post("/skills", json=CREATOR_FORM, headers=_headers(token))
     client.post(
@@ -418,7 +418,7 @@ def test_rest_stats(client: TestClient, token: str) -> None:
 
 
 def test_skill_versions_alias(client: TestClient, token: str) -> None:
-    """Псевдоним отдаёт ПРЕЖНЮЮ форму, версии — из общей истории (§13.7)."""
+    """The alias returns the FORMER form, the versions — from the common history (§13.7)."""
     skill_id = client.post(
         "/skills", json=CREATOR_FORM, headers=_headers(token)
     ).json()["id"]
@@ -446,13 +446,13 @@ def test_skill_versions_alias(client: TestClient, token: str) -> None:
         assert item["name"] == CREATOR_FORM["name"]
     assert archive["versions"][0]["text"] == "Run make deploy v2."
     assert archive["versions"][1]["text"] == CREATOR_FORM["text"]
-    assert archive["versions"][1]["created_at"]  # время версии — из общей истории
-    # Та же запись истории, что и у общей поверхности.
+    assert archive["versions"][1]["created_at"]  # the time of the version — from the common history
+    # The same history record as of the common surface.
     shared = client.get(f"/history/skill/{skill_id}", headers=_headers(token)).json()
     assert [item["version"] for item in shared["versions"]] == [
         item["version"] for item in archive["versions"]
     ]
-    # Несуществующий/удалённый навык — 404, как раньше.
+    # A non-existent/deleted skill — 404, as before.
     assert (
         client.get("/skills/999/versions", headers=_headers(token)).status_code == 404
     )
@@ -463,13 +463,13 @@ def test_skill_versions_alias(client: TestClient, token: str) -> None:
     )
 
 
-# --- дополнение постановки: гейт `HISTORY_ENABLED` (§8) ----------------------
+# --- the addition of the statement: the gate `HISTORY_ENABLED` (§8) ----------------------
 
 
 def test_history_gate_off_writes_nothing(
     history_off_client: TestClient, token: str
 ) -> None:
-    """При выключенном гейте версии не пишет НИ ОДИН путь правки (§8)."""
+    """With the gate off NO path of the edit writes the versions (§8)."""
     note_id = _create_note(history_off_client, token, unique("gate text"))
     _update_note(history_off_client, token, note_id, unique("gate text 2"))
     skill_id = history_off_client.post(
@@ -494,7 +494,7 @@ def test_history_gate_off_writes_nothing(
 def test_history_gate_off_reads_empty_with_hint(
     history_off_client: TestClient, token: str
 ) -> None:
-    """При выключенном гейте чтение отдаёт пусто + hint «history is off» (§8)."""
+    """With the gate off the reading returns empty + the hint "history is off" (§8)."""
     note_id = _create_note(history_off_client, token, unique("gate text"))
     listing = history_off_client.get(
         f"/history/note/{note_id}", headers=_headers(token)
@@ -505,11 +505,11 @@ def test_history_gate_off_reads_empty_with_hint(
     single = history_off_client.get(
         f"/history/note/{note_id}/1", headers=_headers(token)
     )
-    # Пусто + hint — это НЕ 404: слой истории выключен, а не версии нет.
+    # Empty + a hint — that is NOT a 404: the history layer is off, and not "there is no version".
     assert single.status_code == 200 and single.json()["hint"] == HINT_HISTORY_OFF
     stats = history_off_client.get("/history/stats", headers=_headers(token)).json()
     assert stats["total"] == 0 and stats["hint"] == HINT_HISTORY_OFF
-    # Откат при выключенном слое невозможен: истории нет.
+    # A rollback with the switched-off layer is impossible: there is no history.
     assert (
         history_off_client.post(
             f"/history/note/{note_id}/rollback",
@@ -523,7 +523,7 @@ def test_history_gate_off_reads_empty_with_hint(
 def test_history_gate_re_enabled_writes_again(
     test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """После обратного включения гейта история снова пишется (§8)."""
+    """After the gate is switched on again the history is written again (§8)."""
     monkeypatch.setenv("HISTORY_ENABLED", "false")
     get_settings.cache_clear()
     settings = get_settings()
@@ -538,6 +538,6 @@ def test_history_gate_re_enabled_writes_again(
     get_settings.cache_clear()
     service.update(note_id, text=unique("after enable"))
     rows = _versions(ENTITY_NOTE, note_id)
-    # История пуста была — при включении та же правка пишет baseline (§6.1).
+    # The history was empty — when it is on, the same edit writes the baseline (§6.1).
     assert [int(row["version"]) for row in rows] == [1]
     assert rows[0]["event"] == "baseline"

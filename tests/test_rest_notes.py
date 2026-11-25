@@ -1,8 +1,8 @@
-"""Тесты REST-поверхности Фазы 2 (ARCHITECTURE §3.1): /notes, /search, /health.
+"""The tests of the REST surface of Phase 2 (ARCHITECTURE §3.1): /notes, /search, /health.
 
-REST — внутренняя поверхность оператора: те же сервисы, что и MCP,
-поведение идентично (один код сервисов). Ошибки: 404 для отсутствующих
-и удалённых заметок, 422 для доменных валидаций.
+REST is the internal surface of the operator: the same services as MCP,
+the behaviour is identical (one code of the services). The errors: 404 for the missing
+and deleted notes, 422 for the domain validations.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 
 def unique(text: str) -> str:
-    """Уникальный текст: дедуп Фазы 3 не примет нумерованные siblings за дубли."""
+    """A unique text: the dedup of Phase 3 will not take the numbered siblings for duplicates."""
     import uuid
 
     return f"{text} [{uuid.uuid4().hex[:8]}]"
@@ -29,10 +29,10 @@ class TestNotesCrud:
 
     def test_create_returns_contract(self, client: TestClient, token: str) -> None:
         result = self._create(client, token, "Рест: заметка о деплое", title="Рест-деплой")
-        # Фаза 8: векторизация всегда фоновая — pending это штатное состояние
-        # новой заметки, а не деградация, поэтому warning в контракте нет.
-        # №28: ответ несёт `namespace_hint` — полный контракт сервиса (REST
-        # `namespace` не принимает, заметка уходит в `default`).
+        # Phase 8: the vectorization is always background — pending is the normal state
+        # of a new note, and not a degradation, so there is no warning in the contract.
+        # №28: the answer carries `namespace_hint` — the full contract of the service (REST
+        # `namespace` is not accepted, the note goes to `default`).
         assert {"id", "stored", "summary_pending"} <= set(result)
         assert result["id"] == 1
         assert result["stored"] is True
@@ -42,7 +42,7 @@ class TestNotesCrud:
     def test_create_duplicate_rejected_by_text_fallback(
         self, client: TestClient, token: str
     ) -> None:
-        """Дедуп Фазы 3 с деградацией векторизации: дословный дубль ловится."""
+        """The dedup of Phase 3 with the degradation of the vectorization: a verbatim duplicate is caught."""
         self._create(client, token, "Рест: дословный дубликат тест", title="Рест-дубль")
         second = self._create(client, token, "Рест: дословный дубликат тест", title="Рест-дубль")
         assert second["duplicated"] is True
@@ -60,9 +60,9 @@ class TestNotesCrud:
         )
         note = response.json()
         assert note["text"] == "Рест: заметка о деплое"
-        assert note["title"] == "Рест-деплой"  # Фаза 11 (решение №9): title в REST-выдаче
+        assert note["title"] == "Рест-деплой"  # Phase 11 (decision №9): title in the REST output
         assert note["author"] == "operator"
-        assert note["summary"] == "Рест: заметка о деплое"  # fallback-усечение
+        assert note["summary"] == "Рест: заметка о деплое"  # the fallback truncation
 
     def test_get_unknown_404(self, client: TestClient, token: str) -> None:
         response = client.get("/notes/999", headers={"Authorization": f"Bearer {token}"})
@@ -77,8 +77,8 @@ class TestNotesCrud:
         items = response.json()["items"]
         assert len(items) == 1 and response.json()["total"] == 1
         assert "text" not in items[0]
-        assert items[0]["title"] == "Рест-длинный"  # Фаза 11 (решение №9)
-        assert len(items[0]["summary"]) == 150  # усечение, не полный текст
+        assert items[0]["title"] == "Рест-длинный"  # Phase 11 (decision №9)
+        assert len(items[0]["summary"]) == 150  # a truncation, not the full text
 
     def test_list_pagination_params(self, client: TestClient, token: str) -> None:
         for i in range(1, 6):
@@ -90,7 +90,7 @@ class TestNotesCrud:
             headers={"Authorization": f"Bearer {token}"},
         ).json()
         assert len(page["items"]) == 2 and page["total"] == 5
-        assert page["items"][0]["id"] == 2  # по свежести (внутри секунды id DESC)
+        assert page["items"][0]["id"] == 2  # by the freshness (within a second id DESC)
         bad = client.get(
             "/notes", params={"offset": -1},
             headers={"Authorization": f"Bearer {token}"},
@@ -106,7 +106,7 @@ class TestNotesCrud:
         assert response.json() == {"id": 1, "updated": True, "summary_pending": True}
         note = client.get("/notes/1", headers={"Authorization": f"Bearer {token}"}).json()
         assert note["text"] == "Рест: после правки"
-        assert note["title"] == "Рест-название"  # title не передан — прежний остаётся
+        assert note["title"] == "Рест-название"  # title is not passed — the former one remains
         response = client.put(
             "/notes/999", json={"text": " anywhere"},
             headers={"Authorization": f"Bearer {token}"},
@@ -121,15 +121,15 @@ class TestNotesCrud:
         assert first.json() == {"id": 1, "deleted": True}
         assert client.get(
             "/notes/1", headers={"Authorization": f"Bearer {token}"}
-        ).status_code == 404  # скрыта из выдач
+        ).status_code == 404  # it is hidden from the outputs
         assert client.get(
             "/notes", headers={"Authorization": f"Bearer {token}"}
         ).json()["total"] == 0
         again = client.delete("/notes/1", headers={"Authorization": f"Bearer {token}"})
-        assert again.status_code == 404  # повторное удаление — не найдена
+        assert again.status_code == 404  # a repeated deletion — not found
 
     def test_domain_validation_422(self, client: TestClient, token: str) -> None:
-        """Доменные ограничения — из сервиса (бекстоп), отвечают 422."""
+        """The domain restrictions — from the service (the backstop), they answer 422."""
         empty = client.post(
             "/notes", json={"text": ""}, headers={"Authorization": f"Bearer {token}"}
         )
@@ -145,16 +145,16 @@ class TestNotesCrud:
         assert put.status_code == 422
 
     def test_rest_put_comment_presence(self, client: TestClient, token: str) -> None:
-        """no24-01: `comment` в PUT — по `model_fields_set` (опущено/null/лимит)."""
+        """no24-01: `comment` in PUT — by `model_fields_set` (omitted/null/the limit)."""
         self._create(client, token, "Рест: пометка", title="Рест-пометка")
         headers = {"Authorization": f"Bearer {token}"}
-        # поле опущено → комментарий не трогается
+        # the field is omitted → the comment is not touched
         only_text = client.put(
             "/notes/1", json={"text": "Рест: пометка"}, headers=headers
         )
         assert only_text.status_code == 200
         assert client.get("/notes/1", headers=headers).json()["comment"] is None
-        # поле передано (без text — правка только пометки) → записано
+        # the field is passed (without text — an edit of the comment only) → it is written
         written = client.put(
             "/notes/1", json={"comment": "пригодится к задаче X"}, headers=headers
         )
@@ -162,12 +162,12 @@ class TestNotesCrud:
         assert written.json()["updated"] is True
         note = client.get("/notes/1", headers=headers).json()
         assert note["comment"] == "пригодится к задаче X"
-        assert note["text"] == "Рест: пометка"  # текст не перезаписан
-        # null → сброс
+        assert note["text"] == "Рест: пометка"  # the text is not overwritten
+        # null → a reset
         cleared = client.put("/notes/1", json={"comment": None}, headers=headers)
         assert cleared.status_code == 200
         assert client.get("/notes/1", headers=headers).json()["comment"] is None
-        # >250 → 422; прежняя пометка цела
+        # >250 → 422; the former comment is intact
         client.put("/notes/1", json={"comment": "пометка"}, headers=headers)
         too_long = client.put(
             "/notes/1", json={"comment": "х" * 251}, headers=headers
@@ -178,18 +178,18 @@ class TestNotesCrud:
 
 
 class TestTitleRest:
-    """Фаза 11 (решение №9, follow-up 5b): title в REST — валидация переданного
-    названия (422 «set a title ≤5 words»), перезапись/сохранение в PUT, выдачи
-    get/list/search. Контракт «новые всегда с title» един на обеих
-    поверхностях (MCP memory_save и REST /notes): POST без title — 422,
-    заметка НЕ создаётся. Сентинел-легаси save(text) — сервисный путь
-    миграции/скриптов, через REST недостижим.
+    """Phase 11 (decision №9, follow-up 5b): title in REST — the validation of the passed
+    name (422 "set a title ≤5 words"), the overwrite/keeping in PUT, the outputs
+    get/list/search. The contract "the new ones always have a title" is the same on both
+    surfaces (MCP memory_save and REST /notes): POST without a title — 422,
+    the note is NOT created. The legacy sentinel save(text) — the service path
+    of the migration/scripts, unreachable through REST.
     """
 
     def test_create_without_title_422(self, client: TestClient, token: str) -> None:
-        """POST без title → 422 fail+hint «set a title ≤5 words», заметка НЕ
-        создаётся (легаси-201 отменён follow-up 5b: контракт един с MCP
-        memory_save); пустой title — тоже невалидный → 422."""
+        """POST without a title → 422 fail+hint "set a title ≤5 words", the note is NOT
+        created (the legacy-201 is cancelled by the follow-up 5b: the contract is the same as MCP
+        memory_save); an empty title — also invalid → 422."""
         created = client.post(
             "/notes", json={"text": "Рест: без названия"},
             headers={"Authorization": f"Bearer {token}"},
@@ -204,7 +204,7 @@ class TestTitleRest:
         assert empty.json()["detail"] == "set a title ≤5 words"
         assert client.get(
             "/notes", headers={"Authorization": f"Bearer {token}"}
-        ).json()["total"] == 0  # ни одна не создана
+        ).json()["total"] == 0  # not a single one is created
 
     def test_create_six_word_title_422(self, client: TestClient, token: str) -> None:
         response = client.post(
@@ -216,7 +216,7 @@ class TestTitleRest:
         assert "set a title ≤5 words" in response.json()["detail"]
 
     def test_create_five_word_title_201(self, client: TestClient, token: str) -> None:
-        """Граница TITLE_MAX_WORDS = 5: ровно 5 слов — создано, title в выдаче."""
+        """The boundary TITLE_MAX_WORDS = 5: exactly 5 words — created, title in the output."""
         created = client.post(
             "/notes", json={"text": "Рест: пять слов", "title": "раз два три четыре пять"},
             headers={"Authorization": f"Bearer {token}"},
@@ -248,7 +248,7 @@ class TestTitleRest:
         note = client.get(
             "/notes/1", headers={"Authorization": f"Bearer {token}"}
         ).json()
-        assert note["title"] == "Второе название"  # не передан — прежний остаётся
+        assert note["title"] == "Второе название"  # not passed — the former one remains
 
     def test_update_six_word_title_422_note_untouched(
         self, client: TestClient, token: str
@@ -266,7 +266,7 @@ class TestTitleRest:
         note = client.get(
             "/notes/1", headers={"Authorization": f"Bearer {token}"}
         ).json()
-        assert note["text"] == "Рест: плохой апдейт"  # заметка не тронута
+        assert note["text"] == "Рест: плохой апдейт"  # the note is not touched
         assert note["title"] == "Название"
 
     def test_list_items_carry_title(self, client: TestClient, token: str) -> None:
@@ -292,7 +292,7 @@ class TestSearch:
         body = response.json()
         (hit,) = body["results"]
         assert hit["snippet"].startswith("Сервис скоринга")
-        assert hit["title"] == "Сервис скоринга"  # Фаза 11 (решение №9): реальный title
+        assert hit["title"] == "Сервис скоринга"  # Phase 11 (decision №9): a real title
         assert "text" not in hit
         assert hit["cosine"] is None
 
@@ -322,7 +322,7 @@ class TestHealthCounters:
     def test_counters_follow_recovery_data(
         self, client: TestClient, token: str
     ) -> None:
-        """NFR-4: notes_count + pending по активным; trash не считается."""
+        """NFR-4: notes_count + pending by the active ones; trash is not counted."""
         def health() -> dict:
             return client.get("/health").json()
 
@@ -334,17 +334,17 @@ class TestHealthCounters:
         body = health()
         assert body["status"] == "ok"
         assert body["notes_count"] == 1
-        assert body["pending_vector"] == 1  # Фаза 2 — все pending
+        assert body["pending_vector"] == 1  # Phase 2 — all pending
         assert body["pending_summary"] == 1
-        assert body["embedding_ok"] is None  # Фаза 8: save кодировщик не зовёт
+        assert body["embedding_ok"] is None  # Phase 8: a save does not call the encoder
         assert body["summarizer_ok"] is None
         client.delete("/notes/1", headers={"Authorization": f"Bearer {token}"})
         assert health()["notes_count"] == 0
-        assert health()["pending_vector"] == 0  # trash не в счётчиках
+        assert health()["pending_vector"] == 0  # trash is not in the counters
 
 
 class TestFreshnessFilter:
-    """no29-01: `updated_after` на REST-поверхности оператора (GET /notes, /search)."""
+    """no29-01: `updated_after` on the REST surface of the operator (GET /notes, /search)."""
 
     def _create(self, client: TestClient, token: str, text: str, title: str) -> dict:
         response = client.post(
@@ -403,13 +403,13 @@ class TestFreshnessFilter:
     def test_rest_list_inclusive_boundary(
         self, client: TestClient, token: str, test_env: dict[str, str]
     ) -> None:
-        """№29 (FR-2.6/FR-2.7): граница `updated_after` включающая и на REST.
+        """№29 (FR-2.6/FR-2.7): the `updated_after` boundary is inclusive and on REST as well.
 
-        Почему: REST — та же сервисная ручка, что у MCP, но приёмка гоняет её
-        отдельно; расхождение границ между поверхностями оператор увидит как
-        «на REST фильтр режет иначе». Проверяем обе стороны границы: заметка,
-        изменённая РОВНО в секунду границы, видна в `GET /notes`, а заведомо
-        более старая — нет (ни в `items`, ни в `total`).
+        Why: REST is the same service handle as in MCP, but the acceptance runs it
+        separately; a divergence of the boundaries between the surfaces the operator would see as
+        "on REST the filter cuts differently". We check both sides of the boundary: the note,
+        changed EXACTLY at the second of the boundary, is visible in `GET /notes`, and a deliberately
+        older one — is not (neither in `items`, nor in `total`).
         """
         on_boundary = self._create(
             client, token, unique("Рест: ровно на границе"), "Рест-граница"
@@ -431,7 +431,7 @@ class TestFreshnessFilter:
         assert stale["id"] not in ids
         assert listed["total"] == 1
 
-        # граница на секунду позже — и «свежая» стала заведомо старее: нет
+        # the boundary one second later — and the "fresh" one has become deliberately older: no
         later = client.get(
             "/notes", params={"updated_after": "2001-01-01T00:00:01Z"},
             headers=headers,
@@ -441,7 +441,7 @@ class TestFreshnessFilter:
 
 
 class TestCommentSearchRest:
-    """no24-02 (3.2.0): отдельный поиск пометок на REST — `GET /notes/comments`."""
+    """no24-02 (3.2.0): a separate search of the comments on REST — `GET /notes/comments`."""
 
     def _create(
         self, client: TestClient, token: str, text: str, title: str
@@ -454,7 +454,7 @@ class TestCommentSearchRest:
         return response.json()
 
     def test_rest_comment_search_route(self, client: TestClient, token: str) -> None:
-        """`GET /notes/comments?q=...` отдаёт пометки; объявлен до /notes/{id}."""
+        """`GET /notes/comments?q=...` returns the comments; it is declared before /notes/{id}."""
         headers = {"Authorization": f"Bearer {token}"}
         note = self._create(client, token, "Рест: заметка с пометкой", "Рест-пометка")
         client.put(
@@ -470,14 +470,14 @@ class TestCommentSearchRest:
         assert [h["id"] for h in hits] == [note["id"]]
         assert hits[0]["comment"] == "уникальнаяпометка рест"
 
-        # маршрут объявлен РАНЬШЕ /notes/{note_id}: сегмент не «съеден» как id
+        # the route is declared EARLIER than /notes/{note_id}: the segment is not "eaten" as an id
         empty = client.get(
             "/notes/comments", params={"q": "неттакогослова"}, headers=headers
         )
         assert empty.json()["results"] == []
         assert client.get("/notes/abc", headers=headers).status_code == 422
 
-        # невалидные q и updated_after → 422 (доменная валидация)
+        # invalid q and updated_after → 422 (the domain validation)
         assert client.get(
             "/notes/comments", params={"q": ""}, headers=headers
         ).status_code == 422
