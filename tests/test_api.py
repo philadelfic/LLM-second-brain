@@ -1,4 +1,4 @@
-"""Тесты каркаса FastAPI (Фаза 1, Шаг 2): /health и Bearer-миддлварь."""
+"""Tests of the FastAPI frame (Phase 1, Step 2): /health and the Bearer middleware."""
 
 from __future__ import annotations
 
@@ -19,13 +19,14 @@ from fakes import HashEmbedder, RecordingDedup, clear_seeded_skills
 
 class TestHealth:
     def test_open_without_token(self, client: TestClient) -> None:
-        """/health доступен без Authorization — исключение из NFR-2."""
+        """/health is available without Authorization — an exception from NFR-2."""
         response = client.get("/health")
         assert response.status_code == 200
         body = response.json()
-        # №14 (arch §7.2): поле `backups` собирается сканом каталога BACKUP_DIR;
-        # число снапшотов зависит от гонки с первой итерацией backup-петли (0 или
-        # 1 при суточном интервале) — форму и остальные поля проверяем отдельно.
+        # №14 (arch §7.2): the field `backups` is assembled by a scan of the BACKUP_DIR;
+        # the number of the snapshots depends on the race with the first iteration of the
+        # backup loop (0 or 1 with a daily interval) — the form and the other fields are
+        # checked separately.
         backups = body.pop("backups")
         assert set(backups) == {
             "count",
@@ -39,8 +40,8 @@ class TestHealth:
         assert backups["count"] in (0, 1)
         assert backups["bad"] == 0
         assert backups["total_bytes"] >= 0
-        # LSBN-F-34 (решение №4 брифа): модель/провайдер/источник по операции,
-        # БЕЗ адресов и ключей (форма проверяется здесь, значения — в
+        # LSBN-F-34 (decision №4 of the brief): the model/provider/source per operation,
+        # WITHOUT the addresses and the keys (the form is checked here, the values — in
         # tests/test_api_health_slots.py).
         operations = body.pop("operations")
         assert set(operations) == {
@@ -55,7 +56,7 @@ class TestHealth:
             "embed",
         }
         for snapshot in operations.values():
-            # LSBN-T-33: рядом с моделью — раздельные бюджеты операции.
+            # LSBN-T-33: next to the model — the separate budgets of the operation.
             assert set(snapshot) == {
                 "model",
                 "provider",
@@ -74,16 +75,16 @@ class TestHealth:
             "judge_ok": None,
             "decision_ok": None,
             "notes_count": 0,
-            # LSBN-S-1: мягкий лимит заметки — из настроек (LSBN-T-26).
+            # LSBN-S-1: the soft limit of a note — from the settings (LSBN-T-26).
             "note_chars_limit": 2000,
-            # LSBN-D-14 (3.6.2): операторский тормоз фонового дедупа — из настроек.
+            # LSBN-D-14 (3.6.2): the operator brake of the background dedup — from the settings.
             "dedup_enabled": True,
             "pending_vector": 0,
             "pending_summary": 0,
             "queues": {
                 queue: {"pending": 0, "oldest_pending_sec": None, "waiting": 0, "attention": 0}
-                # migration — очередь нарезки (LSBN-F-22 M2). Режим один (3.10.0):
-                # очереди операций добавлены к старым ключам заданий.
+                # migration — the slicing queue (LSBN-F-22 M2). The mode is one (3.10.0):
+                # the operation queues are added to the old job keys.
                 for queue in (
                     "vector", "summary", "judge", "areas", "links", "nodes",
                     "warnings", "terms-normalize", "migration",
@@ -104,8 +105,8 @@ class TestHealth:
                     "last_reasoning_budget": None,
                     "last_sent_budget": None,
                 }
-                # Режим один (3.10.0): ключ слота — операция; старых ключей
-                # групп в блоке нет (LSBN-S-21).
+                # The mode is one (3.10.0): the key of the slot — the operation; there are no
+                # group keys in the block (LSBN-S-21).
                 for slot in (
                     "summarize", "title", "merge", "split", "classify",
                     "describe", "judge", "structure_judge", "embed", "decision",
@@ -129,8 +130,8 @@ class TestHealth:
                     "nested_calls": ["title"],
                 },
             },
-            # LSBN-S-21: deprecated агрегаты старых групп ушли вместе с
-            # самими группами — блок слотов отдаёт только операции.
+            # LSBN-S-21: the deprecated aggregates of the old groups are gone together with
+            # the groups themselves — the block of the slots gives only the operations.
             "areas": {
                 name: {"enabled": True, "pending": 0}
                 for name in ("skills", "terms", "user", "logs")
@@ -154,18 +155,18 @@ class TestHealth:
                 "checked_at": None,
                 "hint_shown_at": None,
             },
-            # LSBN-F-22 (M3): база без миграции — блок только с фазой-заглушкой.
-            # slot — разделитель слота нарезки (LSBN-T-27): значения из конфига
+            # LSBN-F-22 (M3): the base without a migration — the block only with the stub phase.
+            # slot — the delimiter of the slicing slot (LSBN-T-27): the values from the config
             "migration": {"phase": None, "slot": {"batch": 5, "pause_sec": 600}},
             # LSBN-S-15 (the design, B6): the mode of the slot layer and the
-            # number of the rows that still carry an old slot value. Режим один
-            # (3.10.0): значение всегда `operation`.
+            # number of the rows that still carry an old slot value. The mode is one
+            # (3.10.0): the value is always `operation`.
             "slot_mode": "operation",
             "slot_migration_pending": 0,
         }
 
     def test_contract_fields(self, client: TestClient) -> None:
-        """Прежние поля NFR-4 + queues (FR-2.7) + version + areas (№40)."""
+        """The previous fields of NFR-4 + queues (FR-2.7) + version + areas (№40)."""
         body = client.get("/health").json()
         assert set(body) == {
             "status",
@@ -176,7 +177,7 @@ class TestHealth:
             "decision_ok",
             "notes_count",
             "note_chars_limit",
-            "dedup_enabled",  # LSBN-D-14 (3.6.2): тормоз фонового дедупа
+            "dedup_enabled",  # LSBN-D-14 (3.6.2): the brake of the background dedup
             "pending_vector",
             "pending_summary",
             "queues",
@@ -187,16 +188,16 @@ class TestHealth:
             "decision",
             "update",
             "backups",
-            "migration",  # LSBN-F-22 M3: фаза/причина/прогресс самомиграции
-            "slot_mode",  # LSBN-S-15: режим слота (3.10.0: всегда `operation`)
-            "slot_migration_pending",  # LSBN-S-15: строки в старых значениях
+            "migration",  # LSBN-F-22 M3: the phase/reason/progress of the self-migration
+            "slot_mode",  # LSBN-S-15: the mode of the slot (3.10.0: always `operation`)
+            "slot_migration_pending",  # LSBN-S-15: the rows in the old values
         }
         assert body["status"] == "ok"
-        # techdebt-0036 (FR-4.2): версия — из приложения, не из окружения.
+        # techdebt-0036 (FR-4.2): the version — from the application, not from the environment.
         assert body["version"] == __version__
         assert body["version"].count(".") == 2
-        # Каждая наблюдаемая очередь отдаёт pending + возраст старейшего;
-        # expiration очереди не имеет и в объект не попадает.
+        # Each observable queue gives pending + the age of the oldest;
+        # the expiration queue has none and does not get into the object.
         assert set(body["queues"]) == {
             "vector",
             "summary",
@@ -206,8 +207,8 @@ class TestHealth:
             "nodes",
             "warnings",
             "terms-normalize",
-            "migration",  # LSBN-F-22 M2: очередь нарезки
-            # Режим один (3.10.0): очереди операций.
+            "migration",  # LSBN-F-22 M2: the slicing queue
+            # The mode is one (3.10.0): the operation queues.
             "summarize",
             "title",
             "merge",
@@ -216,10 +217,10 @@ class TestHealth:
         }
         for stat in body["queues"].values():
             assert set(stat) == {"pending", "oldest_pending_sec", "waiting", "attention"}
-        # №39 (arch §7.2): /health.slots — по каждому слоту исход и пауза.
-        # №50 (lsbdef-0008): плюс диагностика последнего вызова слота.
-        # LSBN-S-21: ключ слота — ОПЕРАЦИЯ; старые ключи групп ушли вместе
-        # с самими группами (deprecated агрегаты больше не отдаются).
+        # №39 (arch §7.2): /health.slots — per slot the origin and the pause.
+        # №50 (lsbdef-0008): plus the diagnostics of the last call of the slot.
+        # LSBN-S-21: the key of the slot — the OPERATION; the old group keys are gone together
+        # with the groups themselves (the deprecated aggregates are no longer given).
         assert set(body["slots"]) == {
             "summarize",
             "title",
@@ -242,24 +243,24 @@ class TestHealth:
                 "last_budget",
                 "last_budget_source",
                 "last_had_thinking",
-                # LSBN-T-33: раздельные бюджеты последнего вызова.
+                # LSBN-T-33: the separate budgets of the last call.
                 "last_answer_budget",
                 "last_reasoning_budget",
                 "last_sent_budget",
             } | ({"nested_calls"} if name == "split" else set())
-        # №40 (FR-4.3): /health.areas — по всем областям {enabled, pending}.
+        # №40 (FR-4.3): /health.areas — for all the areas {enabled, pending}.
         assert set(body["areas"]) == {"skills", "terms", "user", "logs"}
         for stat in body["areas"].values():
             assert set(stat) == {"enabled", "pending"}
-        # №12 (no12-02): /health.warnings — {by_kind, total} (только SQL).
+        # №12 (no12-02): /health.warnings — {by_kind, total} (SQL only).
         assert body["warnings"] == {"by_kind": {}, "total": 0}
 
     def test_health_backups(self, client: TestClient) -> None:
-        """№14 (arch §7.2): /health.backups — скан каталога без открытия БД.
+        """№14 (arch §7.2): /health.backups — a scan of the directory without opening the DB.
 
-        Форма полей оговорена; число снапшотов зависит от гонки с первой
-        итерацией backup-петли (0 или 1 при суточном интервале), поэтому
-        проверяем состав и типы, а не конкретные значения.
+        The form of the fields is agreed; the number of the snapshots depends on the race with
+        the first iteration of the backup loop (0 or 1 with a daily interval), therefore
+        we check the composition and the types, and not the concrete values.
         """
         backups = client.get("/health").json()["backups"]
         assert set(backups) == {
@@ -283,7 +284,7 @@ class TestHealth:
         assert client.get("/health", params={"verbose": 1}).status_code == 200
 
     def test_health_update(self, client: TestClient) -> None:
-        """№45 (arch §7.2): `/health.update` несёт оговорённые поля (дефолт — пусто)."""
+        """№45 (arch §7.2): `/health.update` carries the agreed fields (the default — empty)."""
         assert client.get("/health").json()["update"] == {
             "enabled": False,
             "current": __version__,
@@ -293,7 +294,7 @@ class TestHealth:
         }
 
     def test_health_areas(self, client: TestClient) -> None:
-        """Дефолт: все области включены, очередей нет (№40, FR-4.3)."""
+        """The default: all the areas are enabled, there are no queues (№40, FR-4.3)."""
         assert client.get("/health").json()["areas"] == {
             "skills": {"enabled": True, "pending": 0},
             "terms": {"enabled": True, "pending": 0},
@@ -304,7 +305,7 @@ class TestHealth:
     def test_health_areas_pending_visible_when_disabled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Выключенная область: enabled=false, но её накопление pending видно."""
+        """A disabled area: enabled=false, but its accumulation of pending is visible."""
         monkeypatch.setenv("AREA_TERMS_ENABLED", "false")
         get_settings.cache_clear()
         settings = get_settings()
@@ -323,11 +324,11 @@ class TestHealth:
     def test_dedup_brake_keeps_judge_queue_visible(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """LSBN-D-14 (3.6.2): DEDUP_ENABLED=false — операторский тормоз дедупа.
+        """LSBN-D-14 (3.6.2): DEDUP_ENABLED=false — the operator brake of the dedup.
 
-        Флаг виден в /health, джоба судьи не стартует (спека — enabled=False),
-        но её очередь остаётся в /health.queues: бэклог честно копится и
-        разберётся после включения (канон JOB_NODES_ENABLED).
+        The flag is visible in /health, the job of the judge does not start (the spec — enabled=False),
+        but its queue stays in /health.queues: the backlog honestly accumulates and
+        will be dealt with after the enabling (the canon JOB_NODES_ENABLED).
         """
         monkeypatch.setenv("DEDUP_ENABLED", "false")
         get_settings.cache_clear()
@@ -335,7 +336,7 @@ class TestHealth:
         assert settings.dedup_enabled is False
         init_db(settings)
         clear_seeded_skills(settings)
-        # Бэклог судьи по-настоящему: две заметки, вторая находит первую кандидатом.
+        # The backlog of the judge is a real one: two notes, the second one finds the first as a candidate.
         notes = NoteService(settings, HashEmbedder(settings.embedding_dim))
         notes.save("заметка для бэклога судьи — первая")
         notes.save("заметка для бэклога судьи — вторая")
@@ -345,7 +346,7 @@ class TestHealth:
             dedup=RecordingDedup(candidates=[(1, 0.94)]),
         )
         worker.process_pending()
-        # Работа первой заметки — её же кандидат (снимаем, как в тестах воркера).
+        # The work of the first note — it is its own candidate (we take it away, as in the worker tests).
         with session(settings) as conn, transaction(conn):
             conn.execute("DELETE FROM worker_jobs WHERE note_id = 1")
         assert worker.queues_health()["judge"]["pending"] == 1
@@ -354,7 +355,7 @@ class TestHealth:
         with TestClient(create_app(settings)) as brake_client:
             body = brake_client.get("/health").json()
         assert body["dedup_enabled"] is False
-        # Очередь видна и с выключенной джобой: реестр её сохраняет.
+        # The queue is visible even with a disabled job: the registry keeps it.
         assert body["queues"]["judge"]["pending"] == 1
         assert set(body["queues"]["judge"]) == {
             "pending",
@@ -366,7 +367,7 @@ class TestHealth:
     def test_startup_areas_event(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Событие старта `areas_enabled` несёт состав включённых областей."""
+        """The start event `areas_enabled` carries the composition of the enabled areas."""
         monkeypatch.setenv("AREA_TERMS_ENABLED", "false")
         get_settings.cache_clear()
         settings = get_settings()
@@ -381,7 +382,7 @@ class TestHealth:
             "skills": True,
             "terms": False,
             "user_facts": True,
-            # LSBN-F-10 (f10-02): область логов в событии старта.
+            # LSBN-F-10 (f10-02): the logs area in the start event.
             "logs": True,
         }
 
@@ -406,21 +407,21 @@ class TestBearerMiddleware:
     def test_bearer_scheme_case_insensitive(
         self, client: TestClient, token: str
     ) -> None:
-        """Схема нечувствительна к регистру (RFC 7235)."""
+        """The scheme is case-insensitive (RFC 7235)."""
         response = client.get("/notes", headers={"Authorization": f"bearer {token}"})
-        assert response.status_code == 200  # прошёл авторизацию, REST-маршрут есть
+        assert response.status_code == 200  # the authorization passed, the REST route exists
         assert response.json()["items"] == []
 
     def test_valid_token_passes(self, client: TestClient, token: str) -> None:
-        """Верный токен → запрос доходит до роутера (GET /notes — REST Фазы 2)."""
+        """A valid token → the request reaches the router (GET /notes — the REST of Phase 2)."""
         response = client.get("/notes", headers={"Authorization": f"Bearer {token}"})
         assert response.status_code == 200
         body = response.json()
-        assert body["items"] == []  # среда чистая, заметок ещё нет
+        assert body["items"] == []  # the environment is clean, there are no notes yet
         assert body["total"] == 0
 
     def test_post_to_mcp_path_requires_token(self, client: TestClient) -> None:
-        """MCP-путь (POST /mcp, Шаг 3) тоже за миддлварью."""
+        """The MCP path (POST /mcp, Step 3) is also behind the middleware."""
         response = client.post("/mcp", json={})
         assert response.status_code == 401
 
@@ -429,7 +430,7 @@ class TestBearerMiddleware:
         assert client.get("/openapi.json").status_code == 401
 
     def test_401_shape(self, client: TestClient) -> None:
-        """Тело и WWW-Authenticate — по RFC 6750."""
+        """The body and WWW-Authenticate — per RFC 6750."""
         response = client.get("/notes")
         assert response.headers["www-authenticate"] == "Bearer"
         assert response.json() == {"detail": "Unauthorized"}
@@ -439,7 +440,7 @@ class TestStartup:
     def test_missing_required_env_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
     ) -> None:
-        """Без обязательных переменных create_app завершает процесс (код 2)."""
+        """Without the required variables create_app terminates the process (code 2)."""
         from tests.conftest import TEST_ENV
 
         get_settings.cache_clear()
@@ -452,15 +453,15 @@ class TestStartup:
         assert exc_info.value.code == 2
         stderr = capsys.readouterr().err
         assert "FATAL" in stderr
-        assert "mcp_auth_token" in stderr  # сообщение называет переменную
+        assert "mcp_auth_token" in stderr  # the message names the variable
 
 
 class TestNonAsciiBearerMiddleware:
-    """Не-ASCII значение в Bearer — 401, не 500 (прямой вызов ASGI-миддлвари).
+    """A non-ASCII value in the Bearer — 401, not 500 (a direct call of the ASGI middleware).
 
-    TestClient/httpx не даёт отправить не-ASCII заголовок (кодирует в ASCII),
-    поэтому проверяем миддлварь напрямую через ASGI-scope с байтовыми
-    заголовками — как её видит реальный сервер.
+    TestClient/httpx does not let one send a non-ASCII header (it encodes into ASCII),
+    therefore we check the middleware directly through an ASGI scope with the byte
+    headers — as a real server sees it.
     """
 
     @staticmethod

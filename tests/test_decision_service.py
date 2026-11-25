@@ -1,11 +1,11 @@
-"""Decision-слот: сервис решений (LSBN-F-12, релиз 3.2.0; arch §6.4/§13.6).
+"""The decision slot: the decisions service (LSBN-F-12, release 3.2.0; arch §6.4/§13.6).
 
-Юнит без сети: клиент на httpx.MockTransport. Покрывается: выключенный слот —
-noop без вызовов (и без счётчиков — это не переключение, f12-04); порог и зона
-дают три причины переключения (`low_confidence`/принято); свой разрыв слота
-экономит вызовы и восстанавливается пробным стуком; потолок меток —
-`unsupported` без вызова; словарь причин закрыт (ровно три ключа `by_reason`,
-`fallbacks == sum`, чужое имя — `ValueError`).
+A unit without a network: the client on httpx.MockTransport. What is covered: a disabled slot —
+a noop without the calls (and without the counters — it is not a switch, f12-04); the threshold and the zone
+give three reasons of the switch (`low_confidence`/accepted); its own slot outage
+saves the calls and recovers with a probe knock; the ceiling of the labels —
+`unsupported` without a call; the dictionary of the reasons is closed (exactly three keys of `by_reason`,
+`fallbacks == sum`, a foreign name — `ValueError`).
 """
 
 from __future__ import annotations
@@ -91,13 +91,13 @@ def answers(payload: dict) -> httpx.Response:
 
 
 def events_of(caplog, name: str) -> list:
-    """Записи журнала с полем `event` = name (события приложения)."""
+    """The log records with the field `event` = name (the events of the application)."""
     return [
         record for record in caplog.records if getattr(record, "event", None) == name
     ]
 
 
-# --- выключенный слот --------------------------------------------------------
+# --- the disabled slot --------------------------------------------------------
 
 
 def test_disabled_is_noop(monkeypatch) -> None:
@@ -117,7 +117,7 @@ def test_disabled_is_noop(monkeypatch) -> None:
     assert recorder.calls == 0
 
 
-# --- порог и зона ------------------------------------------------------------
+# --- the threshold and the zone ------------------------------------------------------------
 
 
 def test_threshold_zone_low_confidence(monkeypatch) -> None:
@@ -155,11 +155,11 @@ def test_choice_below_threshold_low_confidence(monkeypatch) -> None:
     assert excinfo.value.answer.label == "task"
 
 
-# --- LSBN-F-37: choice по confidence, свой порог -------------------------------
+# --- LSBN-F-37: the choice by confidence, its own threshold -------------------------------
 
 
 def choice_question() -> DecisionQuestion:
-    """`choice`-вопрос с двумя вариантами (как у разметки узла)."""
+    """A `choice` question with two variants (as in the marking of a node)."""
     return DecisionQuestion(
         name="q",
         text="Where?",
@@ -170,10 +170,10 @@ def choice_question() -> DecisionQuestion:
 
 
 def test_choice_accepted_by_confidence(monkeypatch) -> None:
-    """`choice` решается по confidence: вероятности метки нет, а решение есть.
+    """A `choice` is decided by the confidence: there is no probability of a label, but there is a decision.
 
-    Confidence 0.8 выше DECISION_CHOICE_THRESHOLD (0.6) плюс зона 0.05 — ответ
-    принимается, хотя `probability` метки вообще не пришла.
+    The confidence 0.8 is above DECISION_CHOICE_THRESHOLD (0.6) plus the zone 0.05 — the answer
+    is accepted, although the `probability` of the label did not come at all.
     """
     service, _ = make_service(
         decision_settings(monkeypatch),
@@ -186,7 +186,7 @@ def test_choice_accepted_by_confidence(monkeypatch) -> None:
 
 
 def test_choice_high_probability_low_confidence_is_rejected(monkeypatch) -> None:
-    """Высокая вероятность метки не спасает: решает confidence (LSBN-F-37)."""
+    """A high probability of a label does not save it: the confidence decides (LSBN-F-37)."""
     service, _ = make_service(
         decision_settings(monkeypatch),
         [
@@ -210,7 +210,7 @@ def test_choice_high_probability_low_confidence_is_rejected(monkeypatch) -> None
 
 
 def test_choice_threshold_is_independent_of_general_threshold(monkeypatch) -> None:
-    """Порог choice берётся из DECISION_CHOICE_THRESHOLD, а не из DECISION_THRESHOLD."""
+    """The choice threshold comes from DECISION_CHOICE_THRESHOLD, and not from DECISION_THRESHOLD."""
     service, _ = make_service(
         decision_settings(monkeypatch, DECISION_THRESHOLD="0.95"),
         [answers({"q": {"choice": "task", "confidence": 0.7}})],
@@ -220,7 +220,7 @@ def test_choice_threshold_is_independent_of_general_threshold(monkeypatch) -> No
 
 
 def test_noul_ignores_confidence(monkeypatch) -> None:
-    """У noul/score — прежняя логика: порог по probability, confidence не участвует."""
+    """For noul/score — the previous logic: the threshold by probability, the confidence does not take part."""
     service, _ = make_service(
         decision_settings(monkeypatch),
         [answers({"q": {"noul": 0.9, "confidence": 0.05}})],
@@ -230,17 +230,17 @@ def test_noul_ignores_confidence(monkeypatch) -> None:
 
 
 def test_scales_are_a_closed_vocabulary() -> None:
-    """Шкала порога — закрытый словарь: журнал пишет именно эти два имени."""
+    """The scale of the threshold — a closed dictionary: the log writes exactly these two names."""
     assert set(DECISION_SCALES) == {SCALE_CONFIDENCE, SCALE_PROBABILITY}
 
 
 def test_choice_without_confidence_falls_back_to_general_threshold(
     monkeypatch, caplog
 ) -> None:
-    """choice без confidence: голая probability и DECISION_THRESHOLD, не порог choice.
+    """A choice without a confidence: the bare probability and DECISION_THRESHOLD, not the choice threshold.
 
-    Шкалы не смешиваются (ревью LSBN-F-37): голую вероятность сравниваем с общим
-    порогом, а сам откат виден в журнале предупреждением — одна строка на сервис.
+    The scales are not mixed (the review of LSBN-F-37): we compare the bare probability with the common
+    threshold, and the fallback itself is visible in the log as a warning — one line per service.
     """
     settings = decision_settings(
         monkeypatch, DECISION_THRESHOLD="0.5", DECISION_CHOICE_THRESHOLD="0.6"
@@ -262,14 +262,14 @@ def test_choice_without_confidence_falls_back_to_general_threshold(
     answer = events_of(caplog, "decision_answer")[0].answers["q"]
     assert answer["applied_scale"] == SCALE_PROBABILITY
     assert answer["applied_threshold"] == pytest.approx(0.5)
-    # Второй такой же ответ в том же сервисе молчит: строка одна на процесс.
+    # A second such answer in the same service is silent: one line per process.
     with caplog.at_level(logging.INFO, logger="app"):
         service.decide(STATE, [choice_question()], operation="classify")
     assert len(events_of(caplog, "decision_scale_fallback")) == 1
 
 
 def test_question_threshold_wins_over_knobs(monkeypatch, caplog) -> None:
-    """Порог вопроса из реестра сильнее ручки — он же уходит в журнал (LSBN-F-37)."""
+    """The threshold of the question from the registry is stronger than the knob — it also goes into the log (LSBN-F-37)."""
     service, _ = make_service(
         decision_settings(monkeypatch, DECISION_CHOICE_THRESHOLD="0.95"),
         [answers({"q": {"choice": "task", "confidence": 0.8}})],
@@ -283,7 +283,7 @@ def test_question_threshold_wins_over_knobs(monkeypatch, caplog) -> None:
     assert answer["applied_scale"] == SCALE_CONFIDENCE
 
 
-# --- свой разрыв -------------------------------------------------------------
+# --- its own outage -------------------------------------------------------------
 
 
 def test_breaker_skips_call_when_paused(monkeypatch) -> None:
@@ -294,7 +294,7 @@ def test_breaker_skips_call_when_paused(monkeypatch) -> None:
         service.decide(STATE, [noul_question()], operation="judge")
     assert first.value.reason == "unavailable"
     assert recorder.calls == 1
-    # Разрыв открыт (401 = auth): второй вызов без HTTP-обращения.
+    # The outage is open (401 = auth): the second call without an HTTP request.
     with pytest.raises(DecisionUnavailable) as second:
         service.decide(STATE, [noul_question()], operation="judge")
     assert second.value.reason == "unavailable"
@@ -313,7 +313,7 @@ def test_breaker_auth_opens_and_probe_recovers(monkeypatch) -> None:
     assert service.snapshot()["breaker"]["state"] == "closed"
 
 
-# --- потолок меток -----------------------------------------------------------
+# --- the ceiling of the labels -----------------------------------------------------------
 
 
 def test_too_many_labels_unsupported(monkeypatch) -> None:
@@ -333,7 +333,7 @@ def test_too_many_labels_unsupported(monkeypatch) -> None:
     assert recorder.calls == 0
 
 
-# --- счётчики и реестр -------------------------------------------------------
+# --- the counters and the registry -------------------------------------------------------
 
 
 def test_questions_for_reads_registry(monkeypatch) -> None:
@@ -358,17 +358,17 @@ def test_snapshot_counts_fallbacks(monkeypatch) -> None:
     assert snapshot["answers"] == 0
 
 
-# --- словарь причин (f12-04): что переключение, а что нет --------------------
+# --- the dictionary of the reasons (f12-04): what is a switch and what is not --------------------
 
 ZERO_REASONS = {"unavailable": 0, "unsupported": 0, "low_confidence": 0}
 
 
 def test_disabled_by_flag_moves_no_counters(monkeypatch, caplog) -> None:
-    """`DECISION_ENABLED=false` — не переключение: счётчики, разрыв и журнал целы (FR-4.4).
+    """`DECISION_ENABLED=false` — not a switch: the counters, the outage and the log are intact (FR-4.4).
 
-    Причина отказа остаётся `unavailable` («слота сейчас нет»), но именно
-    выключенный флагом слот переключением НЕ считается: ни `fallbacks`, ни
-    `by_reason`, ни событие `decision_fallback` не двигаются, HTTP-вызова нет.
+    The reason of the refusal stays `unavailable` ("there is no slot right now"), but exactly
+    the slot disabled by the flag is NOT counted as a switch: neither `fallbacks`, nor
+    `by_reason`, nor the event `decision_fallback` move, there is no HTTP call.
     """
     settings = make_settings(
         monkeypatch,
@@ -391,11 +391,11 @@ def test_disabled_by_flag_moves_no_counters(monkeypatch, caplog) -> None:
 
 
 def test_disabled_by_startup_check_is_unavailable(monkeypatch) -> None:
-    """Слот ВКЛЮЧЁН, но погашен стартовой проверкой → `unavailable`, а не `unsupported` (§13.6).
+    """The slot is ENABLED, but it is suppressed by the startup check → `unavailable`, and not `unsupported` (§13.6).
 
-    Дефект приёмки 12.10.2026: живой недоступный слот читался оператором как
-    «модель не умеет» — а это «слота сейчас нет». Вызова по-прежнему нет,
-    счётчик переключения растёт.
+    A defect of the acceptance 12.10.2026: a live unavailable slot was read by the operator as
+    "the model cannot do it" — and that is "there is no slot right now". There is still no call,
+    the counter of the switch grows.
     """
     settings = decision_settings(monkeypatch)
     service, recorder = make_service(settings, [answers({"q": {"noul": 0.9}})])
@@ -413,12 +413,12 @@ def test_disabled_by_startup_check_is_unavailable(monkeypatch) -> None:
 
 
 def test_disabled_by_unsupported_check_is_unsupported(monkeypatch) -> None:
-    """Погашен проверкой с исходом `unsupported` → причина переключения `unsupported` (§13.6).
+    """Suppressed by a check with the outcome `unsupported` → the reason of the switch `unsupported` (§13.6).
 
-    «Модель не умеет decision» — про контракт сервера, и оператор обязан видеть
-    её отдельно от «слота сейчас нет» (дефект приёмки 12.10.2026). Вызова
-    по-прежнему нет, растёт ровно счётчик `unsupported`, словарь — те же три
-    ключа.
+    "The model cannot do decision" — about the contract of the server, and the operator must see
+    it separately from "there is no slot right now" (a defect of the acceptance 12.10.2026). There is
+    still no call, exactly the counter `unsupported` grows, the dictionary — the same three
+    keys.
     """
     service, recorder = make_service(
         decision_settings(monkeypatch), [answers({"q": {"noul": 0.9}})]
@@ -446,10 +446,10 @@ def test_disabled_by_unsupported_check_is_unsupported(monkeypatch) -> None:
     "outcome", (DECISION_CHECK_UNREACHABLE, DECISION_CHECK_AUTH_FAILED)
 )
 def test_disabled_by_transport_check_is_unavailable(monkeypatch, outcome) -> None:
-    """Погашен недоступностью (`unreachable`/`auth_failed`) → `unavailable` («слота сейчас нет»).
+    """Suppressed by an unavailability (`unreachable`/`auth_failed`) → `unavailable` ("there is no slot right now").
 
-    Сеть/таймаут/5xx и отказ авторизации не говорят ничего о контракте: причина
-    переключения — доступность, а не «модель не умеет decision» (f12-04).
+    The network/a timeout/a 5xx and a refusal of the authorization say nothing about the contract: the reason
+    of the switch is the availability, and not "the model cannot do decision" (f12-04).
     """
     service, recorder = make_service(
         decision_settings(monkeypatch), [answers({"q": {"noul": 0.9}})]
@@ -465,15 +465,15 @@ def test_disabled_by_transport_check_is_unavailable(monkeypatch, outcome) -> Non
 
 
 def test_paused_alive_slot_is_unavailable(monkeypatch) -> None:
-    """Разрыв ЖИВОГО слота → `unavailable`: пауза — не контракт и не «не умеет» (§13.6).
+    """The outage of a LIVE slot → `unavailable`: the pause is not a contract and not "cannot do" (§13.6).
 
-    Слот включён и не погашен (`ok is True`), открыт только разрыв: причина
-    переключения остаётся `unavailable`, счётчик `unsupported` не трогается.
+    The slot is enabled and not suppressed (`ok is True`), only the outage is open: the reason
+    of the switch stays `unavailable`, the counter `unsupported` is not touched.
     """
     service, recorder = make_service(
         decision_settings(monkeypatch), [answers({"q": {"noul": 0.9}})]
     )
-    service._breaker.note_failure(SlotOutcome.AUTH)  # разрыв открыт, слот жив
+    service._breaker.note_failure(SlotOutcome.AUTH)  # the outage is open, the slot is alive
     with pytest.raises(DecisionUnavailable) as excinfo:
         service.decide(STATE, [noul_question()], operation="judge")
     assert excinfo.value.reason == "unavailable"
@@ -485,10 +485,10 @@ def test_paused_alive_slot_is_unavailable(monkeypatch) -> None:
 
 
 def test_unsupported_is_contract_only(monkeypatch) -> None:
-    """`unsupported` — строго контракт: маршрут, тип вопроса, потолок меток, нет решения (§13.6).
+    """`unsupported` — strictly a contract: the route, the type of the question, the ceiling of the labels, no decision (§13.6).
 
-    Ничего из «доступности» сюда не попадает: ни сеть, ни разрыв слота, ни
-    пауза — всё это `unavailable`.
+    Nothing of the "availability" gets here: neither the network, nor the slot outage, nor
+    the pause — all that is `unavailable`.
     """
     settings = decision_settings(monkeypatch)
     contract_cases = (
@@ -502,7 +502,7 @@ def test_unsupported_is_contract_only(monkeypatch) -> None:
         assert excinfo.value.reason == "unsupported", title
         assert service.snapshot()["by_reason"]["unsupported"] == 1, title
         assert recorder.calls == 1, title
-    # Вариантов в choice-вопросе больше потолка — отказ без вызова.
+    # More variants in a choice question than the ceiling — a refusal without a call.
     labels_settings = decision_settings(monkeypatch, DECISION_MAX_LABELS="2")
     service, recorder = make_service(labels_settings, [httpx.Response(500, text="x")])
     question = DecisionQuestion(
@@ -517,7 +517,7 @@ def test_unsupported_is_contract_only(monkeypatch) -> None:
     assert too_many.value.reason == "unsupported"
     assert service.snapshot()["by_reason"]["unsupported"] == 1
     assert recorder.calls == 0
-    # В ответе нет решения этого вопроса.
+    # The answer has no decision for this question.
     service, recorder = make_service(settings, [answers({})])
     with pytest.raises(DecisionUnavailable) as no_answer:
         service.decide(STATE, [noul_question()], operation="judge")
@@ -526,7 +526,7 @@ def test_unsupported_is_contract_only(monkeypatch) -> None:
 
 
 def test_unavailable_for_transport_and_pause(monkeypatch) -> None:
-    """Доступность — только `unavailable`: сеть/5xx/таймаут/разрыв слота (§13.6)."""
+    """The availability — only `unavailable`: the network/a 5xx/a timeout/the slot outage (§13.6)."""
     settings = decision_settings(monkeypatch)
     transport_cases = (
         ("сеть", httpx.ConnectError("refused")),
@@ -542,7 +542,7 @@ def test_unavailable_for_transport_and_pause(monkeypatch) -> None:
         assert snapshot["by_reason"]["unavailable"] == 1, title
         assert snapshot["by_reason"]["unsupported"] == 0, title
         assert recorder.calls == 1, title
-    # Разрыв открыт (401 = auth) и стук не наступил — отказ без HTTP-вызова.
+    # The outage is open (401 = auth) and the knock did not come — a refusal without an HTTP call.
     service, recorder = make_service(settings, [httpx.Response(401, text="nope")])
     with pytest.raises(DecisionUnavailable):
         service.decide(STATE, [noul_question()], operation="judge")
@@ -554,7 +554,7 @@ def test_unavailable_for_transport_and_pause(monkeypatch) -> None:
 
 
 def test_by_reason_keys_are_exactly_three(monkeypatch) -> None:
-    """`by_reason` — всегда ровно три ключа, `fallbacks == sum(by_reason)` (§7.3/FR-6.3)."""
+    """`by_reason` — always exactly three keys, `fallbacks == sum(by_reason)` (§7.3/FR-6.3)."""
     expected = {"unavailable", "unsupported", "low_confidence"}
     service, _ = make_service(decision_settings(monkeypatch), [answers({})])
     fresh = service.snapshot()
@@ -569,7 +569,7 @@ def test_by_reason_keys_are_exactly_three(monkeypatch) -> None:
 
 
 def test_unknown_reason_is_a_development_error(monkeypatch) -> None:
-    """Причина вне словаря трёх — ошибка разработки (`ValueError`), а не новый счётчик (§13.6)."""
+    """A reason outside the dictionary of the three — a development error (`ValueError`), and not a new counter (§13.6)."""
     service, _ = make_service(decision_settings(monkeypatch), [answers({})])
     with pytest.raises(ValueError):
         service._fallback("timeout", operation="judge")

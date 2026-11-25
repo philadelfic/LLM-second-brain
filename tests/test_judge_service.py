@@ -1,13 +1,13 @@
-"""JudgeService (Фаза 8, Этап 3.1; Фаза 11 — транспорт через LLMClient).
+"""JudgeService (Phase 8, Stage 3.1; Phase 11 — the transport through LLMClient).
 
-Контракт chat слота judge: ollama — POST /api/chat (пейлоад прежний МИНУС
-keep_alive — байт-в-байт), openai — /v1/chat/completions. Юнит-тесты через
-httpx.MockTransport — без сети; живой слот судьи — интеграционные.
-Контракты брифа: вердикт `**ДУБЛЬ**` / `**НЕ ДУБЛЬ**` в message.content
-(markdown-жирный стрипается), `think: false` в запросе (дефолт
-JUDGE_THINK=false), поле `thinking` игнорируется, пустой
-content/нераспознанный вердикт/не-200/не-JSON — отказ (JudgeError); промпты
-— из реестра (решение №7).
+The chat contract of the judge slot: ollama — POST /api/chat (the previous payload
+WITHOUT keep_alive — byte for byte), openai — /v1/chat/completions. The unit tests use
+httpx.MockTransport — no network; a live judge slot — the integration ones.
+The contracts of the brief: the verdict `**DUPLICATE**` / `**NOT DUPLICATE**` in message.content
+(the markdown bold is stripped), `think: false` in the request (the default
+JUDGE_THINK=false), the `thinking` field is ignored, an empty
+content/an unrecognized verdict/a non-200/a non-JSON — a refusal (JudgeError); the prompts
+come from the registry (decision №7).
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from app.services.prompts import PromptRegistry
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
-    """Settings с переопределёнными env (по умолчанию — тестовое окружение)."""
+    """Settings with the overridden env (the test environment by default)."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -35,8 +35,8 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
 
 
 def ok_body(content: str = "**DUPLICATE**\n\nBoth notes are about buying milk.") -> dict:
-    """Штатный ответ судьи /api/chat (поле thinking присутствует — пустое или
-    нет, не читаем; при think:false Ollama его вообще не возвращает)."""
+    """A regular judge answer for /api/chat (the thinking field is present — empty or
+    not, we do not read it; with think:false Ollama does not return it at all)."""
     return {
         "model": "lfm2.5:latest",
         "created_at": "2026-08-30T12:00:00Z",
@@ -50,10 +50,10 @@ def ok_body(content: str = "**DUPLICATE**\n\nBoth notes are about buying milk.")
 
 
 class Recorder:
-    """Транспорт-лог: считает запросы, раздаёт scripted-ответы по очереди."""
+    """Transport log: it counts the requests and hands out the scripted answers in order."""
 
     def __init__(self, actions: list) -> None:
-        self.actions = actions  # httpx.Response | Exception, по одной на вызов
+        self.actions = actions  # httpx.Response | Exception, one per call
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -82,11 +82,11 @@ TEXT_NEW = "По дороге домой зашёл в магазин: взял 
 TEXT_CANDIDATE = "Купил молоко и хлеб по дороге домой."
 
 
-# --- успешный путь: вердикты --------------------------------------------------
+# --- the success path: verdicts --------------------------------------------------
 
 
 def test_judge_true_on_duplicate(monkeypatch) -> None:
-    """`**ДУБЛЬ**` в content (markdown-жирный) → True; thinking отброшен."""
+    """`**DUPLICATE**` in content (markdown bold) → True; the thinking is dropped."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
     assert service.judge(TEXT_NEW, TEXT_CANDIDATE).verdict is True
@@ -95,7 +95,7 @@ def test_judge_true_on_duplicate(monkeypatch) -> None:
 
 
 def test_judge_false_on_not_duplicate(monkeypatch) -> None:
-    """`**НЕ ДУБЛЬ**` → False; подстрока «ДУБЛЬ» внутри «НЕ ДУБЛЬ» не путает."""
+    """`**NOT DUPLICATE**` → False; the substring "DUPLICATE" inside "NOT DUPLICATE" does not confuse it."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings,
@@ -107,7 +107,7 @@ def test_judge_false_on_not_duplicate(monkeypatch) -> None:
 
 
 def test_verdict_without_markdown_bold(monkeypatch) -> None:
-    """Ответ без markdown-жирного и с хвостом-пояснением парсится тоже."""
+    """An answer without the markdown bold and with an explanatory tail is parsed too."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body("DUPLICATE: meaning identical."))]
@@ -117,7 +117,7 @@ def test_verdict_without_markdown_bold(monkeypatch) -> None:
 
 
 def test_verdict_is_case_insensitive(monkeypatch) -> None:
-    """Регистр безразличен: модель может ответить не строго."""
+    """The case does not matter: the model may answer not strictly."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body("not duplicate — different events"))]
@@ -129,11 +129,11 @@ def test_verdict_is_case_insensitive(monkeypatch) -> None:
 def test_last_attempt_ok_none_before_attempts(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
-    assert service.last_attempt_ok is None  # health не врёт до первых данных
+    assert service.last_attempt_ok is None  # health does not lie before the first data
     service.close()
 
 
-# --- контракт запроса ---------------------------------------------------------
+# --- the request contract ---------------------------------------------------------
 
 
 def test_request_url_path_and_model(monkeypatch) -> None:
@@ -148,7 +148,7 @@ def test_request_url_path_and_model(monkeypatch) -> None:
 
 
 def test_messages_system_prompt_and_marked_texts(monkeypatch) -> None:
-    """Промпт судьи: критерий дубля; user — оба текста, новый первым."""
+    """The judge prompt: the duplicate criterion; user — both texts, the new one first."""
     settings = make_settings(monkeypatch)
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.judge(TEXT_NEW, TEXT_CANDIDATE)
@@ -164,7 +164,7 @@ def test_messages_system_prompt_and_marked_texts(monkeypatch) -> None:
 
 
 def test_think_false_in_request_body_by_default(monkeypatch) -> None:
-    """JUDGE_THINK=false (дефолт): в теле запроса \"think\": false."""
+    """JUDGE_THINK=false (the default): the request body carries \"think\": false."""
     settings = make_settings(monkeypatch)
     assert settings.judge_think is False
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
@@ -173,7 +173,7 @@ def test_think_false_in_request_body_by_default(monkeypatch) -> None:
 
 
 def test_think_field_absent_when_enabled(monkeypatch) -> None:
-    """JUDGE_THINK=true: поля think нет (thinking ограничиваем не)."""
+    """JUDGE_THINK=true: there is no think field (we do not limit the thinking)."""
     settings = make_settings(monkeypatch, JUDGE_THINK="true", JUDGE_NUM_PREDICT="4096")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     assert settings.judge_think is True
@@ -182,25 +182,25 @@ def test_think_field_absent_when_enabled(monkeypatch) -> None:
 
 
 def test_stream_disabled_and_generation_params(monkeypatch) -> None:
-    # Релиз 3.10.0 (LSBN-E-2, P-03): контракт тела запроса — в режиме
-    # `capped` (по умолчанию режим бюджета — `unlimited`).
+    # Release 3.10.0 (LSBN-E-2, P-03): the contract of the request body — in the
+    # `capped` mode (the default budget mode is `unlimited`).
     settings = make_settings(monkeypatch, JUDGE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.judge(TEXT_NEW, TEXT_CANDIDATE)
     payload = last_payload(recorder)
     assert payload["stream"] is False
-    assert payload["options"]["num_predict"] == 256  # №49: legacy-потолок (контекст неизвестен)
+    assert payload["options"]["num_predict"] == 256  # №49: the legacy ceiling (the context is unknown)
     assert payload["options"]["temperature"] == 0.1
-    assert "keep_alive" not in payload  # решение №6: моделью управляет сервер
+    assert "keep_alive" not in payload  # decision №6: the model is managed by the server
 
 
 def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
-    """Ollama-пейлоад прежний МИНУС keep_alive (решение №6): ключи и их
-    порядок как в v2.0 (model, messages, stream, num_predict, temperature)
-    плюс "think": false в конце (дефолт JUDGE_THINK=false).
+    """The Ollama payload is the previous one MINUS keep_alive (decision №6): the keys and their
+    order as in v2.0 (model, messages, stream, num_predict, temperature)
+    plus "think": false at the end (the default JUDGE_THINK=false).
 
-    Релиз 3.10.0 (LSBN-E-2, P-03): контракт тела запроса — в режиме
-    `capped` (по умолчанию режим бюджета — `unlimited`).
+    Release 3.10.0 (LSBN-E-2, P-03): the contract of the request body — in the
+    `capped` mode (the default budget mode is `unlimited`).
     """
     settings = make_settings(monkeypatch, JUDGE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
@@ -220,7 +220,7 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
         "options": {
             "num_predict": 256,
             "temperature": 0.1,
-            # LSBN-E-2 (P-04): окно объявлено всегда — умолчание кода.
+            # LSBN-E-2 (P-04): the window is always declared — the code default.
             "num_ctx": 32768,
         },
         "think": False,
@@ -238,7 +238,7 @@ def test_num_predict_from_env(monkeypatch) -> None:
 
 
 def test_read_timeout_from_env(monkeypatch) -> None:
-    """JUDGE_TIMEOUT_SEC задаёт клиентский read-таймаут слота (§8)."""
+    """JUDGE_TIMEOUT_SEC sets the client read timeout of the slot (§8)."""
     settings = make_settings(monkeypatch, JUDGE_TIMEOUT_SEC="7")
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
     assert service._llm.spec.read_timeout == 7.0
@@ -246,7 +246,7 @@ def test_read_timeout_from_env(monkeypatch) -> None:
     service.close()
 
 
-# --- отказы: HTTP, формат, пустой content, вердикт не распознан ---------------
+# --- refusals: HTTP, format, empty content, an unrecognized verdict ---------------
 
 
 def test_http_error_raises(monkeypatch) -> None:
@@ -267,8 +267,8 @@ def test_non_json_response_raises(monkeypatch) -> None:
 
 
 def test_non_object_json_raises(monkeypatch) -> None:
-    """Малформация ответа (не объект) — отказ клиента слота: content не
-    извлечь — отказ, не вердикт."""
+    """A malformed answer (not an object) — a refusal of the client: the content cannot
+    be extracted — a refusal, not a verdict."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=[1, 2])])
     with pytest.raises(JudgeError, match="пустой content"):
@@ -283,15 +283,15 @@ def test_missing_message_raises(monkeypatch) -> None:
 
 
 def _empty_body(content: str) -> dict:
-    """Ответ без поля thinking: честный «пустой ответ» (LSBN-T-33 —
-    пустой content при НЕПУСТОМ thinking классифицируется иначе)."""
+    """An answer without the thinking field: an honest "empty answer" (LSBN-T-33 —
+    an empty content with a NON-EMPTY thinking is classified differently)."""
     body = ok_body(content)
     body["message"] = {"role": "assistant", "content": content}
     return body
 
 
 def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
-    """Пустой content — отказ (по образцу суммаризатора, §5.5)."""
+    """An empty content — a refusal (following the summarizer, §5.5)."""
     for content in ("", "   \n\t"):
         settings = make_settings(monkeypatch)
         service, _ = make_service(
@@ -312,7 +312,7 @@ def test_non_string_content_raises(monkeypatch) -> None:
 
 
 def test_verdict_less_content_raises(monkeypatch) -> None:
-    """Ответ без вердикта — JudgeError: «не знаю» не превращаем в «не дубль»."""
+    """An answer without a verdict — JudgeError: "I don't know" is not turned into "not a duplicate"."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings,
@@ -323,7 +323,7 @@ def test_verdict_less_content_raises(monkeypatch) -> None:
     assert service.last_attempt_ok is False
 
 
-# --- транспортные отказы ------------------------------------------------------
+# --- the transport refusals ------------------------------------------------------
 
 
 def test_connection_refused_raises(monkeypatch) -> None:
@@ -342,32 +342,32 @@ def test_read_timeout_raises(monkeypatch) -> None:
         service.judge(TEXT_NEW, TEXT_CANDIDATE)
 
 
-# --- вход ---------------------------------------------------------------------
+# --- the input ---------------------------------------------------------------------
 
 
 def test_empty_texts_value_error(monkeypatch) -> None:
-    """Пустой текст аргумента — ValueError до вызова Ollama."""
+    """An empty argument text — ValueError before the call to Ollama."""
     settings = make_settings(monkeypatch)
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     for pair in ((TEXT_NEW, ""), ("", TEXT_CANDIDATE), ("   ", TEXT_CANDIDATE)):
         with pytest.raises(ValueError, match="пустая"):
             service.judge(*pair)
-    assert recorder.calls == 0  # в сеть ни разу не пошли
+    assert recorder.calls == 0  # not a single request went to the network
     service.close()
 
 
-# --- DI-проводка ---------------------------------------------------------------
+# --- the DI wiring ---------------------------------------------------------------
 
 
 def test_build_services_wires_judge(monkeypatch) -> None:
-    """`build_services` собирает JudgeService на JUDGE_* (DI как summary)."""
+    """`build_services` assembles JudgeService from JUDGE_* (the DI as with summary)."""
     settings = make_settings(monkeypatch)
     services = build_services(settings)
     assert services.judge is not None
     assert type(services.judge).__name__ == "JudgeService"
     services.judge.close()
 
-# --- верификация нарезки: батчи по сегментам (12.11.2026) -------------------
+# --- the verification of the slicing: the batches per segment (12.11.2026) -------------------
 
 def test_plan_verification_single_batch_short_source() -> None:
     from app.services.judge import plan_split_verification
@@ -388,12 +388,12 @@ def test_plan_verification_long_source_segments_and_assignment() -> None:
     batches = plan_split_verification(
         source, parts, segment_chars=6000, overlap_chars=2000
     )
-    # 15000 знаков / 6000 → 3 сегмента; перекрытие ≤ 1/4 сегмента (1500).
+    # 15000 characters / 6000 → 3 segments; the overlap ≤ 1/4 of a segment (1500).
     assert len(batches) == 3
     assert batches[0][0] == source[:6000]
     assert batches[1][0] == source[4500:10500]
     assert batches[2][0] == source[9000:15000]
-    # Части распределены по сегментам пропорционально позиции — по одной.
+    # The parts are distributed across the segments proportionally to the position — one each.
     assert [len(batch[1]) for batch in batches] == [1, 1, 1]
 
 
@@ -404,7 +404,7 @@ def test_plan_verification_empty_parts_segment_keeps_batch() -> None:
     batches = plan_split_verification(
         source, ["только начало"], segment_chars=6000, overlap_chars=2000
     )
-    # Сегменты без частей НЕ пропадают: судья увидит пустоту и скажет MISSING.
+    # The segments without parts do NOT disappear: the judge will see the emptiness and say MISSING.
     assert len(batches) == 3
     assert batches[2][1] == []
 
@@ -412,8 +412,8 @@ def test_plan_verification_empty_parts_segment_keeps_batch() -> None:
 def test_plan_verification_overlap_capped_for_progress() -> None:
     from app.services.judge import plan_split_verification
 
-    # overlap_chars больше сегмента — перекрытие капится четвертью сегмента,
-    # окна ползут (а не зацикливаются при overlap → segment-1).
+    # overlap_chars is larger than the segment — the overlap spills a quarter of the segment,
+    # the windows crawl (and do not loop on overlap → segment-1).
     batches = plan_split_verification(
         "z" * 5000, ["один"], segment_chars=2000, overlap_chars=2000
     )
@@ -421,7 +421,7 @@ def test_plan_verification_overlap_capped_for_progress() -> None:
 
 
 def test_verify_split_long_source_asks_each_batch(monkeypatch) -> None:
-    """Источник длиннее сегмента — верификация каждого сегмента; все COMPLETE."""
+    """A source longer than the segment — the verification of each segment; all COMPLETE."""
     settings = make_settings(monkeypatch, SPLIT_VERIFY_SEGMENT_CHARS="2000")
     source = "s" * 5000
     service, recorder = make_service(
@@ -429,12 +429,12 @@ def test_verify_split_long_source_asks_each_batch(monkeypatch) -> None:
         [httpx.Response(200, json=ok_body("COMPLETE")) for _ in range(3)],
     )
     assert service.verify_split(source, ["p1", "p2", "p3"]) is None
-    assert recorder.calls == 3  # 5000 / 2000 (с перекрытием 500) → 3 сегмента
+    assert recorder.calls == 3  # 5000 / 2000 (with an overlap of 500) → 3 segments
     service.close()
 
 
 def test_verify_split_first_missing_wins(monkeypatch) -> None:
-    """Первый MISSING — итоговый вердикт; дальнейшие батчи не спрашиваются."""
+    """The first MISSING — the final verdict; the later batches are not asked."""
     settings = make_settings(monkeypatch, SPLIT_VERIFY_SEGMENT_CHARS="2000")
     source = "s" * 5000
     service, recorder = make_service(
@@ -446,12 +446,12 @@ def test_verify_split_first_missing_wins(monkeypatch) -> None:
     )
     verdict = service.verify_split(source, ["p1", "p2", "p3"])
     assert verdict is not None and "42" in verdict
-    assert recorder.calls == 2  # третий сегмент не дозванивался
+    assert recorder.calls == 2  # the third segment was not called
     service.close()
 
 
 def test_verify_split_batch_garbage_raises(monkeypatch) -> None:
-    """Нераспознанный вердикт батча — JudgeError (как и раньше)."""
+    """An unrecognized batch verdict — JudgeError (as before)."""
     settings = make_settings(monkeypatch, SPLIT_VERIFY_SEGMENT_CHARS="2000")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body("не знаю"))]

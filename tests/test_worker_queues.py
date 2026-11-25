@@ -1,13 +1,13 @@
-"""Наблюдаемость очередей и идемпотентная постановка заданий (lsb-0014-03).
+"""The observability of the queues and the idempotent enqueuing of jobs (lsb-0014-03).
 
-FR-2.2: `/health.queues` — по каждой очереди число pending и возраст
-старейшего (`null` — очередь пуста). Источники у очередей разные (pending-
-статусы заметок, сумма по `ALL_AREAS`, `worker_jobs`), поэтому очередь
-описывает сама джоба (`JobSpec.queue_stat`), а `queues_health` собирает
-объект по реестру — только SQL, без обращений к моделям. FR-2.5:
-`_ensure_job` ставит задание идемпотентно (pending с теми же
-slot/kind/note_id не дублируется), существующий `_create_job` (judge/merge)
-работает как раньше.
+FR-2.2: `/health.queues` — for each queue the number of pending and the age of
+the oldest (`null` — the queue is empty). The sources of the queues are different (the pending
+statuses of the notes, the sum over `ALL_AREAS`, `worker_jobs`), so the queue
+describes itself in the job (`JobSpec.queue_stat`), and `queues_health` assembles
+the object from the registry — SQL only, without calls to the models. FR-2.5:
+`_ensure_job` enqueues the job idempotently (a pending one with the same
+slot/kind/note_id is not duplicated), the existing `_create_job` (judge/merge)
+works as before.
 """
 
 from __future__ import annotations
@@ -32,11 +32,11 @@ DIM = 8
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД без сид-записей: очереди наполняет только сам тест."""
+    """A DB without seed records: only the test itself fills the queues."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
-    # LSBN-T-37 (3.6.3): этот набор проверяет модельный путь выжимки — правило
-    # короткого текста здесь выключено; его собственный набор —
+    # LSBN-T-37 (3.6.3): this set checks the model path of the summary — the rule
+    # of the short text is disabled here; its own set is
     # tests/test_summary_short.py.
     monkeypatch.setenv("SUMMARY_SHORT_TEXT_CHARS", "0")
     get_settings.cache_clear()
@@ -47,7 +47,7 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def make_worker(settings, embedding=None) -> BackgroundWorker:
-    """Воркер с суммаризатором: в реестре все пять джоб (summary включена)."""
+    """A worker with a summarizer: the registry has all five jobs (summary included)."""
     return BackgroundWorker(
         settings,
         embedding if embedding is not None else HashEmbedder(DIM),
@@ -56,13 +56,13 @@ def make_worker(settings, embedding=None) -> BackgroundWorker:
 
 
 def _ts(seconds_ago: int) -> str:
-    """ISO-8601 UTC-метка «N секунд назад» — как пишут её таблицы."""
+    """An ISO-8601 UTC stamp of "N seconds ago" — as the tables write it."""
     moment = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _backdate(settings, table: str, row_id: int, seconds_ago: int) -> None:
-    """Удревнить строку таблицы: возраст старейшего задания проверяем явно."""
+    """Age a table row: the age of the oldest job is checked explicitly."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             f"UPDATE {table} SET updated_at = ?, created_at = ? WHERE id = ?",
@@ -71,7 +71,7 @@ def _backdate(settings, table: str, row_id: int, seconds_ago: int) -> None:
 
 
 def _seed_pending_areas() -> None:
-    """По одной pending-записи в каждой области (как их пишут сервисы областей)."""
+    """One pending record in each area (as the area services write them)."""
     with session(get_settings()) as conn, transaction(conn):
         conn.execute(
             "INSERT INTO skills (name, description, steps, text) "
@@ -87,10 +87,10 @@ def _seed_pending_areas() -> None:
 
 
 def _assert_stat(actual: dict, expected: dict) -> None:
-    """Снимок очереди = прямому SQL: pending точно, возраст — до секунды точности.
+    """A snapshot of the queue = a direct SQL: pending exactly, the age to a second of precision.
 
-    Снимок и прямой SQL берутся в разные моменты, поэтому возраст сверяется с
-    допуском в 1 секунду (граница секунды).
+    The snapshot and the direct SQL are taken at different moments, so the age is compared with
+    a tolerance of 1 second (the second boundary).
     """
     assert actual["pending"] == expected["pending"]
     if expected["oldest_pending_sec"] is None:
@@ -102,7 +102,7 @@ def _assert_stat(actual: dict, expected: dict) -> None:
 
 
 def _sql_note_stat(settings, status_column: str) -> dict:
-    """Прямой SQL по очереди заметок — эталон для снимка."""
+    """A direct SQL over the notes queue — the reference for the snapshot."""
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS pending, "
@@ -120,7 +120,7 @@ def _sql_note_stat(settings, status_column: str) -> dict:
 
 
 def _sql_judge_stat(settings) -> dict:
-    """Прямой SQL по judge-очереди в worker_jobs — эталон для снимка."""
+    """A direct SQL over the judge queue in worker_jobs — the reference for the snapshot."""
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS pending, "
@@ -137,7 +137,7 @@ def _sql_judge_stat(settings) -> dict:
 
 
 def _sql_links_stat(settings) -> dict:
-    """Прямой SQL по очереди расчёта связей (маркер links_at) — эталон."""
+    """A direct SQL over the links computation queue (the links_at marker) — the reference."""
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS pending, "
@@ -155,7 +155,7 @@ def _sql_links_stat(settings) -> dict:
 
 
 def _sql_areas_stat(settings) -> dict:
-    """Прямой SQL по областям (сумма pending, максимум возраста) — эталон."""
+    """A direct SQL over the areas (the sum of pending, the maximum of the age) — the reference."""
     pending = 0
     oldest: int | None = None
     with session(settings) as conn:
@@ -178,7 +178,7 @@ def _sql_areas_stat(settings) -> dict:
 
 
 def _job_rows(settings) -> list:
-    """Строки worker_jobs в порядке id (для проверок идемпотентности)."""
+    """The rows of worker_jobs in the id order (for the idempotency checks)."""
     with session(settings) as conn:
         return conn.execute(
             "SELECT id, slot, kind, note_id, payload, status "
@@ -186,21 +186,21 @@ def _job_rows(settings) -> list:
         ).fetchall()
 
 
-# --- снимки очередей (/health.queues, FR-2.2) --------------------------------
+# --- the queue snapshots (/health.queues, FR-2.2) --------------------------------
 
 
 def test_queues_health_empty_queues_are_null(settings) -> None:
-    """Пустые очереди: pending 0, возраст старейшего — null.
+    """The empty queues: pending 0, the age of the oldest — null.
 
-    В объект попадают все наблюдаемые очереди (vector/summary/judge/areas/
-    links/nodes + migration, M2 3.4.0); `expiration` очереди не имеет и не
-    наблюдаема. Снимок миграции — её собственная форма (3 ключа, без
-    waiting: pending/oldest_pending_sec/attention): миграции не было, таблицы
-    migration_notes нет.
+    The object contains all the observable queues (vector/summary/judge/areas/
+    links/nodes + migration, M2 3.4.0); the `expiration` queue has none and is not
+    observable. The snapshot of the migration is its own form (3 keys, without
+    waiting: pending/oldest_pending_sec/attention): there was no migration, there is no
+    migration_notes table.
 
-    Режим операций (LSBN-S-21: режим слота — константа) добавляет ключи
-    операций (3.9.0, LSBN-S-15): `summarize`/`title`/`merge`/`classify`/
-    `embed` — счётчики ключа равны счётчикам его операции.
+    The operations mode (LSBN-S-21: the mode of the slot is a constant) adds the keys of the
+    operations (3.9.0, LSBN-S-15): `summarize`/`title`/`merge`/`classify`/
+    `embed` — the counter of the key equals the counter of its operation.
     """
     queues = make_worker(settings).queues_health()
     assert set(queues) == {
@@ -219,7 +219,7 @@ def test_queues_health_empty_queues_are_null(settings) -> None:
 
 
 def test_queues_health_matches_direct_sql(settings) -> None:
-    """Снимок каждой очереди совпадает с прямым SQL по тестовой БД."""
+    """The snapshot of each queue matches the direct SQL over the test DB."""
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая заметка очереди вектора")
     notes.save("вторая заметка очереди вектора")
@@ -227,7 +227,7 @@ def test_queues_health_matches_direct_sql(settings) -> None:
     worker = make_worker(settings)
     worker._create_job("judge", "dedup", 1)
     worker._create_job("judge", "dedup", 2)
-    # Старейшие задания: заметка id=1, область skills id=1, judge-работа id=1.
+    # The oldest jobs: the note id=1, the skills area id=1, the judge work id=1.
     _backdate(settings, "notes", 1, 120)
     _backdate(settings, "skills", 1, 45)
     _backdate(settings, "worker_jobs", 1, 30)
@@ -243,13 +243,13 @@ def test_queues_health_matches_direct_sql(settings) -> None:
     _assert_stat(queues["judge"], _sql_judge_stat(settings))
     _assert_stat(queues["areas"], _sql_areas_stat(settings))
     _assert_stat(queues["links"], _sql_links_stat(settings))
-    # Очередь миграции (M2 3.4.0): в тестовой БД миграции не было — пусто,
-    # возраст null (собственная форма снимка — 3 ключа: pending,
+    # The migration queue (M2 3.4.0): there was no migration in the test DB — it is empty,
+    # the age is null (its own snapshot form — 3 keys: pending,
     # oldest_pending_sec, attention).
     assert queues["migration"] == {
         "pending": 0, "oldest_pending_sec": None, "attention": 0,
     }
-    # Явные ожидания — снимок считает именно своё состояние.
+    # The explicit expectations — the snapshot counts exactly its own state.
     assert queues["vector"]["pending"] == 2
     assert queues["summary"]["pending"] == 2
     assert queues["judge"]["pending"] == 2
@@ -262,10 +262,10 @@ def test_queues_health_matches_direct_sql(settings) -> None:
 def test_pending_grows_and_oldest_increases_when_models_unavailable(
     settings,
 ) -> None:
-    """Модели недоступны: pending растёт, возраст старейшего увеличивается.
+    """The models are unavailable: pending grows, the age of the oldest increases.
 
-    Легаси-поля `pending_vector`/`pending_summary` дают те же числа, что
-    очереди `vector`/`summary` (FR-2.2 + обратная совместимость /health).
+    The legacy fields `pending_vector`/`pending_summary` give the same numbers as the
+    queues `vector`/`summary` (FR-2.2 + the backward compatibility of /health).
     """
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая отложенная заметка")
@@ -275,12 +275,12 @@ def test_pending_grows_and_oldest_increases_when_models_unavailable(
     first = worker.queues_health()
     assert first["vector"]["pending"] == 1
     assert first["vector"]["oldest_pending_sec"] >= 119
-    # Прогон без моделей — 0 обработанных: задание остаётся pending (не прогресс).
+    # A run without the models — 0 processed: the job stays pending (no progress).
     assert worker.process_pending() == 0
 
     notes.save("вторая отложенная заметка")
     notes.save("третья отложенная заметка")
-    _backdate(settings, "notes", 1, 300)  # старейшее ждёт дольше
+    _backdate(settings, "notes", 1, 300)  # the oldest waits longer
     second = worker.queues_health()
 
     assert second["vector"]["pending"] == 3
@@ -292,10 +292,10 @@ def test_pending_grows_and_oldest_increases_when_models_unavailable(
 
 
 def test_health_returns_queues_with_pending_work(client, token) -> None:
-    """/health отдаёт очереди: сохранённая заметка ждёт в vector и summary.
+    """/health gives the queues: a saved note waits in vector and summary.
 
-    Модели в тестовом окружении недоступны — заметка остаётся pending, и это
-    видно и в легаси-полях, и в снимках очередей (FR-2.2).
+    The models are unavailable in the test environment — the note stays pending, and this
+    is visible both in the legacy fields and in the queue snapshots (FR-2.2).
     """
     client.post(
         "/notes",
@@ -305,23 +305,23 @@ def test_health_returns_queues_with_pending_work(client, token) -> None:
     body = client.get("/health").json()
     assert body["pending_vector"] == 1
     assert body["pending_summary"] == 1
-    # Снимки очередей дают те же числа, что легаси-поля (плюс видно, как долго ждёт).
+    # The queue snapshots give the same numbers as the legacy fields (plus you see how long it waits).
     assert body["queues"]["vector"]["pending"] == body["pending_vector"]
     assert body["queues"]["summary"]["pending"] == body["pending_summary"]
     assert body["queues"]["vector"]["oldest_pending_sec"] is not None
     assert body["queues"]["summary"]["oldest_pending_sec"] is not None
 
 
-# --- идемпотентная постановка задания (_ensure_job, FR-2.5) -------------------
+# --- the idempotent enqueuing of a job (_ensure_job, FR-2.5) -------------------
 
 
 def test_ensure_job_does_not_duplicate_pending(settings) -> None:
-    """Два вызова на одну заметку → одна pending-строка (ключ slot/kind/note_id)."""
+    """Two calls for one note → one pending row (the key slot/kind/note_id)."""
     worker = make_worker(settings)
     worker._ensure_job("summary", "reclaim", 7, payload='{"from": 1}')
     worker._ensure_job("summary", "reclaim", 7)
-    worker._ensure_job("summary", "reclaim", 8)  # другая заметка — своё задание
-    worker._ensure_job("judge", "reclaim", 7)  # другой слот — своё задание
+    worker._ensure_job("summary", "reclaim", 8)  # another note — its own job
+    worker._ensure_job("judge", "reclaim", 7)  # another slot — its own job
 
     rows = _job_rows(settings)
     assert [(row["slot"], row["kind"], row["note_id"]) for row in rows] == [
@@ -329,12 +329,12 @@ def test_ensure_job_does_not_duplicate_pending(settings) -> None:
         ("summary", "reclaim", 8),
         ("judge", "reclaim", 7),
     ]
-    assert rows[0]["payload"] == '{"from": 1}'  # существующее задание не перезаписано
+    assert rows[0]["payload"] == '{"from": 1}'  # the existing job is not overwritten
     assert {row["status"] for row in rows} == {"pending"}
 
 
 def test_ensure_job_creates_new_after_done(settings) -> None:
-    """После `_mark_job_done` новый вызов создаёт задание заново."""
+    """After `_mark_job_done` a new call creates the job again."""
     worker = make_worker(settings)
     worker._ensure_job("summary", "reclaim", 7)
     worker._mark_job_done(_job_rows(settings)[0]["id"])
@@ -344,7 +344,7 @@ def test_ensure_job_creates_new_after_done(settings) -> None:
 
 
 def test_create_job_still_inserts_each_call(settings) -> None:
-    """Регресс дедупа: judge/merge-путь (`_create_job`) не стал идемпотентным."""
+    """A dedup regression: the judge/merge path (`_create_job`) did not become idempotent."""
     worker = make_worker(settings)
     worker._create_job("judge", "dedup", 1)
     worker._create_job("judge", "dedup", 1)
