@@ -1,0 +1,341 @@
+"""Operation answer validators (release 3.10.0, LSBN-F-39 / E-2, wave 1 lot B).
+
+    One place where each of the eight generative operations CHECKS and PARSES
+    the model's answer in a single call (design D-1: today every service fuses
+    the check with the parse - `classifier._parse`, `promotion._parse`,
+    `judge._verdict`, `summary._incomplete_reason`; splitting the two roles
+    apart would let them drift, so one callable answers both questions and
+    `validate()` is a thin wrapper over it).
+
+    Pure functions, no I/O (NFR-5): no model, no DB, no network. The Russian
+    claim texts live ONLY as string constants of `prompts.py` (spec 6.3,
+    FR-39.12); this module substitutes the numbers (`format_claim`). The
+    judge's marker set comes from the prompt-side constant
+    (`prompts.JUDGE_MARKERS`, OQ-7) - no marker literals are written here.
+
+    The violations of one operation come out in the FIXED priority order of
+    spec 6.2; the repair claim is built from the FIRST violation only, and the
+    whole list feeds the round-progress rule (spec 6.4, the cycle's side).
+
+    Surfaces of this module (design-e2 5.3, lot B): P-06 - the framework and
+    the empty/normalization contract; P-07 - summarize/title; P-08 -
+    judge/structure_judge; P-09 - classify/describe; P-10b - merge/split.
+
+    Integration note: the parts-coverage helpers and the delimiter parser are
+    imported from `summary.py` until lot D lands `parts_contract.py` (P-10);
+    wave 3 re-points this import when the services move onto the shared repair
+    loop (P-15/P-18). The formulas stay literally the same as the live
+    merge/split checks (`summary._incomplete_reason`) so the validator and the
+    parser cannot diverge.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from app.services.prompts import (
+    CLAIM_BAD_PATH_NO_NODES,
+    CLAIM_DESCRIBE_FORMAT,
+    CLAIM_FORMAT_COMMANDS,
+    CLAIM_FORMAT_MARKERS,
+    CLAIM_FORMAT_OUTSIDE,
+    CLAIM_PARTS_TAIL,
+    CLAIM_TEMPLATES,
+    CLAIM_TITLE_FORMAT_BOTH,
+    CLAIM_TITLE_FORMAT_MD,
+    CLAIM_TITLE_FORMAT_QUOTES,
+    JUDGE_MARKERS,
+    SPLIT_PARTS_DELIMITER,
+)
+
+# --- the answer contracts (the closed set of OPERATION_REGISTRY) -------------
+
+CONTRACT_TEXT = "text"
+CONTRACT_PARTS = "parts-by-delimiter"
+CONTRACT_LABEL = "label"
+CONTRACT_MARKER = "marker"
+
+# --- the language check (spec 6.2, the Q-4 resolution) ------------------------
+
+#: The language check is skipped when the note carries fewer letters.
+LANG_MIN_LETTERS = 20
+#: The answer passes when the share of the note's dominant-script letters
+#: among the answer's letters is STRICTLY greater than this.
+LANG_MIN_SHARE = 0.5
+
+# --- the normalization (spec 6.1) ---------------------------------------------
+
+#: The symmetric whole-answer wraps removed for the marker/label/JSON
+#: contracts: ONE pair, longest first.
+_WRAPS: tuple[str, ...] = ("**", "__", "~~", "`", "*")
+#: The characters that count as framing when nothing else is left (the empty
+#: answer check, spec 6.1).
+_FRAMING_CHARS = frozenset("`*~_")
+
+
+@dataclass(frozen=True)
+class Violation:
+    """One contract violation of a model answer (spec 6.1).
+
+            `need`/`got` - the numbers of a MEASURABLE violation (the limit and
+            the actual value; the coverage floor and the coverage; None for a
+            shape violation). `part`/`parts` - the numbers of the violated parts
+            (1-based among the non-empty parts). `detail` - the specifics of a
+            numberless violation, at most 160 characters (FR-39.3).
+
+            The detail payload conventions per kind (read back by
+            `format_claim`; the payload is produced by this module only):
+            `part_too_long`/`short_part` - "N=LEN" pairs joined by ";";
+            `bad_schema` - the missing key names joined by ", ";
+            `bad_path` - the offending path;
+            `format` - the variant key ("markdown"/"quotes"/"markdown+quotes"
+            for title, "commands"/"outside" for the structure judge).
+    """
+
+    kind: str
+    need: float | int | None = None
+    got: float | int | None = None
+    part: int | None = None
+    parts: tuple[int, ...] = ()
+    detail: str = ""
+
+    def __post_init__(self) -> None:
+        if len(self.detail) > 160:
+            object.__setattr__(self, "detail", self.detail[:160])
+
+
+@dataclass(frozen=True)
+class ValidationContext:
+    """The pure input data of one validation call (spec 6.1) - no I/O.
+
+            `contract` - the answer contract of the operation. The registry
+            (`OPERATION_REGISTRY[operation].contract`, LSBN-S-21) stays the
+            single source; the caller copies the value here, because importing
+            `operations` from this module would close a cycle once the registry
+            itself wires the validators in (P-06b).
+    """
+
+    operation: str
+    contract: str
+    sources: tuple[str, ...] = ()
+    max_summary_chars: int = 150
+    max_note_chars: int = 2000
+    title_max_words: int = 5
+    known_paths: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The one-call result (D-1): the violations AND the parsed value.
+
+            `value` is filled ONLY when `violations` is empty (I-8: an empty
+            violation list means the parsed value exists and the service saves
+            exactly it - the repair loop never parses the answer twice).
+    """
+
+    violations: tuple[Violation, ...]
+    value: Any = None
+    normalized: str = ""
+
+
+class AnswerValidator(Protocol):
+    """The callable wired into `OperationSpec.validator` (P-06b, FR-39.1)."""
+
+    def __call__(self, answer: str, ctx: ValidationContext) -> Verdict:
+        """Check AND parse one answer against the operation contract."""
+        ...
+
+
+# --- the normalization and the empty answer (spec 6.1) ------------------------
+
+
+def _strip_one_wrap(text: str) -> str:
+    """Remove ONE symmetric whole-answer wrap, longest wrap first (spec 6.1)."""
+    for wrap in _WRAPS:
+        if len(text) >= 2 * len(wrap) and text.startswith(wrap) and text.endswith(wrap):
+            return text[len(wrap) : -len(wrap)].strip()
+    return text
+
+
+def _strip_fence(text: str) -> str:
+    """Remove the code-fence lines around a JSON answer (spec 6.1)."""
+    lines = text.splitlines()
+    if lines and lines[0].startswith("```"):
+        if lines[-1].strip() == "```":
+            lines = lines[1:-1]
+        else:
+            lines = lines[1:]
+        return "\n".join(lines).strip()
+    return text
+
+
+def normalize_answer(answer: str, contract: str) -> str:
+    """The spec 6.1 normalization: the edge whitespace always; for the
+            marker/label/JSON contracts - one symmetric whole-answer wrap on
+            top; for the JSON contract - the code fences as well. The INNER
+            markup stays: it is a `format` violation, not shape noise.
+    """
+    text = (answer or "").strip()
+    if contract in (CONTRACT_MARKER, CONTRACT_LABEL):
+        text = _strip_one_wrap(text)
+    if contract == CONTRACT_LABEL:
+        text = _strip_fence(text)
+    return text
+
+
+def _is_empty(normalized: str) -> bool:
+    """The spec 6.1 empty answer: no characters left, or only framing signs."""
+    chars = [ch for ch in normalized if not ch.isspace()]
+    return not chars or all(ch in _FRAMING_CHARS for ch in chars)
+
+
+def _empty_violation(normalized: str) -> Violation:
+    chars = [ch for ch in normalized if not ch.isspace()]
+    detail = (
+        "only framing signs left after normalization"
+        if chars
+        else "no characters left after normalization"
+    )
+    return Violation("empty", detail=detail)
+
+
+def _empty_verdict(normalized: str) -> Verdict:
+    return Verdict((_empty_violation(normalized),), None, normalized)
+
+
+# --- the claim text (spec 6.3) -------------------------------------------------
+
+
+def _fmt_number(value: float | int | None) -> str:
+    """The deterministic number formatting of a claim: a float carries two
+            decimals, an integer stays an integer."""
+    if isinstance(value, float):
+        return f"{value:.2f}"
+    return str(value)
+
+
+def _pairs_detail(pairs: list[tuple[int, int]]) -> str:
+    """The "N=LEN" pairs payload of a parts violation (`Violation.detail`)."""
+    return ";".join(f"{number}={length}" for number, length in pairs)
+
+
+def _parse_pairs(detail: str) -> list[tuple[int, int]]:
+    """Read back the "N=LEN" pairs written by `_pairs_detail`."""
+    pairs: list[tuple[int, int]] = []
+    for chunk in detail.split(";"):
+        number, _, length = chunk.partition("=")
+        try:
+            pairs.append((int(number), int(length)))
+        except ValueError:
+            return []
+    return pairs
+
+
+def _marker_set(operation: str) -> tuple[str, ...]:
+    """The marker set named by the bad_marker claim (OQ-7: the judge's set is
+            the prompt constant, never a local literal)."""
+    if operation == "judge":
+        return tuple(JUDGE_MARKERS)
+    if operation == "structure_judge":
+        return ("CREATE", "REJECT", "MERGE <path>")
+    return ("-",)
+
+
+def format_claim(operation: str, violation: Violation, ctx: ValidationContext) -> str:
+    """The Russian claim text for ONE violation (spec 6.3): deterministic -
+            the same violation always yields the same text (FR-39.7). The
+            repair loop sends ONE claim per round - by the first violation of
+            the validator's list.
+    """
+    kind = violation.kind
+    if kind == "format":
+        return _format_variant_claim(operation, violation)
+    template = CLAIM_TEMPLATES[kind]
+    if kind == "too_long":
+        got = violation.got or 0
+        need = violation.need or 0
+        return template.format(
+            got=_fmt_number(violation.got),
+            need=_fmt_number(violation.need),
+            delta=_fmt_number(got - need),
+        )
+    if kind in ("part_too_long", "short_part"):
+        need = _fmt_number(violation.need)
+        template = CLAIM_TEMPLATES[kind]
+        pairs = _parse_pairs(violation.detail)
+        if not pairs:
+            pairs = [(violation.part or 0, 0)]
+        lines = [template.format(n=number, length=length, need=need) for number, length in pairs]
+        if kind == "part_too_long":
+            lines.append(CLAIM_PARTS_TAIL)
+        return " ".join(lines)
+    if kind == "no_parts":
+        return template.format(delimiter=SPLIT_PARTS_DELIMITER)
+    if kind == "bad_schema":
+        return template.format(missing=violation.detail)
+    if kind == "bad_path":
+        known = sorted(ctx.known_paths)
+        nodes = ", ".join(known[:20]) if known else CLAIM_BAD_PATH_NO_NODES
+        return template.format(path=violation.detail, nodes=nodes, count=len(known))
+    if kind == "bad_marker":
+        return template.format(set=" / ".join(_marker_set(operation)))
+    if kind == "empty_with_thinking":
+        return template.format(n=_fmt_number(violation.got))
+    return template.format(got=_fmt_number(violation.got), need=_fmt_number(violation.need))
+
+
+def _format_variant_claim(operation: str, violation: Violation) -> str:
+    """The `format` claim: three variants by operation (spec 6.3)."""
+    if operation == "title":
+        detail = violation.detail or "markdown"
+        template = {
+            "markdown": CLAIM_TITLE_FORMAT_MD,
+            "quotes": CLAIM_TITLE_FORMAT_QUOTES,
+        }.get(detail, CLAIM_TITLE_FORMAT_BOTH)
+        return template.format(got=_fmt_number(violation.got))
+    if operation == "describe":
+        return CLAIM_DESCRIBE_FORMAT.format(got=_fmt_number(violation.got))
+    if operation == "structure_judge":
+        if violation.detail == "commands":
+            return CLAIM_FORMAT_COMMANDS.format(got=_fmt_number(violation.got))
+        return CLAIM_FORMAT_OUTSIDE
+    return CLAIM_FORMAT_MARKERS.format(got=_fmt_number(violation.got))
+
+
+# --- the validators (spec 6.2; one section per surface) ------------------------
+
+
+def validate_summarize(answer: str, ctx: ValidationContext) -> Verdict:
+    """The summarize validator (spec 6.2): P-06 lands the empty contract; the
+            length and the language checks arrive with P-07.
+    """
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        return _empty_verdict(normalized)
+    return Verdict((), normalized, normalized)
+
+
+VALIDATORS: dict[str, AnswerValidator] = {
+    "summarize": validate_summarize,
+}
+
+
+# --- the entry points ----------------------------------------------------------
+
+
+def validate_answer(answer: str, ctx: ValidationContext) -> Verdict:
+    """The ONE entry point: check AND parse (D-1). An operation without a
+            validator in `VALIDATORS` is a wiring bug - a loud error, not a
+            pass.
+    """
+    try:
+        validator = VALIDATORS[ctx.operation]
+    except KeyError:
+        raise ValueError(f"no validator registered for {ctx.operation!r}") from None
+    return validator(answer, ctx)
+
+
+def validate(answer: str, ctx: ValidationContext) -> list[Violation]:
+    """The spec 6.1 wrapper: [] - the answer passes."""
+    return list(validate_answer(answer, ctx).violations)
