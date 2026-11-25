@@ -278,14 +278,18 @@ def test_read_timeout_from_env(monkeypatch) -> None:
 
 
 def test_service_returns_content_as_is(monkeypatch) -> None:
-    """Сам сервис content не режет: жёсткий лимит саммари (150 символов,
-    решение гейта 3.1.0) применяется в точке сохранения — воркер зовёт
-    summary.cap_summary (worker.process_summary_pending); здесь проверяется,
-    что транспорт отдаёт ответ модели как есть, без двойной обрезки."""
+    """Сам сервис content не режет: валидный ответ (≤ MAX_SUMMARY_CHARS —
+    валидатор 3.10.0) возвращается дословно, без двойной обрезки; жёсткий
+    лимит саммари стоит в точке сохранения — воркер зовёт summary.cap_summary
+    (worker.process_summary_pending; предохранитель P-15b — отдельная
+    поверхность). Ответ длиннее лимита — нарушение цикла ремонта, не обрезка
+    (tests/test_summary_repair.py)."""
     settings = make_settings(monkeypatch)
-    long_content = "д" * (settings.max_summary_chars + 50)
-    service, _ = make_service(settings, [httpx.Response(200, json=ok_body(long_content))])
-    assert service.summarize(NOTE).text == long_content
+    near_limit_content = "д" * (settings.max_summary_chars - 1)
+    service, _ = make_service(
+        settings, [httpx.Response(200, json=ok_body(near_limit_content))]
+    )
+    assert service.summarize(NOTE).text == near_limit_content
     service.close()
 
 

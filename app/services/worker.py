@@ -199,6 +199,7 @@ from app.services.validators import Violation
 
 if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
+from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
     MERGE_MAX_ROUNDS,
     MergeIncompleteError,
@@ -4679,19 +4680,41 @@ class BackgroundWorker:
                 try:
                     summary_result = self._summarizer.summarize(text)
                 except SummaryError as exc:
+                    # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
+                    # write the acting `summary_failed` (the event and the breaker)
+                    # first; then — if the cycle stopped on a QUARANTINE_STOPS
+                    # reason — freeze the note-carrier row: attention IMMEDIATELY,
+                    # not after slot_max_attempts (FR-40.15). Nothing was saved or
+                    # trimmed. The quarantine is per-item (FR-40.8): the batch goes
+                    # on; a wait-class outcome (timeout/runaway) still releases it.
+                    quarantined = getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
                     self._log_slot_failure(
                         self._job_name("summarize"),
                         self._operation_slot("summarize"),
                         outcome_of(exc),
                         event="summary_failed",
                         message=(
-                            "summary: generation failed — kept pending, "
-                            "retry by back-off"
+                            "summary: repair quarantined — note frozen for "
+                            "attention, nothing saved"
+                            if quarantined
+                            else (
+                                "summary: generation failed — kept pending, "
+                                "retry by back-off"
+                            )
                         ),
                         note_id=row["id"],
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
                     )
+                    if quarantined:
+                        self._quarantine_note(
+                            SUMMARIZE_JOB,
+                            int(row["id"]),
+                            str(getattr(exc, "stop_reason", None)),
+                            violation=getattr(exc, "violation", None),
+                            rounds=int(getattr(exc, "rounds", 0) or 0),
+                            text=text,
+                        )
                     if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                         # transient/auth: release the batch; the rest — a retry on
                         # back-off (the migration retry-later precedent).

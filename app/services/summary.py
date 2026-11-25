@@ -93,7 +93,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -116,7 +116,13 @@ from app.services.prompts import (
     SPLIT_PARTS_DELIMITER,
     PromptRegistry,
 )
+from app.services.repair import STATUS_OK, RepairOutcome, outcome_for, repair
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
+from app.services.validators import (
+    ValidationContext,
+    Violation,
+    validate_summarize,
+)
 
 # --- the merge contract (LSBN-F-23) -----------------------------------------
 #
@@ -213,12 +219,23 @@ class SummaryError(RuntimeError):
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
         meta: ChatMeta | None = None,
+        rounds: int = 0,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
         # Metadata of a completed call (#49/#50): a failure after the model's response
         # carries them to the worker — the truncation reason is visible in the journal (§7.2).
         self.meta = meta
+        # The repair loop's numbers (release 3.10.0, F-40; design §4.3): how many
+        # rounds ran, why the loop stopped (QUARANTINE_STOPS for a cycle quarantine,
+        # None for a transport failure) and the last violation with its numbers.
+        # The worker routes the carrier by `stop_reason` and writes the numbers
+        # into the carrier payload / the warnings.
+        self.rounds = rounds
+        self.stop_reason = stop_reason
+        self.violation = violation
 
 
 class MergeIncompleteError(SummaryError):
@@ -408,20 +425,47 @@ class SummaryService:
         self.last_meta: ChatMeta | None = None
 
     def summarize(self, text: str) -> SummaryResult:
-        """Generate the brief summary of one text."""
+        """Generate the brief summary of one text on the shared repair loop.
+
+                Release 3.10.0 (LSBN-E-2, P-15): the answer is validated by the
+                `summarize` validator (spec 6.2) and repaired in the same thread —
+                a violation (length, language) comes back as a claim and the loop
+                calls the model again (≤ `<OP>_MAX_ROUNDS` rounds). The VALID
+                answer is returned verbatim — the hard summary limit stays at the
+                save point (the worker, cap_summary — P-15b will make it a
+                counted defect). A cycle quarantine (rounds exhausted, no
+                progress, runaway/timeout) raises `SummaryError` with the loop's
+                numbers (`rounds`, `stop_reason`, `violation`) — the worker
+                freezes the note-carrier row (`_quarantine_note`, attention).
+        """
         if not text or not text.strip():
             raise ValueError("summarize: пустой текст заметки")
+        ctx = ValidationContext(
+            operation="summarize",
+            contract=operation_contract(self._settings, "summarize"),
+            sources=(text,),
+            max_summary_chars=self._settings.max_summary_chars,
+            max_note_chars=self._settings.max_note_chars,
+        )
         try:
-            # max_chars = None: the transport returns the model's content as is (without
-            # trimming) — the hard summary limit is applied at the save point
-            # (the worker, cap_summary); merge trims itself — max_note_chars.
-            # The budget — the operation chain (SUMMARIZE_NUM_PREDICT → slot → auto).
-            result = self._chat(self._prompts.summary_system, text, operation="summarize")
+            outcome = self._repair_job(
+                "summarize",
+                system_prompt=self._prompts.summary_system,
+                user_text=text,
+                validator=validate_summarize,
+                ctx=ctx,
+                sources=(text,),
+            )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
+        if outcome.status != STATUS_OK:
+            # The repair quarantine (FR-40.7): nothing saved, nothing trimmed —
+            # the worker applies the carrier and keeps the note out of the loop.
+            self.last_attempt_ok = False
+            raise self._quarantine_error("summarize", outcome)
         self.last_attempt_ok = True
-        return SummaryResult(text=result.content, meta=result.meta)
+        return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
     def title(self, text: str) -> SummaryResult:
         """A note title of ≤5 words (Phase 11, decision #9: the title generation
@@ -562,6 +606,87 @@ class SummaryService:
         return MergeResult(parts=parts, meta=meta, metas=metas, rounds=rounds)
 
     # --- internal -------------------------------------------------------------
+
+    def _repair_job(
+        self,
+        operation: str,
+        *,
+        system_prompt: str,
+        user_text: str,
+        validator: Callable[[str, ValidationContext], object],
+        ctx: ValidationContext,
+        sources: Sequence[str] = (),
+    ) -> RepairOutcome:
+        """One operation job on the SHARED repair loop (release 3.10.0, F-40).
+
+            The loop is operation-agnostic (FR-40.3): here live only the call
+            (this operation's client; the follow-up rounds go as the
+            `followups` thread — system, user, assistant, claim), the
+            validator and the context. The rounds budget is the operation
+            spec's `max_rounds` (`<OP>_MAX_ROUNDS`, the env chain resolved by
+            `SlotSpec.for_operation`). The journal (`repair_job`/`repair_round`
+            /`repair_result`, the `app.rounds` channel) is the loop's own;
+            the model/provider/budget facts come from the spec. The carrier of
+            a quarantine is chosen by the CALLING side (design 6.5) — here it
+            is only named for the `repair_result` record.
+        """
+        spec = self._llms[operation].spec
+
+        def call(pairs: tuple[tuple[str, str], ...]) -> ChatResult:
+            return self._chat(
+                system_prompt, user_text, operation=operation, followups=pairs
+            )
+
+        return repair(
+            call,
+            system_prompt,
+            user_text,
+            validator,
+            ctx,
+            operation=operation,
+            job=operation,
+            max_rounds=spec.max_rounds,
+            carrier=self._carrier_of(operation),
+            sources=tuple(sources),
+            slot=spec.name,
+            model=spec.model,
+            provider=spec.provider,
+            model_type=spec.model_type,
+            budget_mode=spec.budget_mode,
+            budget_mode_reason=spec.budget_mode_reason,
+        )
+
+    @staticmethod
+    def _carrier_of(operation: str) -> str:
+        """The quarantine carrier of an operation for the `repair_result` record.
+
+            `attention` — the note-carrier row of summarize/title (D-4) and the
+            split's immediate attention of the migration handler (OQ-5);
+            `deferred` — the merge pair's acting deferral (OQ-4: the job is
+            closed, both notes kept, a warnings record — no attention row).
+        """
+        return "deferred" if operation == "merge" else "attention"
+
+    @staticmethod
+    def _quarantine_error(operation: str, outcome: RepairOutcome) -> SummaryError:
+        """The domain error of a repair quarantine (design §4.3).
+
+            The exception carries the loop's numbers — `rounds`, `stop_reason`
+            (a QUARANTINE_STOPS value) and the last `violation` — so the worker
+            routes the carrier by `stop_reason` and writes the numbers into
+            the payload without re-parsing anything. The slot outcome for the
+            journal/breaker — `outcome_for(stop_reason)`.
+        """
+        violation = outcome.violations[0] if outcome.violations else None
+        return SummaryError(
+            f"{operation}: the repair stopped after {outcome.rounds} round(s) "
+            f"({outcome.stop_reason}) — nothing saved",
+            outcome=outcome_for(outcome.stop_reason),
+            meta=outcome.meta,
+            rounds=outcome.rounds,
+            stop_reason=outcome.stop_reason,
+            violation=violation,
+        )
 
     def _merge_round(
         self,
@@ -854,6 +979,7 @@ class SummaryService:
         user_text: str,
         *,
         operation: str,
+        followups: Sequence[tuple[str, str]] = (),
     ) -> ChatResult:
         """One chat call BY THE OPERATION CLIENT (no retries — the worker decides on repeats).
 
@@ -863,15 +989,19 @@ class SummaryService:
                     including the output ceiling
                     (`SUMMARIZE_/TITLE_/MERGE_NUM_PREDICT`; None — the auto-budget "as much
                     as fits", #49). think — the spec flag; keep_alive is not sent
-                    (decision #6). Content is returned as is: the character limits are held
-                    by the save points (cap_summary — the worker; the merge/split parts
-                    limit — settings.max_note_chars).
+                    (decision #6). `followups` (release 3.10.0, FR-40.1/40.2) — the
+                    (answer, claim) pairs of the previous repair rounds: they go as
+                    the assistant/user continuation of the SAME thread (round N+1
+                    carries exactly four messages). Content is returned as is: the
+                    character limits are held by the save points (cap_summary — the
+                    worker; the merge/split parts limit — the validators).
         """
         try:
             result = self._llms[operation].chat_result(
                 system_prompt,
                 user_text,
                 operation=operation,
+                followups=followups,
             )
         except LLMError as exc:
             # The client text is preserved: HTTP status, the slot address, the
