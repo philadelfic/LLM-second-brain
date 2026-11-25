@@ -909,9 +909,104 @@ class PromptRegistry:
                     bundle.
 
         """
+        negative, positive = JUDGE_MARKERS
         missing: list[str] = []
-        if "NOT DUPLICATE" not in text:
-            missing.append("NOT DUPLICATE")
-        if "DUPLICATE" not in text.replace("NOT DUPLICATE", ""):
-            missing.append("DUPLICATE")
+        if negative not in text:
+            missing.append(negative)
+        if positive not in text.replace(negative, ""):
+            missing.append(positive)
         return missing
+
+
+# --- Repair claim templates (release 3.10.0, LSBN-F-39 / E-2, spec 6.3) ------
+#
+# The Russian user-facing texts of the repair claims live ONLY here, as string
+# constants (the language checker reads comments and docstrings, not string
+# constants). The numbers are substituted by validators.format_claim at claim
+# time; one claim per repair round - by the FIRST violation of the list; one
+# and the same violation always yields the same text (FR-39.7).
+
+#: The dedup judge's verdict markers - the ONE source shared by the judge
+#: prompt guard (`PromptRegistry._missing_judge_markers`) and the judge
+#: validator (OQ-7: the validator must not carry the markers itself). The
+#: order matters: [0] is the NEGATIVE verdict marker, [1] the positive one.
+JUDGE_MARKERS: tuple[str, str] = ("NOT DUPLICATE", "DUPLICATE")
+
+CLAIM_EMPTY = "Ответ пустой. Дай ответ по заданию."
+CLAIM_EMPTY_WITH_THINKING = (
+    "Ответ пустой: рассуждение — не ответ ({n} симв.). Дай готовый ответ по заданию."
+)
+CLAIM_TOO_LONG = (
+    "Ответ {got} символов, лимит {need} — сократи на {delta}, сохранив все факты. "
+    "Пиши на языке заметки."
+)
+CLAIM_TOO_MANY_WORDS = "{got} слов, максимум {need} — сократи до {need} слов."
+CLAIM_WRONG_LANGUAGE = (
+    "Ответ не на языке заметки: доля букв её алфавита {got}, нужно больше {need}. "
+    "Перепиши на языке заметки; термины и имена оставь как в заметке."
+)
+CLAIM_NO_PARTS = (
+    "В ответе нет ни одной части. Раздели ответ на части строкой-разделителем "
+    "{delimiter}."
+)
+CLAIM_PART_TOO_LONG = "Часть {n} — {len} симв., лимит {need}, раздели."
+CLAIM_PARTS_TAIL = "Остальные части не меняй."
+CLAIM_PARTS_MORE = "…и ещё в {n} частях та же проблема."
+CLAIM_TOO_MANY_PARTS = (
+    "{got} частей, допустимо не более {need} — изложи факты плотнее."
+)
+CLAIM_SHORT_PART = "Часть {n} — {len} симв., минимум {need} — укрупни части."
+CLAIM_LOW_COVERAGE = (
+    "Покрытие {got}, нужно не ниже {need} — верни потерянные факты, "
+    "имена, числа и даты."
+)
+CLAIM_NOT_JSON = (
+    "Ответ не JSON. Ответь одним JSON-объектом с ключами hint_path и confidence."
+)
+CLAIM_BAD_SCHEMA = (
+    "В JSON нет ключей: {missing}. Ответь JSON-объектом с ключами "
+    "hint_path и confidence."
+)
+CLAIM_BAD_CONFIDENCE = "confidence = {got}, допустимо от 0 до 1."
+CLAIM_BAD_PATH = (
+    "Путь «{path}» нет в списке узлов. Возьми путь из списка "
+    "({nodes}, всего {count}) или null."
+)
+CLAIM_BAD_PATH_NO_NODES = "список узлов пуст"
+CLAIM_TOO_MANY_SENTENCES = (
+    "Описание длиннее 2 предложений: {got}, максимум {need} — сократи."
+)
+CLAIM_TITLE_FORMAT_MD = "Убери markdown из заголовка: найдено {got}."
+CLAIM_TITLE_FORMAT_QUOTES = "Убери кавычки из заголовка: найдено {got}."
+CLAIM_TITLE_FORMAT_BOTH = "Убери markdown и кавычки из заголовка: найдено {got}."
+CLAIM_DESCRIBE_FORMAT = "Убери списки и заголовки из описания: найдено {got}."
+CLAIM_BAD_MARKER = "Маркер не из набора. Нужен ровно один: {set}."
+CLAIM_MISSING_PATH = "MERGE без пути. Ответь: MERGE <путь>."
+CLAIM_FORMAT_MARKERS = "Кроме маркера есть текст ({got} симв.). Ответь только маркером."
+CLAIM_FORMAT_COMMANDS = (
+    "Нужна ровно одна команда, найдено {got}. Ответь только одной командой."
+)
+CLAIM_FORMAT_OUTSIDE = "Кроме команды есть текст. Ответь только командой."
+
+#: kind -> the claim template. The `format` kind has three operation variants
+#: (title, describe, the marker commands) - the dispatch lives in
+#: validators._format_variant_claim.
+CLAIM_TEMPLATES: dict[str, str] = {
+    "empty": CLAIM_EMPTY,
+    "empty_with_thinking": CLAIM_EMPTY_WITH_THINKING,
+    "too_long": CLAIM_TOO_LONG,
+    "too_many_words": CLAIM_TOO_MANY_WORDS,
+    "wrong_language": CLAIM_WRONG_LANGUAGE,
+    "no_parts": CLAIM_NO_PARTS,
+    "part_too_long": CLAIM_PART_TOO_LONG,
+    "too_many_parts": CLAIM_TOO_MANY_PARTS,
+    "short_part": CLAIM_SHORT_PART,
+    "low_coverage": CLAIM_LOW_COVERAGE,
+    "not_json": CLAIM_NOT_JSON,
+    "bad_schema": CLAIM_BAD_SCHEMA,
+    "bad_confidence": CLAIM_BAD_CONFIDENCE,
+    "bad_path": CLAIM_BAD_PATH,
+    "too_many_sentences": CLAIM_TOO_MANY_SENTENCES,
+    "bad_marker": CLAIM_BAD_MARKER,
+    "missing_path": CLAIM_MISSING_PATH,
+}
