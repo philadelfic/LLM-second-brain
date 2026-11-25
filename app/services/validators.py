@@ -31,6 +31,9 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -306,18 +309,122 @@ def _format_variant_claim(operation: str, violation: Violation) -> str:
 # --- the validators (spec 6.2; one section per surface) ------------------------
 
 
+def _script(ch: str) -> str:
+    """The script bucket of a letter: the first word of its Unicode name."""
+    try:
+        return unicodedata.name(ch).split()[0]
+    except ValueError:
+        return ""
+
+
+def _language_share(note: str, answer: str) -> float | None:
+    """The share of the note's dominant-script letters among the answer's
+            letters; None - the check is skipped (spec 6.2, Q-4): fewer than
+            LANG_MIN_LETTERS letters in the note or no strictly dominant script.
+    """
+    note_letters = [ch for ch in note if ch.isalpha()]
+    if len(note_letters) < LANG_MIN_LETTERS:
+        return None
+    counts = Counter(_script(ch) for ch in note_letters)
+    (dominant, top), *rest = counts.most_common()
+    if rest and top <= rest[0][1]:
+        return None
+    answer_letters = [ch for ch in answer if ch.isalpha()]
+    if not answer_letters:
+        return 0.0
+    same = sum(1 for ch in answer_letters if _script(ch) == dominant)
+    return same / len(answer_letters)
+
+
 def validate_summarize(answer: str, ctx: ValidationContext) -> Verdict:
-    """The summarize validator (spec 6.2): P-06 lands the empty contract; the
-            length and the language checks arrive with P-07.
+    """The summarize validator (spec 6.2): non-empty; the length within
+            max_summary_chars - the same measure as `cap_summary` (the stripped
+            text by code points, spaces included); the note's dominant script
+            kept (Q-4), terms and identifiers on other scripts allowed.
     """
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
         return _empty_verdict(normalized)
-    return Verdict((), normalized, normalized)
+    violations: list[Violation] = []
+    length = len(normalized)
+    if length > ctx.max_summary_chars:
+        violations.append(
+            Violation("too_long", need=ctx.max_summary_chars, got=length)
+        )
+    share = _language_share("\n".join(ctx.sources), normalized)
+    if share is not None and share <= LANG_MIN_SHARE:
+        violations.append(Violation("wrong_language", need=LANG_MIN_SHARE, got=share))
+    value = None if violations else normalized
+    return Verdict(tuple(violations), value, normalized)
+
+
+# --- P-07: title ----------------------------------------------------------------
+
+#: The title quotes (spec 6.2): both corner pairs and both straight marks.
+_QUOTE_CHARS = "«»„“”‘’\"'"
+#: A markdown list marker at a line start (the `*` lines are counted per
+#: character already - only `-`/`+` are counted as list lines here).
+_LIST_LINE_RE = re.compile(r"^\s*[-+]\s")
+_LINK_RE = re.compile(r"\[[^\]]*\]\([^)]*\)")
+
+
+def _title_markdown_count(text: str) -> int:
+    """The markdown elements of a title (spec 6.2): the stars, backticks and
+            tilde characters; the `#`/`>` and the list markers at a line start;
+            the `[text](link)` constructs; `_` - only at a token's edge.
+    """
+    count = text.count("*") + text.count("`") + text.count("~")
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("#", ">")):
+            count += 1
+        if _LIST_LINE_RE.match(line):
+            count += 1
+    count += len(_LINK_RE.findall(text))
+    for token in text.split():
+        if token.startswith("_") or token.endswith("_"):
+            count += 1
+    return count
+
+
+def _title_quote_count(text: str) -> int:
+    """The quote characters of a title."""
+    return sum(text.count(ch) for ch in _QUOTE_CHARS)
+
+
+def validate_title(answer: str, ctx: ValidationContext) -> Verdict:
+    """The title validator (spec 6.2): non-empty, at most title_max_words
+            words (a word - a whitespace token, as `notes.is_valid_title`),
+            no markdown, no quotes. The language and the trailing period are
+            not checked (the rules have none).
+    """
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        return _empty_verdict(normalized)
+    violations: list[Violation] = []
+    words = len(normalized.split())
+    if words > ctx.title_max_words:
+        violations.append(
+            Violation("too_many_words", need=ctx.title_max_words, got=words)
+        )
+    markdown = _title_markdown_count(normalized)
+    quotes = _title_quote_count(normalized)
+    if markdown or quotes:
+        variant = "markdown"
+        if markdown and quotes:
+            variant = "markdown+quotes"
+        elif quotes and not markdown:
+            variant = "quotes"
+        violations.append(
+            Violation("format", need=0, got=markdown + quotes, detail=variant)
+        )
+    value = None if violations else normalized
+    return Verdict(tuple(violations), value, normalized)
 
 
 VALIDATORS: dict[str, AnswerValidator] = {
     "summarize": validate_summarize,
+    "title": validate_title,
 }
 
 
