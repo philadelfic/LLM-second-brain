@@ -265,10 +265,12 @@ def test_single_candidate_skips_decision(monkeypatch, caplog) -> None:
         classifier, decider, decision, generative = make_classifier(
             settings,
             [choice(GENERIC_LABEL, {GENERIC_LABEL: 0.9})],
-            [chat_body("life", 0.61)],
+            # The contract of 6.2 (the ruling of 26.11): with an empty node list
+            # only `null` passes the generative path.
+            [chat_body(None, 0.61)],
         )
         result = classifier.classify(TEXT, [])
-    assert result.hint_path == "life"
+    assert result.hint_path is None
     assert result.confidence == pytest.approx(0.61)
     assert decision.calls == 0
     assert generative.calls == 1
@@ -294,10 +296,12 @@ def test_single_candidate_is_not_a_fallback_switch(monkeypatch) -> None:
     """Not applicable" is not a switch: even with `DECISION_FALLBACK=false` we go generative."""
     settings = decision_settings(monkeypatch, DECISION_FALLBACK="false")
     classifier, decider, decision, generative = make_classifier(
-        settings, [choice(GENERIC_LABEL, {GENERIC_LABEL: 0.9})], [chat_body("life", 0.5)]
+        settings,
+        [choice(GENERIC_LABEL, {GENERIC_LABEL: 0.9})],
+        [chat_body(None, 0.5)],  # the empty list accepts only `null` (contract 6.2)
     )
     result = classifier.classify(TEXT, [])
-    assert result.hint_path == "life"
+    assert result.hint_path is None
     assert result.confidence == pytest.approx(0.5)
     assert decision.calls == 0
     assert decider.snapshot()["fallbacks"] == 0
@@ -367,20 +371,32 @@ def test_too_many_labels_falls_back(monkeypatch, caplog) -> None:
 
 
 def test_classification_contract_unchanged(monkeypatch) -> None:
-    """`Classification` carries `hint_path` + `confidence` 0..1; the parse is the old one."""
+    """`Classification` carries `hint_path` + `confidence` 0..1; the generative
+    path parses the same tagging (since 3.10 the parse lives in the classify
+    validator of the repair cycle, so the contract goes through `classify`)."""
     settings = decision_settings(monkeypatch)
-    service = ClassificationService(
-        settings, httpx.MockTransport(lambda request: chat_body())
-    )
+    known = [{"path": "work/sbos2020", "description": "рабочий проект"}]
+
+    def service_with(hint_path, confidence) -> ClassificationService:
+        return ClassificationService(
+            settings,
+            httpx.MockTransport(lambda request: chat_body(hint_path, confidence)),
+        )
+
     assert set(Classification.__dataclass_fields__) == {"hint_path", "confidence", "meta"}
-    parsed = service._parse('{"hint_path": "work/sbos2020", "confidence": 0.7}')
+    service = service_with("work/sbos2020", 0.7)
+    parsed = service.classify(TEXT, known)
     assert parsed.hint_path == "work/sbos2020"
     assert parsed.confidence == pytest.approx(0.7)
-    assert service._parse('{"hint_path": null, "confidence": 0}').hint_path is None
-    with pytest.raises(ClassificationError):
-        service._parse('{"hint_path": "work/sbos2020", "confidence": 1.5}')
-    with pytest.raises(ClassificationError):
-        service._parse('{"hint_path": "default/secret", "confidence": 0.5}')
+    service.close()
+    service = service_with(None, 0)
+    assert service.classify(TEXT, known).hint_path is None
+    service.close()
+    for hint_path, confidence in (("work/sbos2020", 1.5), ("default/secret", 0.5)):
+        service = service_with(hint_path, confidence)
+        with pytest.raises(ClassificationError):
+            service.classify(TEXT, known)
+        service.close()
 
 
 def test_warnings_and_nodes_share_decision(monkeypatch, caplog) -> None:

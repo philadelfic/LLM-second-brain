@@ -27,11 +27,6 @@
     `classified_at` is not set, a retry comes after `memory_update` (anti-looping
     §5.7). `last_attempt_ok` — like the summarizer (NFR-4, /health).
 
-    The single hint path (`hint_path`) is validated via the registry's
-    `validate_path` (slugs of latin-digits-hyphen, 1..3 segments, nesting under
-    `default/...` forbidden); a violation — invalid tagging →
-    `ClassificationError`, the note stays in default (a retry after update).
-
     Release 3.10.0 (P-20): the generative path goes through the shared
     `repair()` cycle with the `classify` validator (spec 6.2): an invalid answer
     becomes a claim in the same thread, a quarantine is `ClassificationError`
@@ -51,7 +46,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -288,8 +282,9 @@ class ClassificationService:
             )
         hint_path: str | None = None
         if answer.label != GENERIC_LABEL:
-            # The path is validated by the same `validate_path` as in `_parse`
-            # (slugs of latin-digits-hyphen, 1..3 segments, not under default/...).
+            # The path is validated by the registry's `validate_path` as a
+            # syntactic gate of the closed label set (slugs of
+            # latin-digits-hyphen, 1..3 segments, not under default/...).
             try:
                 hint_path = NamespaceService(self._settings).validate_path(
                     answer.label
@@ -495,74 +490,3 @@ class ClassificationService:
         if not nodes:
             nodes = "(нет известных узлов)"
         return f"Заметка:\n{text}\n\nИзвестные узлы:\n{nodes}"
-
-    def _parse(self, content: str) -> Classification:
-        """Extract and validate the JSON tagging; violations — ClassificationError."""
-        data = self._extract_json(content)
-        if not isinstance(data, dict):
-            raise ClassificationError("не-JSON объект в ответе классификатора")
-        hint_path = data.get("hint_path")
-        confidence = data.get("confidence")
-        if hint_path is not None and not isinstance(hint_path, str):
-            raise ClassificationError("hint_path: ожидается строка или null")
-        if not isinstance(confidence, (int, float)) or not 0.0 <= float(confidence) <= 1.0:
-            raise ClassificationError("confidence: ожидается число 0..1")
-        if hint_path is not None:
-            # The full path is validated as a registry node path: slugs
-            # (latin-digits-hyphen), 1..3 segments, nesting under
-            # `default/...` is forbidden (default is a system node).
-            try:
-                hint_path = NamespaceService(self._settings).validate_path(hint_path)
-            except NamespaceValidationError as exc:
-                raise ClassificationError(f"hint_path: {exc}") from exc
-        return Classification(hint_path=hint_path, confidence=float(confidence))
-
-    @staticmethod
-    def _extract_json(content: str) -> Any:
-        """Extract the JSON object from the response (robust to code fences and wrappers).
-
-                    The thinking/response wrapper is cut off (the ornith:35b model wraps
-                    JSON in thinking/response tags, where reasoning may contain curly
-                    braces) — before the json.loads attempt.
-        """
-        text = content.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            text = "\n".join(lines).strip()
-        text = ClassificationService._strip_reasoning_wrapper(text)
-        try:
-            return json.loads(text)
-        except ValueError:
-            pass
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            try:
-                return json.loads(text[start : end + 1])
-            except ValueError:
-                pass
-        raise ClassificationError("не удалось извлечь JSON из ответа классификатора")
-
-    @staticmethod
-    def _strip_reasoning_wrapper(text: str) -> str:
-        """Cut the thinking/response wrapper if the model added one.
-
-                    Walk from the end: if there is a `response` marker line (the last of
-                    {response, <response>, </response>}) — return everything after it.
-                    Otherwise remove the marker lines {thinking, <thinking>, </thinking>,
-                    response, <response>, </response>}. If nothing was cut — return the
-                    original text.
-        """
-        lines = text.splitlines()
-        response_markers = {"response", "<response>", "</response>"}
-        all_markers = response_markers | {"thinking", "<thinking>", "</thinking>"}
-        for i in range(len(lines) - 1, -1, -1):
-            if lines[i].strip().lower() in response_markers:
-                return "\n".join(lines[i + 1 :]).strip()
-        stripped = [ln for ln in lines if ln.strip().lower() not in all_markers]
-        result = "\n".join(stripped).strip()
-        return result if result != text.strip() else text

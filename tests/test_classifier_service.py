@@ -86,7 +86,11 @@ def test_classify_returns_classification(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "work/sbos-2020", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
-    result = service.classify(NOTE, KNOWN)
+    # The contract of 6.2 (the ruling of 26.11): a hint is accepted only as a
+    # member of the prompt's list — the node travels in the list itself.
+    result = service.classify(
+        NOTE, KNOWN + [{"path": "work/sbos-2020", "description": "Проект SBOS 2020."}]
+    )
     assert (result.hint_path, result.confidence) == ("work/sbos-2020", 0.9)
     assert result.meta is not None  # #49: the result carries the metadata of the call
     assert service.last_attempt_ok is True
@@ -139,15 +143,10 @@ def test_payload_small_num_predict_and_think_false(monkeypatch) -> None:
     service.close()
 
 
-def test_hint_path_normalized(monkeypatch) -> None:
-    """A full path is normalized by the slugs (the Cyrillic/the spaces → a hyphen,
-    lower case) — as validates does with the paths of the registry nodes."""
-    settings = make_settings(monkeypatch)
-    body = ok_body('{"hint_path": "work/SBOS 2020", "confidence": 0.9}')
-    service, _ = make_service(settings, [httpx.Response(200, json=body)])
-    result = service.classify(NOTE, KNOWN)
-    assert result.hint_path == "work/sbos-2020"
-    service.close()
+# The slug-variant case (`work/SBOS 2020` → a new slug) moved to
+# tests/test_classifier_repair.py::test_slug_variant_is_claimed_then_verbatim_path_accepted
+# (the ruling of 26.11: a slug variant of a known path is a `bad_path` claim, not a
+# normalization). The case/collar/fence normalizations stay below.
 
 
 def test_single_segment_hint_normalized(monkeypatch) -> None:

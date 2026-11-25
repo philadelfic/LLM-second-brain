@@ -153,3 +153,74 @@ def test_known_paths_come_from_the_prompt_list(monkeypatch) -> None:
     assert exc_info.value.repair.violations[0].kind == "bad_path"
     assert exc_info.value.repair.stop_reason == "no_progress"
     substituted.close()
+
+
+# --- the contract of the slug normalization (the ruling of 26.11) ------------------
+
+
+def test_slug_variant_is_claimed_then_verbatim_path_accepted(monkeypatch) -> None:
+    """A slug variant of a KNOWN path is not normalized into a new slug: round 1
+    is a `bad_path` claim, the verbatim registry path is accepted in round 2.
+
+        The ruling of 26.11 (P-20, option (a)): the validator's normalization
+        covers the case/the edge slashes only — `work/SBOS 2020` is not turned
+        into `work/sbos-2020`; the claim names the offending path, the model
+        takes the path verbatim from the list in the next round, and the saved
+        value is the list's own string.
+    """
+    settings = make_settings(monkeypatch)
+    service, recorder = make_service(
+        settings,
+        [
+            httpx.Response(
+                200, json=ok_body('{"hint_path": "work/SBOS 2020", "confidence": 0.9}')
+            ),
+            httpx.Response(200, json=ok_body('{"hint_path": "work", "confidence": 0.9}')),
+        ],
+    )
+    result = service.classify(NOTE, KNOWN)
+    assert result.hint_path == "work"  # the registry's string, not a new slug
+    assert recorder.calls == 2
+    assert service.last_attempt_ok is True
+
+    # Round 2 carries the claim in the same thread; the metadata names the reason.
+    messages = recorder.messages(1)
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert "work/SBOS 2020" in messages[3]["content"]
+    assert result.meta is not None
+    assert result.meta.rounds == 2
+    assert result.meta.repair_reasons == ("bad_path",)
+    service.close()
+
+
+def test_empty_node_list_accepts_only_null(monkeypatch) -> None:
+    """An empty registry: every path is a `bad_path` claim — only `null` passes.
+
+        The ruling of 26.11: no bypass is added for the empty registry (it would
+        give back the freedom of 3.9) — the claim reads "...the node list is
+        empty, 0 in total... or null".
+    """
+    settings = make_settings(monkeypatch)
+    service, _ = make_service(
+        settings, [httpx.Response(200, json=ok_body('{"hint_path": null, "confidence": 0.1}'))]
+    )
+    result = service.classify(NOTE, [])
+    assert result.hint_path is None
+    assert result.confidence == pytest.approx(0.1)
+    service.close()
+
+    service, recorder = make_service(
+        settings, [httpx.Response(200, json=ok_body('{"hint_path": "work", "confidence": 0.9}'))]
+    )
+    with pytest.raises(ClassificationError) as exc_info:
+        service.classify(NOTE, [])
+    assert recorder.calls == 2  # the claim went back; the answer did not change
+    assert exc_info.value.repair is not None
+    assert exc_info.value.repair.violations[0].kind == "bad_path"
+    assert exc_info.value.repair.stop_reason == "no_progress"
+    service.close()

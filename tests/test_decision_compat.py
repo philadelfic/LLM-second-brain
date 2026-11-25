@@ -83,9 +83,12 @@ def test_decision_skipped_is_not_fallback(monkeypatch, caplog) -> None:
         classifier, decider, decision, generative = make_classifier(
             settings,
             [choice(GENERIC_LABEL, {GENERIC_LABEL: 0.9})],
-            [classify_body()],
+            # The contract of 6.2 (the ruling of 26.11): with an empty node list
+            # only `null` passes the generative path.
+            [classify_body(None)],
         )
-        classifier.classify(TEXT, [])
+        result = classifier.classify(TEXT, [])
+    assert result.hint_path is None
     assert decision.calls == 0
     assert generative.calls == 1
     snapshot = decider.snapshot()
