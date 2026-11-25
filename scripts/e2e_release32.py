@@ -131,15 +131,9 @@ REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-# The names of the modes of the slot layer — the app's own names
-# (`app/services/operations.py`): the runner must not invent a second spelling
-# of the flag `SLOT_MODEL` (LSBN-S-19).
-from app.services.operations import SLOT_MODEL_OPERATION  # noqa: E402
-
-# LSBN-S-21 (3.10.0): the `legacy` mode is removed from the app (the mode is a
-# constant there) — the runner keeps its own spelling of the old mode until the
-# scripts are rewritten for the one mode (the step S-19d8).
-SLOT_MODEL_LEGACY = "legacy"
+# Release 3.10.0 (LSBN-S-21): the slot GROUPS are gone — the acceptance reads
+# the queues and the health by the names of the OPERATIONS. There is one form
+# and it is the operation's own.
 
 # ==== harness: canon constants =================================================
 # MCP listing ceiling is 20 (3.1.0 canon); the REST ceiling is 50.
@@ -155,80 +149,36 @@ HEALTH_QUEUES = ("vector", "summary", "judge", "areas", "links", "nodes",
                  "warnings", "terms-normalize")
 # №39: the slots the acceptance walks one by one (arch §13.13).
 SLOTS = ("embedding", "summary", "judge", "decision")
-# The queues of the OPERATIONS (`/health.queues` in the `operation` mode) and
-# the entries of `/health.slots` there — the surface the scenarios read in that
-# mode (the legacy keys stay as the deprecated aggregates, LSBN-S-15).
+# The queues of the OPERATIONS (`/health.queues`) and the entries of
+# `/health.slots` — the surface the scenarios read (release 3.10.0).
 OPERATION_QUEUES = ("summarize", "title", "merge", "embed", "classify")
 OPERATION_SLOTS = ("summarize", "title", "merge", "judge", "embed", "classify",
                    "decision")
-# ==== the mode of the slot layer (release 3.9.0, LSBN-S-17) =====================
-# The acceptance reads the queues and the slot health BY THE NAMES OF THE MODE of
-# the contour (`/health.slot_mode`): the `legacy` mode — the slot groups
-# (`summary`/`vector`/`judge`), the `operation` mode — the OPERATIONS
-# (`summarize`/`embed`/`judge`). The two D-19 scenarios (the age of the oldest
-# task, the recovery after the break) read the queue of the operation: in the
-# `operation` mode the legacy aggregate `summary` is NOT gated by the breaker of
-# the operation, so the deferred work is invisible there — the scenario would
-# read a false red.
-# The mode of the slot layer (release 3.9.0, LSBN-S-17) — the names are the
-# app's own (`app/services/operations.py`, imported above): the runner must not
-# invent a second spelling of the flag `SLOT_MODEL` (LSBN-S-19).
-
-# The names of every slot group in both modes:
-#   health  — the key of `/health.slots` (the operation in the `operation` mode);
+# ==== the names of the operations (release 3.10.0, LSBN-S-21) ==================
+# The acceptance reads the queues and the health BY THE NAMES OF THE
+# OPERATIONS: the slot groups are gone, so the form is one and it is the
+# operation's own.
+#
+#   health  — the key of `/health.slots` (the operation);
 #   queue   — the key of `/health.queues` (the operation's own queue);
 #   target  — the name the contour hooks take (`scripts/slot_gate.sh`,
-#             `scripts/slot_fake.sh`) — the operation name in the `operation` mode.
-SLOT_NAMES_BY_MODE: dict[str, dict[str, dict[str, str]]] = {
-    "embedding": {
-        SLOT_MODEL_LEGACY: {"health": "embedding", "queue": "vector",
-                            "target": "embedding"},
-        SLOT_MODEL_OPERATION: {"health": "embed", "queue": "vector", "target": "embed"},
-    },
-    "summary": {
-        SLOT_MODEL_LEGACY: {"health": "summary", "queue": "summary",
-                            "target": "summary"},
-        SLOT_MODEL_OPERATION: {"health": "summarize", "queue": "summarize",
-                               "target": "summarize"},
-    },
-    "judge": {
-        SLOT_MODEL_LEGACY: {"health": "judge", "queue": "judge", "target": "judge"},
-        SLOT_MODEL_OPERATION: {"health": "judge", "queue": "judge", "target": "judge"},
-    },
-    "decision": {
-        SLOT_MODEL_LEGACY: {"health": "decision", "queue": "", "target": "decision"},
-        SLOT_MODEL_OPERATION: {"health": "decision", "queue": "", "target": "decision"},
-    },
+#             `scripts/slot_fake.sh`) — the operation name.
+SLOT_NAMES: dict[str, dict[str, str]] = {
+    "embedding": {"health": "embed", "queue": "embed", "target": "embed"},
+    "summary": {"health": "summarize", "queue": "summarize", "target": "summarize"},
+    "judge": {"health": "judge", "queue": "judge", "target": "judge"},
+    "decision": {"health": "decision", "queue": "", "target": "decision"},
 }
-
-# The mode of the contour (the last read of `/health.slot_mode`).
-MODE = SLOT_MODEL_LEGACY
-
-
-def mode_of(snapshot: dict | None = None) -> str:
-    """The mode of the slot layer of the contour (`/health.slot_mode`).
-
-            Unknown/unreadable — the `legacy` mode (the mode the contour runs in
-            until the flag is flipped on the contour).
-    """
-    global MODE
-    value = (snapshot or {}).get("slot_mode")
-    if value in (SLOT_MODEL_LEGACY, SLOT_MODEL_OPERATION):
-        MODE = value
-    return MODE
 
 
 def slot_names(slot: str, snapshot: dict | None = None) -> dict[str, str]:
-    """The names of a slot group in the current mode.
+    """The names of a slot group in the one form of the contour.
 
             `health` — the key of `/health.slots`; `queue` — the key of
             `/health.queues`; `target` — the name the contour hooks take.
             An unknown slot — itself (the `decision` channel, as before).
     """
-    entry = SLOT_NAMES_BY_MODE.get(slot)
-    if entry is None:
-        return {"health": slot, "queue": slot, "target": slot}
-    return entry[mode_of(snapshot)]
+    return SLOT_NAMES.get(slot, {"health": slot, "queue": slot, "target": slot})
 
 
 # #39 + LSBN-F-12: the decision slot (`/health.slots.decision`) is not a "model slot", but it
@@ -747,8 +697,6 @@ async def refresh_health(rest: httpx2.AsyncClient) -> dict:
     snapshot = await health_snapshot(rest)
     if snapshot.get("status") == "ok":
         HEALTH.update(snapshot)
-        # The mode of the slot layer (LSBN-S-17): the names the scenarios read.
-        mode_of(snapshot)
     return HEALTH
 
 
@@ -1664,10 +1612,9 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
                    "last_finish_reason", "last_budget",
                    "last_budget_source", "last_had_thinking"} <= set(stat),
               f"{stat}")
-    # The `operation` mode (LSBN-S-17): the surface of the OPERATIONS is the
-    # primary one there — the legacy keys stay as the deprecated aggregates
-    # (LSBN-S-15), and the scenarios read the operations.
-    if mode_of(snapshot) == SLOT_MODEL_OPERATION:
+    # The surface of the OPERATIONS is the primary one (release 3.10.0: the
+    # groups are gone) — the scenarios read the operations.
+    if True:
         for queue in OPERATION_QUEUES:
             stat = queue_stat(snapshot, queue)
             check(f"/health.queues reports the operation queue {queue} "
@@ -1736,20 +1683,17 @@ async def _outage_for_slot(c: Client, rest: httpx2.AsyncClient, slot: str) -> No
     vectorised and refuses to run at all while the embedding slot is paused.
 
     The names (the queue of the slot, the key of `/health.slots`, the target of
-    the contour hooks) are the names of the MODE of the contour — the slot
-    groups in the `legacy` mode, the operations in the `operation` mode
-    (LSBN-S-17).
+    the contour hooks) are the names of the OPERATIONS (release 3.10.0: the
+    slot groups are gone).
     """
     before = await health_snapshot(rest)
     names = slot_names(slot, before)
     queue = names["queue"]
     needs_vector = slot in VECTOR_DEPENDENT_SLOTS
-    # The name of the MODE (the operation in the `operation` mode) — it is the
-    # key of `/health.slots`, the marker in the journal and the target of the
-    # contour hooks from here on.
+    # The name of the OPERATION — it is the key of `/health.slots`, the marker
+    # in the journal and the target of the contour hooks from here on.
     slot = names["health"]
-    # The target of the contour hooks: the operation name in the `operation`
-    # mode, the slot-group name in the `legacy` mode.
+    # The target of the contour hooks: the operation name.
     target = names["target"]
     embed_name = slot_names("embedding", before)["health"]
     stat_before = queue_stat(before, queue) or {}
@@ -2096,9 +2040,9 @@ async def scenario_3_auth_branch(c: Client, rest: httpx2.AsyncClient) -> None:
         return
 
     slot = CFG["auth_slot"]
-    # The names of the MODE of the contour (the operation in the `operation`
-    # mode) — the queue of the operation, the key of `/health.slots`, the
-    # marker in the journal and the target of the contour hooks (LSBN-S-17).
+    # The names of the OPERATION — the queue of the operation, the key of
+    # `/health.slots`, the marker in the journal and the target of the contour
+    # hooks (release 3.10.0).
     names = slot_names(slot, await health_snapshot(rest))
     queue = names["queue"]
     slot = names["health"]
@@ -2641,14 +2585,14 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
              "(a fake slot answering done_reason=length on an empty content, then a "
              "restart with a raised budget and a working slot)")
         manual("scenario 8 (lsbdef-0008 FR-2.3/FR-5.1/FR-5.2)",
-               "point LSB_BUDGET_BREAK_CMD at a contour restart with SUMMARY_MODEL_TYPE="
-               "reasoning, a small SUMMARY_NUM_PREDICT and a fake slot returning an "
+               "point LSB_BUDGET_BREAK_CMD at a contour restart with SUMMARIZE_MODEL_TYPE="
+               "reasoning, a small SUMMARIZE_NUM_PREDICT and a fake slot returning an "
                "empty content with done_reason=length, and LSB_BUDGET_FIX_CMD at a "
-               "restart with SUMMARY_NUM_PREDICT=0 / SUMMARY_CONTEXT_TOKENS set and a "
+               "restart with SUMMARIZE_NUM_PREDICT=0 / SUMMARIZE_CONTEXT_TOKENS set and a "
                "working slot: the notes waiting for a summary must get it and the "
                "judge queue must drain by itself. scripts/slot_fake.sh: "
                "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summary "
-               "judge' (SLOT_FAKE_SUMMARY_MODEL_TYPE / SLOT_FAKE_SUMMARY_NUM_PREDICT "
+               "judge' (SLOT_FAKE_MODEL_TYPE / SLOT_FAKE_NUM_PREDICT "
                "tune the tight budget), LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok "
                "summary judge' (the raised budget is the stock env: the re-creation "
                "drops the tight knobs and changes the slot fingerprint, which "
@@ -2677,8 +2621,7 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
                  f"ids={probe_ids}, first vector ready={vector_ready} — the judge "
                  f"may get no pair")
 
-        # The queue of the summary work in the MODE of the contour (the operation's
-        # own queue in the `operation` mode — LSBN-S-17).
+        # The queue of the summary work — the queue of the `summarize` operation.
         summary_queue = slot_names("summary", await health_snapshot(rest))["queue"]
         ok, detail = await wait_until(queue_has_work(rest, summary_queue),
                                       "[budget] notes without a summary pile up "
@@ -2786,9 +2729,8 @@ def _acceptance_lines(before: dict, after: dict, refusals: int,
                       releases: int, summary_queue: str) -> list[str]:
     """Markdown block of the lsbdef-0008 acceptance: the numbers before/after.
 
-    `summary_queue` — the queue of the summary work in the MODE of the contour
-    (`summary` in the `legacy` mode, `summarize` in the `operation` one):
-    the numbers of the block are the numbers of that queue.
+    `summary_queue` — the queue of the summary work (`summarize` — the queue of
+    the operation): the numbers of the block are the numbers of that queue.
     """
     def stamp(numbers: dict) -> str:
         return " / ".join(
@@ -2819,8 +2761,8 @@ def _acceptance_lines(before: dict, after: dict, refusals: int,
         f"| `job_attention_released` с `reason=\"startup\"` | — | {releases} |",
         "",
         "Причина переключения видна без отладочного прогона (FR-5.2): смена "
-        "отпечатка конфигурации слота (`SUMMARY_MODEL_TYPE`/`SUMMARY_NUM_PREDICT`/"
-        "`SUMMARY_CONTEXT_TOKENS`/`SLOT_MAX_OUTPUT_TOKENS`/`SLOT_PROMPT_RESERVE_TOKENS`/"
+        "отпечатка конфигурации слота (`SUMMARIZE_MODEL_TYPE`/`SUMMARIZE_NUM_PREDICT`/"
+        "`SUMMARIZE_CONTEXT_TOKENS`/`SLOT_MAX_OUTPUT_TOKENS`/`SLOT_PROMPT_RESERVE_TOKENS`/"
         "`DECISION_*`) на старте снимает `attention_at` у всех заданий — заметки "
         "получают выжимки и очередь судьи разгружается без ручных действий.",
     ]
