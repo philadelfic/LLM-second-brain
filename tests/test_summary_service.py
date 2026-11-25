@@ -156,7 +156,8 @@ def test_messages_system_prompt_has_new_wording(monkeypatch) -> None:
 
 
 def test_stream_disabled_and_generation_params(monkeypatch) -> None:
-    settings = make_settings(monkeypatch)
+    # LSBN-E-2 (P-03): контракт тела запроса — в режиме `capped`.
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     payload = last_payload(recorder)
@@ -176,7 +177,7 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
     num_predict, temperature), поле keep_alive снято; think при незаданном
     флаге операции не отправляется.
     """
-    settings = make_settings(monkeypatch)
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     expected = {
@@ -186,7 +187,12 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
             {"role": "user", "content": NOTE},
         ],
         "stream": False,
-        "options": {"num_predict": 35000, "temperature": 0.1},  # №49: legacy-потолок
+        "options": {
+            "num_predict": 35000,
+            "temperature": 0.1,
+            # LSBN-E-2 (P-04): окно объявлено всегда — умолчание кода.
+            "num_ctx": 32768,
+        },
     }
     assert recorder.requests[0].read() == json.dumps(
         expected, separators=(",", ":"), ensure_ascii=False
@@ -197,7 +203,10 @@ def test_think_false_payload_bytes_minus_keep_alive(monkeypatch) -> None:
     """SUMMARY_THINK=false: прежний пейлоад с "think": false в конце
     (минус keep_alive) — байт-в-байт (решение №6)."""
     # LSBN-S-21: флаг think операции `summarize` — env `SUMMARIZE_THINK`.
-    settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
+    # LSBN-E-2 (P-03): контракт тела запроса — в режиме `capped`.
+    settings = make_settings(
+        monkeypatch, SUMMARIZE_THINK="false", SUMMARIZE_BUDGET_MODE="capped"
+    )
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     assert settings.summarize_think is False
     service.summarize(NOTE)
@@ -208,7 +217,12 @@ def test_think_false_payload_bytes_minus_keep_alive(monkeypatch) -> None:
             {"role": "user", "content": NOTE},
         ],
         "stream": False,
-        "options": {"num_predict": 35000, "temperature": 0.1},  # №49: legacy-потолок
+        "options": {
+            "num_predict": 35000,
+            "temperature": 0.1,
+            # LSBN-E-2 (P-04): окно объявлено всегда — умолчание кода.
+            "num_ctx": 32768,
+        },
         "think": False,
     }
     assert recorder.requests[0].read() == json.dumps(
@@ -376,7 +390,7 @@ def test_empty_content_with_thinking_is_truncated(monkeypatch) -> None:
     авто-ретрай (здесь контекст неизвестен — ретрая нет)."""
     from app.services.slot_outcome import SlotOutcome
 
-    settings = make_settings(monkeypatch)
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body(""))]
     )
@@ -468,7 +482,7 @@ def test_merge_returns_parts(monkeypatch) -> None:
 def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
     """Merge-промпт (F-23): контракт списка частей с лимитом; оба текста в
     одном user-сообщении, помечены и в порядке «ранняя → поздняя»."""
-    settings = make_settings(monkeypatch)
+    settings = make_settings(monkeypatch, MERGE_BUDGET_MODE="capped")
     service, recorder = make_service(
         settings, [httpx.Response(200, json=parts_body(*COVERING))]
     )

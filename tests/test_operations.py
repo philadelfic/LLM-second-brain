@@ -86,7 +86,8 @@ def test_the_registry_lists_the_operations_of_the_pipeline() -> None:
 
 def test_operation_fields_cover_the_brief_list() -> None:
     """Поля переопределения — список брифа (9 полей, плоские имена);
-    LSBN-T-33 добавляет десятый — бюджет рассуждения `reasoning_num_predict`."""
+    LSBN-T-33 добавляет десятый — бюджет рассуждения `reasoning_num_predict`;
+    LSBN-E-2 (P-01) добавляет три бюджетные ручки операции."""
     assert OPERATION_FIELDS == (
         "model",
         "provider",
@@ -98,6 +99,9 @@ def test_operation_fields_cover_the_brief_list() -> None:
         "timeout_sec",
         "context_tokens",
         "model_type",
+        "budget_mode",
+        "max_rounds",
+        "watchdog_sec",
     )
 
 
@@ -157,6 +161,9 @@ def test_every_field_is_resolved_from_operation_env(monkeypatch) -> None:
         MERGE_MODEL_TYPE="reasoning",
         MERGE_PROVIDER="openai",
         MERGE_API_KEY="sk-merge-test",
+        MERGE_BUDGET_MODE="capped",
+        MERGE_MAX_ROUNDS="5",
+        MERGE_WATCHDOG_SEC="30",
     )
     spec, sources = SlotSpec.for_operation("merge", settings)
     assert spec.model == "merge-model"
@@ -169,6 +176,10 @@ def test_every_field_is_resolved_from_operation_env(monkeypatch) -> None:
     assert spec.model_type == "reasoning"
     assert spec.provider == "openai"
     assert spec.api_key == "sk-merge-test"
+    # LSBN-E-2 (P-01): бюджетные ручки операции — из своего env.
+    assert spec.budget_mode == "capped"
+    assert spec.max_rounds == 5
+    assert spec.watchdog_sec == 30
     assert all(sources[field] == "op" for field in OPERATION_FIELDS)
     assert spec.model_source == "op"
 

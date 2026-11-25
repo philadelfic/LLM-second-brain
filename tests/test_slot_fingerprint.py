@@ -112,6 +112,24 @@ EXPECTED_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "decision_model",
     "decision_threshold",
     "decision_uncertainty_zone",
+    # Релиз 3.10.0 (LSBN-E-2, P-22): бюджетные ручки восьми генеративных
+    # операций — раунды ремонта и режим бюджета.
+    "summarize_max_rounds",
+    "summarize_budget_mode",
+    "title_max_rounds",
+    "title_budget_mode",
+    "merge_max_rounds",
+    "merge_budget_mode",
+    "split_max_rounds",
+    "split_budget_mode",
+    "classify_max_rounds",
+    "classify_budget_mode",
+    "describe_max_rounds",
+    "describe_budget_mode",
+    "judge_max_rounds",
+    "judge_budget_mode",
+    "structure_judge_max_rounds",
+    "structure_judge_budget_mode",
 )
 
 

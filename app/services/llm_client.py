@@ -74,6 +74,7 @@ import httpx
 from app.config import Settings
 from app.services.operations import (
     DEFAULT_PROVIDER,
+    GENERATIVE_OPERATION_NAMES,
     OPERATION_FIELD_DEFAULTS,
     OPERATION_REGISTRY,
     SPEC_FIELDS,
@@ -81,12 +82,39 @@ from app.services.operations import (
     resolve_operation,
 )
 from app.services.ollama_gate import ollama_slot
-from app.services.slot_budget import Budgets, resolve_budgets, resolve_output_budget
+from app.services.slot_budget import (
+    DEFAULT_CONTEXT_TOKENS,
+    Budgets,
+    resolve_budgets,
+    resolve_output_budget,
+)
 from app.services.splitter import count_tokens
 
 # The LLM slot providers (Phase 11).
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_OPENAI = "openai"
+
+# The code defaults of the budget knobs of an operation (release 3.10.0,
+# LSBN-E-2, P-01): three rounds of the repair cycle; no base of the soft
+# deadline (0 - the median of the operation decides).
+OPERATION_MAX_ROUNDS = 3
+OPERATION_WATCHDOG_SEC = 0.0
+
+# The operations degraded to the capped budget mode for the lifetime of the
+# process (release 3.10.0, LSBN-E-2, P-05): the provider rejected a request
+# without a limit (HTTP 400). The breaker of the operation is not touched -
+# the degradation is a property of the provider, not of the job.
+_CAPPED_OPERATIONS: set[str] = set()
+
+
+def capped_operations() -> frozenset[str]:
+    """The operations degraded to `capped` for the lifetime of the process."""
+    return frozenset(_CAPPED_OPERATIONS)
+
+
+def reset_budget_degradation() -> None:
+    """Forget the degradation of the budget mode (a restart, the tests)."""
+    _CAPPED_OPERATIONS.clear()
 
 # Timeouts (s): connect per provider; read - per operation from Settings
 # (`<OP>_TIMEOUT_SEC`; the code default of an operation -
@@ -226,6 +254,36 @@ class LLMAuthError(LLMError):
         super().__init__(message, status=status, transient=False, auth=True)
 
 
+def _budget_mode_and_reason(
+    operation: str,
+    settings: Settings,
+    values: dict[str, object],
+    sources: dict[str, str],
+) -> tuple[str, str | None]:
+    """The budget mode of the operation and the reason of a degradation (spec 6.6).
+
+            The chain: the mode of the operation (`<OP>_BUDGET_MODE`; the code
+            default `unlimited` for the eight generative operations, `capped`
+            for the rest); the degradations of the matrix 6.6:
+            `operator_flag` (the operator set `capped`), `operator_num_predict`
+            (the operator set `<OP>_NUM_PREDICT` above zero - the code default
+            of describe (512) is not an operator's value), `legacy_flag` (the
+            flag `JUDGE_NO_OUTPUT_LIMITS` of the judge - the legacy behaviour
+            of the judge: the limit is not sent).
+
+    """
+    mode = "unlimited" if operation in GENERATIVE_OPERATION_NAMES else "capped"
+    reason: str | None = None
+    explicit_mode = str(values.get("budget_mode") or "").strip().lower()
+    if explicit_mode == "capped":
+        mode, reason = "capped", "operator_flag"
+    if sources.get("num_predict") == "op" and int(values.get("num_predict") or 0) > 0:
+        mode, reason = "capped", "operator_num_predict"
+    if operation == "judge" and settings.judge_no_output_limits:
+        mode, reason = "unlimited", "legacy_flag"
+    return mode, reason
+
+
 @dataclass(frozen=True)
 class SlotSpec:
     """The configuration of one LLM slot: address, model, provider, key.
@@ -274,6 +332,19 @@ class SlotSpec:
     # "default". Goes into ChatMeta (the journal) and /health.operations; the
     # address/key are not duplicated here.
     model_source: str = "default"
+    # Release 3.10.0 (LSBN-E-2): the budget knobs of the operation (P-01) and
+    # the effective window (P-04).
+    max_rounds: int = OPERATION_MAX_ROUNDS
+    budget_mode: str = "unlimited"
+    budget_mode_reason: str | None = None
+    watchdog_sec: float = OPERATION_WATCHDOG_SEC
+    # The effective context window: the declared context of the operation, or
+    # DEFAULT_CONTEXT_TOKENS when the operator did not declare one. 0 - the
+    # window is not managed (embed, decision - their requests stay as they are).
+    window_tokens: int = 0
+    # The source of the effective window: `op` (the operator declared
+    # `<OP>_CONTEXT_TOKENS`) | `default` (the code default).
+    context_source: str = "default"
 
     @classmethod
     def for_operation(
@@ -318,6 +389,19 @@ class SlotSpec:
             # LSBN-S-21 (3.10.0, S-19d9): the chain of the canon is
             # restored - STRUCTURE_JUDGE_THINK -> JUDGE_THINK -> None.
             updates["think"] = operation_think(operation, settings)
+        # Release 3.10.0 (LSBN-E-2, P-01/P-05): the budget mode of the
+        # operation and the reason of a degradation to `capped` (spec 6.6).
+        mode, reason = _budget_mode_and_reason(operation, settings, values, sources)
+        updates["budget_mode"] = mode
+        updates["budget_mode_reason"] = reason
+        # P-04: the effective window of the operation - the declared context or
+        # the code default (the warning at startup says so).
+        declared = int(values.get("context_tokens") or 0)
+        if operation in GENERATIVE_OPERATION_NAMES:
+            updates["window_tokens"] = (
+                declared if declared > 0 else DEFAULT_CONTEXT_TOKENS
+            )
+            updates["context_source"] = "op" if declared > 0 else "default"
         spec = replace(base, **updates, model_source=sources["model"])
         return spec, sources
 
@@ -356,6 +440,15 @@ class SlotSpec:
             reasoning_num_predict=settings.slot_reasoning_num_predict,
             min_timeout_sec=settings.slot_min_timeout_sec,
             model_source="default",
+            # Release 3.10.0 (LSBN-E-2, P-01): the budget knobs of the
+            # operation - the mode is the code default of the chain (the eight
+            # generative operations - `unlimited`; the rest - `capped`).
+            max_rounds=OPERATION_MAX_ROUNDS,
+            budget_mode=(
+                "unlimited" if operation in GENERATIVE_OPERATION_NAMES else "capped"
+            ),
+            budget_mode_reason=None,
+            watchdog_sec=OPERATION_WATCHDOG_SEC,
         )
 
     @classmethod
@@ -424,6 +517,12 @@ class ChatMeta:
     answer_source: str = ""
     reasoning_source: str = ""
     escalated_from: int | None = None
+    # Release 3.10.0 (LSBN-E-2, P-03/P-05): the budget mode of the call, the
+    # reason of a degradation to `capped` (spec 6.6) and the limit that went
+    # to the provider (None - no limit was sent).
+    budget_mode: str = "capped"
+    budget_mode_reason: str | None = None
+    num_predict_sent: int | None = None
 
 
 @dataclass(frozen=True)
@@ -525,14 +624,10 @@ class LLMClient:
         # spec applies (LSBN-F-34: the flat operation env -> the slot env -> 0/auto).
         if num_predict is None:
             num_predict = self.spec.num_predict or None
-        budgets = resolve_budgets(
-            operation=operation,
-            prompt_tokens=prompt_tokens,
-            explicit_answer=num_predict,
-            explicit_reasoning=self.spec.reasoning_num_predict or None,
-            context_tokens=self.spec.context_tokens,
-            reserve_tokens=self.spec.prompt_reserve_tokens,
-            defensive_cap=self.spec.max_output_tokens,
+        budgets = self._budgets(
+            operation,
+            prompt_tokens,
+            num_predict,
             think_enabled=think_flag is not False,
         )
         try:
@@ -547,6 +642,12 @@ class LLMClient:
                 escalated_from=None,
             )
         except LLMReasoningBudgetError:
+            if budgets.budget_mode != "capped":
+                # Release 3.10.0 (LSBN-E-2, P-03): the auto-retry with the
+                # doubled budget belongs to the capped mode only - in unlimited
+                # there is no limit to double (the runaway is classified by the
+                # watchdog surface, P-13).
+                raise
             escalation = self._escalation_budget(budgets, prompt_tokens)
             if escalation is None:
                 raise
@@ -563,6 +664,71 @@ class LLMClient:
                 prompt_tokens=prompt_tokens,
                 escalated_from=budgets.sent_budget,
             )
+        except LLMError as exc:
+            if budgets.budget_mode != "unlimited" or exc.status != 400:
+                raise
+            # Release 3.10.0 (LSBN-E-2, P-05): the provider rejected the request
+            # without a limit - one immediate retry of the same call in capped;
+            # the operation stays capped for the lifetime of the process (the
+            # breaker of the operation is not touched).
+            _CAPPED_OPERATIONS.add(operation)
+            capped = self._budgets(
+                operation,
+                prompt_tokens,
+                num_predict,
+                think_enabled=think_flag is not False,
+                mode="capped",
+                reason="provider_rejected_unlimited",
+            )
+            return self._chat_once(
+                system_prompt,
+                user_text,
+                operation=operation,
+                budgets=capped,
+                sent_budget=capped.sent_budget,
+                think_flag=think_flag,
+                prompt_tokens=prompt_tokens,
+                escalated_from=None,
+            )
+
+    def _budgets(
+        self,
+        operation: str,
+        prompt_tokens: int,
+        num_predict: int | None,
+        *,
+        think_enabled: bool,
+        mode: str | None = None,
+        reason: str | None = None,
+    ) -> Budgets:
+        """The budgets of the call in the effective mode of the operation.
+
+                The mode of the operation (`self.spec.budget_mode`) with the
+                process-level degradation (P-05): an operation whose provider
+                rejected a request without a limit stays capped for the
+                lifetime of the process.
+
+        """
+        effective_mode = mode or self.spec.budget_mode
+        effective_reason = (
+            reason if reason is not None else self.spec.budget_mode_reason
+        )
+        if mode is None and operation in _CAPPED_OPERATIONS:
+            effective_mode = "capped"
+            effective_reason = reason or "provider_rejected_unlimited"
+        return resolve_budgets(
+            operation=operation,
+            prompt_tokens=prompt_tokens,
+            explicit_answer=num_predict,
+            explicit_reasoning=self.spec.reasoning_num_predict or None,
+            context_tokens=self.spec.context_tokens,
+            reserve_tokens=self.spec.prompt_reserve_tokens,
+            defensive_cap=self.spec.max_output_tokens,
+            think_enabled=think_enabled,
+            budget_mode=effective_mode,
+            budget_mode_reason=effective_reason,
+            window_tokens=self.spec.window_tokens or None,
+        )
 
     def _escalation_budget(self, budgets: Budgets, prompt_tokens: int) -> int | None:
         """The bigger sent_budget for the retry after "eaten by reasoning".
@@ -611,12 +777,16 @@ class LLMClient:
                 ],
                 "temperature": TEMPERATURE,
             }
-            if not self.spec.no_output_limits:
+            if not self.spec.no_output_limits and budgets.budget_mode != "unlimited":
                 payload["max_tokens"] = budget
         else:
             path = "/api/chat"
             payload = self._ollama_chat_payload(
-                system_prompt, user_text, budget, think_flag
+                system_prompt,
+                user_text,
+                budget,
+                think_flag,
+                unlimited=budgets.budget_mode == "unlimited",
             )
         started = time.monotonic()
         data = self._request_json("POST", path, payload)
@@ -656,10 +826,24 @@ class LLMClient:
             answer_source=budgets.answer_source,
             reasoning_source=budgets.reasoning_source,
             escalated_from=escalated_from,
+            # Release 3.10.0 (LSBN-E-2): the mode of the budget, the reason of a
+            # degradation and the limit that actually went to the provider
+            # (None - no limit was sent).
+            budget_mode=budgets.budget_mode,
+            budget_mode_reason=budgets.budget_mode_reason,
+            num_predict_sent=(
+                None
+                if budgets.budget_mode == "unlimited" or self.spec.no_output_limits
+                else budget
+            ),
         )
         try:
             content = self._parse_chat_content(
-                data, path, truncated=truncated, had_thinking=had_thinking
+                data,
+                path,
+                truncated=truncated,
+                had_thinking=had_thinking,
+                unlimited=budgets.budget_mode == "unlimited",
             )
         except LLMError as exc:
             exc.meta = meta  # a failure after the model answered - the call metadata
@@ -754,6 +938,17 @@ class LLMClient:
                     "back to the previous per-operation caps; set "
                     f"{upper}_CONTEXT_TOKENS to get the \"as much as fits\" "
                     "policy.",
+                )
+            )
+        if spec.context_source == "default" and spec.window_tokens > 0:
+            # Release 3.10.0 (LSBN-E-2, P-04): the operator did not declare the
+            # window of the model - the code default is used (the D-14 guard).
+            warnings.append(
+                (
+                    "context_default",
+                    f"{prefix}: the model context is not declared — the effective "
+                    f"window is the code default ({spec.window_tokens}); set "
+                    f"{upper}_CONTEXT_TOKENS to declare the real one.",
                 )
             )
         if (
@@ -1049,6 +1244,8 @@ class LLMClient:
         user_text: str,
         num_predict: int,
         think_flag: bool | None,
+        *,
+        unlimited: bool = False,
     ) -> dict[str, Any]:
         """The /api/chat body: model, messages system+user, stream:false,
                     num_predict, temperature; think per the flag (False - an explicit ban).
@@ -1082,16 +1279,19 @@ class LLMClient:
             if think_flag is False:
                 body["think"] = False
             return body
-        options: dict[str, Any] = {
-            "num_predict": int(num_predict),
-            "temperature": TEMPERATURE,
-        }
-        # The declared context is also the request's num_ctx: without it the server
+        options: dict[str, Any] = {}
+        if not unlimited:
+            # The capped mode: the limit of the generation is sent, as before.
+            options["num_predict"] = int(num_predict)
+        options["temperature"] = TEMPERATURE
+        # The effective context is also the request's num_ctx: without it the server
         # allocates its own default (262 144 on the AI server), the model no longer
-        # fits the GPU and generation degrades several times (the slow "thinking"
-        # of 2026-11-11).
-        if self.spec.context_tokens and self.spec.context_tokens > 0:
-            options["num_ctx"] = int(self.spec.context_tokens)
+        # fits the GPU and generation degrades several times over (the slow "thinking"
+        # of 2026-11-11). Release 3.10.0 (LSBN-E-2, P-04): the window of a generative
+        # operation is always sent - the declared one or the code default.
+        window = self.spec.window_tokens or self.spec.context_tokens
+        if window and window > 0:
+            options["num_ctx"] = int(window)
         payload: dict[str, Any] = {
             "model": self.spec.model,
             "messages": [
@@ -1258,7 +1458,13 @@ class LLMClient:
         return prompt, completion, reasoning, had_thinking, len(thinking or "")
 
     def _parse_chat_content(
-        self, data: Any, path: str, *, truncated: bool, had_thinking: bool = False
+        self,
+        data: Any,
+        path: str,
+        *,
+        truncated: bool,
+        had_thinking: bool = False,
+        unlimited: bool = False,
     ) -> str:
         """Extract the chat response content; malformation/emptiness - a refusal (SS5.5).
 
@@ -1290,6 +1496,16 @@ class LLMClient:
                 message = data.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
+            if had_thinking and unlimited and not truncated:
+                # Release 3.10.0 (LSBN-E-2, P-03): in the unlimited mode there was
+                # no limit to be eaten - the answer is simply empty (the repair
+                # cycle makes the next round with this violation).
+                raise LLMError(
+                    f"пустой content в ответе модели при рассуждении "
+                    f"(провайдер {self.spec.provider}, слот {self.spec.name}, "
+                    f"{path})",
+                    empty=True,
+                )
             if had_thinking:
                 # No answer while thinking happened: the reasoning ate the output budget
                 # (lsbdef-0008 in its explicit form). The distinct type lets the caller

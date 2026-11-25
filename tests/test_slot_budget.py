@@ -168,3 +168,58 @@ class TestResolveBudgets:
         )
         assert budgets.reasoning_budget == 32768
         assert budgets.sent_budget == 32768
+
+
+# --- режим unlimited (LSBN-E-2, P-02) ---------------------------------------
+
+
+class TestUnlimitedMode:
+    def test_sent_is_the_room_of_the_window(self) -> None:
+        """В unlimited `sent` = min(окно − промпт − reserve, потолок)."""
+        budgets = split(
+            context_tokens=8192, prompt_tokens=1000, budget_mode="unlimited"
+        )
+        assert budgets.sent_budget == 6680
+        assert budgets.budget_mode == "unlimited"
+        assert budgets.budget_mode_reason is None
+
+    def test_the_cap_does_not_raise_sent_above_the_window(self) -> None:
+        """Потолок не поднимает `sent` выше окна."""
+        budgets = split(
+            context_tokens=8192,
+            prompt_tokens=1000,
+            defensive_cap=100000,
+            budget_mode="unlimited",
+        )
+        assert budgets.sent_budget == 6680
+
+    def test_sent_is_the_same_with_and_without_thinking(self) -> None:
+        """think=true и think=false — `sent` одинаков (лимита в запросе нет)."""
+        thinking = split(
+            context_tokens=8192,
+            prompt_tokens=1000,
+            think_enabled=True,
+            budget_mode="unlimited",
+        )
+        plain = split(
+            context_tokens=8192,
+            prompt_tokens=1000,
+            think_enabled=False,
+            budget_mode="unlimited",
+        )
+        assert thinking.sent_budget == plain.sent_budget == 6680
+
+    def test_the_window_too_small_degrades_to_capped(self) -> None:
+        """Окно меньше промпта и запаса — `capped` с причиной."""
+        budgets = split(
+            context_tokens=2000, prompt_tokens=1500, budget_mode="unlimited"
+        )
+        assert budgets.budget_mode == "capped"
+        assert budgets.budget_mode_reason == "window_too_small"
+
+    def test_the_capped_numbers_are_the_previous_ones(self) -> None:
+        """В capped числа прежние (режим по умолчанию — capped)."""
+        budgets = split(context_tokens=8192, prompt_tokens=1000)
+        assert budgets.sent_budget == 6680
+        assert budgets.budget_mode == "capped"
+        assert budgets.budget_mode_reason is None

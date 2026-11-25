@@ -51,9 +51,27 @@ USER = "Пользовательский текст теста."
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
-    """Settings с переопределённым окружением (по умолчанию — тестовое)."""
+    """Settings с переопределённым окружением (по умолчанию — тестовое).
+
+    Релиз 3.10.0 (LSBN-E-2, P-03): режим бюджета операций по умолчанию —
+    `unlimited` (лимит генерации не отправляется), поэтому тесты этого
+    модуля, проверяющие СТАРЫЙ контракт тела запроса (`num_predict` /
+    `max_tokens`), включают режим `capped` явно. Контракт режима
+    `unlimited` проверяет tests/test_budget_unlimited.py.
+    """
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    for operation in (
+        "SUMMARIZE",
+        "TITLE",
+        "MERGE",
+        "SPLIT",
+        "CLASSIFY",
+        "DESCRIBE",
+        "JUDGE",
+        "STRUCTURE_JUDGE",
+    ):
+        monkeypatch.setenv(f"{operation}_BUDGET_MODE", "capped")
     get_settings.cache_clear()
     settings = get_settings()
     get_settings.cache_clear()
@@ -173,7 +191,13 @@ class TestOllamaChatPayload:
                 {"role": "user", "content": USER},
             ],
             "stream": False,
-            "options": {"num_predict": 777, "temperature": TEMPERATURE},
+            # Релиз 3.10.0 (LSBN-E-2, P-04): окно модели объявлено ВСЕГДА —
+            # здесь умолчание кода (32768), контекст операции не задан.
+            "options": {
+                "num_predict": 777,
+                "temperature": TEMPERATURE,
+                "num_ctx": 32768,
+            },
         }
 
     def test_think_false_sends_explicit_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -938,12 +962,17 @@ def test_options_carry_num_ctx_from_declared_context(monkeypatch) -> None:
     assert options["num_predict"] > 100
 
 
-def test_no_num_ctx_when_context_unknown(monkeypatch) -> None:
-    """Контекст не заявлен (0) — num_ctx не выдумываем, сервер решает сам."""
+def test_num_ctx_is_the_code_default_when_context_unknown(monkeypatch) -> None:
+    """Контекст не заявлен (0) — num_ctx равен умолчанию кода (сторож D-14).
+
+    Релиз 3.10.0 (LSBN-E-2, P-04): окно модели задаётся ВСЕГДА — заявленный
+    `<OP>_CONTEXT_TOKENS` или умолчание кода (32768); сервер решает сам больше
+    не выбирает.
+    """
     settings = make_settings(monkeypatch, SUMMARIZE_CONTEXT_TOKENS="0")
     client, recorder = make_client(op_spec("summarize", settings), [ollama_chat_ok()])
     client.chat(SYSTEM, USER, num_predict=100)
-    assert "num_ctx" not in last_payload(recorder)["options"]
+    assert last_payload(recorder)["options"]["num_ctx"] == 32768
 
 
 def test_no_output_limits_is_not_an_operation_env(monkeypatch) -> None:

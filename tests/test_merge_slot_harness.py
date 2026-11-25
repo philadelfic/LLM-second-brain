@@ -120,6 +120,10 @@ def slot_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("MERGE_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("TITLE_BASE_URL", "http://127.0.0.1:1")
+    # Релиз 3.10.0 (LSBN-E-2, P-03): стенд проверяет ИСХОДЫ режима `capped`
+    # (лимит отправляется, «бюджет съеден рассуждением» — как раньше); режим
+    # по умолчанию — `unlimited`.
+    monkeypatch.setenv("MERGE_BUDGET_MODE", "capped")
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)

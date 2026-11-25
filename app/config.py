@@ -172,6 +172,15 @@ class Settings(BaseSettings):
     summarize_context_tokens: int | None = None
     summarize_model_type: str | None = None
 
+    # Release 3.10.0 (LSBN-E-2, P-01): the budget knobs of the operation.
+    # `<OP>_BUDGET_MODE` - `unlimited` (no generation limit) | `capped`;
+    # `<OP>_MAX_ROUNDS` - the rounds of the repair cycle (1..10);
+    # `<OP>_WATCHDOG_SEC` - the base of the soft deadline (0 - by the median).
+    # Unset (None) - the code default of the chain (app/services/operations.py).
+    summarize_budget_mode: str | None = None
+    summarize_max_rounds: int | None = None
+    summarize_watchdog_sec: int | None = None
+
     title_model: str | None = None
     title_provider: str | None = None
     title_base_url: str | None = None
@@ -182,6 +191,12 @@ class Settings(BaseSettings):
     title_timeout_sec: int | None = None
     title_context_tokens: int | None = None
     title_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01) -
+    # the same three knobs as in the summarize block above.
+    title_budget_mode: str | None = None
+    title_max_rounds: int | None = None
+    title_watchdog_sec: int | None = None
 
     merge_model: str | None = None
     merge_provider: str | None = None
@@ -197,6 +212,11 @@ class Settings(BaseSettings):
     merge_context_tokens: int | None = None
     merge_model_type: str | None = None
 
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    merge_budget_mode: str | None = None
+    merge_max_rounds: int | None = None
+    merge_watchdog_sec: int | None = None
+
     split_model: str | None = None
     split_provider: str | None = None
     split_base_url: str | None = None
@@ -207,6 +227,11 @@ class Settings(BaseSettings):
     split_timeout_sec: int | None = None
     split_context_tokens: int | None = None
     split_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    split_budget_mode: str | None = None
+    split_max_rounds: int | None = None
+    split_watchdog_sec: int | None = None
 
     classify_model: str | None = None
     classify_provider: str | None = None
@@ -219,6 +244,11 @@ class Settings(BaseSettings):
     classify_context_tokens: int | None = None
     classify_model_type: str | None = None
 
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    classify_budget_mode: str | None = None
+    classify_max_rounds: int | None = None
+    classify_watchdog_sec: int | None = None
+
     describe_model: str | None = None
     describe_provider: str | None = None
     describe_base_url: str | None = None
@@ -229,6 +259,11 @@ class Settings(BaseSettings):
     describe_timeout_sec: int | None = None
     describe_context_tokens: int | None = None
     describe_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    describe_budget_mode: str | None = None
+    describe_max_rounds: int | None = None
+    describe_watchdog_sec: int | None = None
 
     structure_judge_model: str | None = None
     structure_judge_provider: str | None = None
@@ -246,6 +281,11 @@ class Settings(BaseSettings):
     structure_judge_timeout_sec: int | None = None
     structure_judge_context_tokens: int | None = None
     structure_judge_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    structure_judge_budget_mode: str | None = None
+    structure_judge_max_rounds: int | None = None
+    structure_judge_watchdog_sec: int | None = None
 
     embed_model: str | None = None
     embed_provider: str | None = None
@@ -359,6 +399,11 @@ class Settings(BaseSettings):
     # SLOT_REASONING_NUM_PREDICT). The judge operation name equals its slot
     # group, so this operation field is the only layer above the global one.
     judge_reasoning_num_predict: int | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    judge_budget_mode: str | None = None
+    judge_max_rounds: int | None = None
+    judge_watchdog_sec: int | None = None
     # No49 (arch §13.1): the judge slot model type (reasoning | generation).
     judge_model_type: str = "generation"
     # No49 (arch §13.4): 900 = the back-off/slot pause ceiling; was 30.
@@ -1078,6 +1123,42 @@ class Settings(BaseSettings):
                         f"{prefix}_context_tokens ({context_tokens}) — "
                         "авто-бюджет всегда упирался бы в минимум"
                     )
+
+        # --- the budget knobs of the operations (release 3.10.0, LSBN-E-2, P-01) ---
+        # `<OP>_BUDGET_MODE` - `unlimited` | `capped`; `<OP>_MAX_ROUNDS` - 1..10;
+        # `<OP>_WATCHDOG_SEC` - >= 0. Unset (None) - the code default of the chain
+        # (the mode `unlimited`, three rounds, no base of the soft deadline).
+        for prefix in (
+            "summarize",
+            "title",
+            "merge",
+            "split",
+            "classify",
+            "describe",
+            "judge",
+            "structure_judge",
+        ):
+            budget_mode = getattr(self, f"{prefix}_budget_mode", None)
+            if (
+                budget_mode is not None
+                and budget_mode.strip()
+                and budget_mode.strip().lower() not in ("unlimited", "capped")
+            ):
+                errors.append(
+                    f"  - {prefix}_budget_mode: должно быть 'unlimited' или "
+                    f"'capped', получено {budget_mode}"
+                )
+            max_rounds = getattr(self, f"{prefix}_max_rounds", None)
+            if max_rounds is not None and not 1 <= max_rounds <= 10:
+                errors.append(
+                    f"  - {prefix}_max_rounds: должно быть в диапазоне 1..10, "
+                    f"получено {max_rounds}"
+                )
+            watchdog_sec = getattr(self, f"{prefix}_watchdog_sec", None)
+            if watchdog_sec is not None and watchdog_sec < 0:
+                errors.append(
+                    f"  - {prefix}_watchdog_sec: минимум 0, получено {watchdog_sec}"
+                )
 
         # --- per-operation thresholds (release 3.9.0, LSBN-S-5) ---
         # The per-operation override follows the global rules: the pause of an
