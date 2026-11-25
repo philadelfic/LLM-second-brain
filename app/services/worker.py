@@ -369,6 +369,11 @@ SLOT_MIGRATION_REVERSE: dict[str, str] = {
 # The journal event of the migration (`slot_migrated`).
 SLOT_MIGRATION_EVENT = "slot_migrated"
 
+# The journal event of a FAILED migration at the start (`slot_migration_failed`).
+# The failure must be distinguishable from the success BY THE NAME of the event
+# (the style of the worker's journal: `promotion_failed`, `classify_crashed`).
+SLOT_MIGRATION_FAILED_EVENT = "slot_migration_failed"
+
 # The meta key of the forward run: the ids of the rows it moved — the reverse
 # restores exactly them ("only the rows that were moved forward", the design,
 # B5). The meta table is the project's stamp table (the embedding meta, the
@@ -721,6 +726,41 @@ def migrate_slots(settings: Settings, reverse: bool = False) -> dict:
             },
         )
     return counters
+
+
+def migrate_slots_at_startup(settings: Settings) -> dict:
+    """The migration of `worker_jobs.slot` at the start of the contour.
+
+            LSBN-S-21 (3.10.0, S-19d9): the canon (3.3.3-Сервисы:64; 4.4:28;
+            6.5:31) describes the migration as automatic: it runs at the start
+            of the contour, in a transaction, idempotently; the event
+            `slot_migrated` and the stamp `slot_migration_forward` go into the
+            journal. The counters of `migrate_slots` are returned.
+
+            A failure is NOT fatal: the reader of the queue covers both forms
+            (the work is not lost) - the start continues with a WARN.
+    """
+    try:
+        return migrate_slots(settings)
+    except Exception as exc:  # noqa: BLE001 - the start must survive it
+        logging.getLogger("app").warning(
+            "worker_jobs.slot: the migration at the start failed",
+            extra={
+                "event": SLOT_MIGRATION_FAILED_EVENT,
+                "job": "migration",
+                "direction": "forward",
+                "reason": "error",
+                "error": str(exc),
+            },
+        )
+        return {
+            "direction": "forward",
+            "skipped": 0,
+            "reason": "error",
+            "migrated": 0,
+            "attention": 0,
+            "unknown": 0,
+        }
 
 
 def _call_meta_fields(meta: ChatMeta) -> dict[str, object]:
@@ -1405,6 +1445,13 @@ class BackgroundWorker:
                     independent: the interval and draining are separate (a `BackoffState`
                     per job).
         """
+        # LSBN-S-21 (3.10.0, S-19d9): the migration of `worker_jobs.slot`
+        # runs at the start of the contour (the canon 3.3.3-Сервисы:64):
+        # the legacy rows of the live base (`summary`/`nodes`) become the
+        # operation names. Idempotent - the second start changes nothing
+        # and writes no second journal record. A failure is not fatal: the
+        # reader of the queue covers both forms (the work is not lost).
+        await asyncio.to_thread(migrate_slots_at_startup, self._settings)
         specs = build_job_specs(self, self._settings)
         await asyncio.gather(
             *(
