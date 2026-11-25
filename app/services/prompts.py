@@ -34,7 +34,7 @@
 
     The contract guard: the final `judge_system` (built-in or from a file) MUST
     contain the "DUPLICATE" and "NOT DUPLICATE" markers - the dedup verdicts are
-    parsed by them (app/services/judge.py::_verdict), and a file without the
+    parsed by them (app/services/validators.py::validate_judge), and a file without the
     markers would silently kill dedup with parser failures. A violation - a fatal
     `ConfigError` at registry construction (the service start aborts with a
     readable message).
@@ -870,7 +870,7 @@ class PromptRegistry:
     def _validate_judge_markers(self) -> None:
         """The final judge_system must contain the "DUPLICATE" and "NOT DUPLICATE" markers.
 
-                    The dedup verdicts are parsed by these markers (judge._verdict: first
+                    The dedup verdicts are parsed by these markers (validators.validate_judge: first
                     "NOT DUPLICATE", then "DUPLICATE"). A prompt without the markers would
                     give the parser no verdict at all - dedup would silently stall on
                     refusals. Fatal.
@@ -893,7 +893,7 @@ class PromptRegistry:
                 "judge_system prompt is missing verdict marker(s): "
                 + " and ".join(missing)
                 + f" (source: {origin}). Dedup verdicts are parsed by these "
-                "markers (judge._verdict); without them dedup would silently "
+                "markers (validators.validate_judge); without them dedup would silently "
                 "stall on parser failures. Restore both markers — DUPLICATE "
                 "and NOT DUPLICATE — in the text. To re-seed from the built-in "
                 "default, delete the file and restart; or edit it to add both "

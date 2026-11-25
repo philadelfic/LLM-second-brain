@@ -3,7 +3,8 @@
     One place where each of the eight generative operations CHECKS and PARSES
     the model's answer in a single call (design D-1: today every service fuses
     the check with the parse - `classifier._parse` (the retired `promotion._parse` moved here),
-    `judge._verdict`, `summary._incomplete_reason` (for the last one the parts
+    the judge marker parser (`validate_judge`), `summary._incomplete_reason`
+    (for the last one the parts
     formulas now come from `parts_contract`, P-10); splitting the two roles
     apart would let them drift, so one callable answers both questions and
     `validate()` is a thin wrapper over it).
@@ -556,9 +557,8 @@ def validate_structure_judge(answer: str, ctx: ValidationContext) -> Verdict:
 def validate_judge(answer: str, ctx: ValidationContext) -> Verdict:
     """The dedup judge validator (spec 6.2): exactly one marker of the prompt
             set (OQ-7 - `prompts.JUDGE_MARKERS`, no literals here), no text
-            outside the marker. The counting follows the live parser's rule
-            (`judge._verdict`): the longest marker first, the shorter outside
-            its occurrences. The value - the verdict boolean.
+            outside the marker. The counting: the longest marker first, the shorter
+            outside its occurrences. The value - the verdict boolean.
     """
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
