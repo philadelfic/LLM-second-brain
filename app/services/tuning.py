@@ -1,24 +1,24 @@
-"""Механизм тюнинга ручек LSB (решение О. 13.11.2026, трекер LSBN-F-37).
+"""The tuning mechanism of the LSB handles (the author's decision 13.11.2026, the tracker LSBN-F-37).
 
-    Настройка ручки — это механизм, а не разовое знание человека: любой
-    потребитель LSB (MCP-харнесс, будущий фронт) читает значение ВМЕСТЕ с
-    рецептом тюнинга — что меняет, чем мерить, ориентиры, как откатиться.
-    Когда меняется модель или данные, калибровку делает модель-потребитель
-    по рецепту, а не по памяти о прошлых замерах.
+    The tuning of a handle is a mechanism, and not a one-time knowledge of a person: any
+    consumer of LSB (the MCP harness, the future front) reads the value TOGETHER with
+    the tuning recipe — what it changes, how to measure it, the reference points, how to roll back.
+    When the model or the data changes, the calibration is done by the model-consumer
+    by the recipe, and not by the memory of the past measurements.
 
-    Где живёт подсказка: НЕ в инжекшене памяти и НЕ заметкой, а в подсказке
-    самой ручки — MCP-инструменты `tuning_list`/`tuning_get` и REST
-    `GET /tuning`, `GET /tuning/{key}`. Для фронта это источник tooltip у
-    каждой ручки: отдельного справочника нет.
+    Where the hint lives: NOT in the memory injection and NOT in a note, but in the hint
+    of the handle itself — the MCP tools `tuning_list`/`tuning_get` and the REST
+    `GET /tuning`, `GET /tuning/{key}`. For the front it is the source of the tooltip of
+    each handle: there is no separate reference book.
 
-    Правило пополнения: новая ручка — новая запись `Tunable` с рецептом
-    (`hint`), местами наблюдения эффекта (`metrics`) и калибровкой
-    (`calibrated`: модель, дата, объём выборки, числа). Пустой рецепт —
-    запись не готова.
+    The rule of the replenishment: a new handle — a new `Tunable` record with a recipe
+    (`hint`), the places of the observation of the effect (`metrics`) and a calibration
+    (`calibrated`: the model, the date, the size of the sample, the numbers). An empty recipe —
+    the record is not ready.
 
-    Модуль ничего не пишет и моделей не зовёт: он только читает `Settings`
-    (`current_value` — через `getattr`), поэтому годится и для MCP, и для
-    REST, и для фронта.
+    The module writes nothing and calls no models: it only reads the `Settings`
+    (`current_value` — via `getattr`), therefore it is good for the MCP, and for
+    the REST, and for the front.
 """
 
 from __future__ import annotations
@@ -31,18 +31,18 @@ from app.config import Settings
 
 @dataclass(frozen=True)
 class Tunable:
-    """Одна настраиваемая ручка: значение, место в слоте и рецепт тюнинга.
+    """One tunable handle: the value, the place in the slot and the tuning recipe.
 
-            `key` — имя поля `Settings` (оно же ключ карточки и ключ REST/MCP);
-            `env` — переменная окружения, которой ручка задаётся; `slot` —
-            слот/подсистема, к которой ручка относится; `title` — короткое имя
-            для человека; `unit` — единица измерения значения; `affects` — что
-            меняется при повороте ручки; `safe` — можно ли крутить на живой
-            системе без перекалибровки (значение читается при старте: правка
-            env + перезапуск; false — смена требует перекалибровки и приёмки);
-            `metrics` — где видно эффект (`/health`, события журнала); `hint` —
-            рецепт (что меняет, как померить, ориентиры, как откатиться);
-            `calibrated` — на чём откалибровано (модель, дата, выборка, числа).
+            `key` — the name of the `Settings` field (it is also the key of the card and the REST/MCP key);
+            `env` — the environment variable that sets the handle; `slot` —
+            the slot/the subsystem the handle belongs to; `title` — a short name
+            for a person; `unit` — the unit of measurement of the value; `affects` — what
+            changes when the handle is turned; `safe` — whether it can be turned on a live
+            system without a recalibration (the value is read at the start: an edit
+            of the env + a restart; false — a change requires a recalibration and an acceptance);
+            `metrics` — where the effect is visible (`/health`, the events of the journal); `hint` —
+            the recipe (what it changes, how to measure it, the reference points, how to roll back);
+            `calibrated` — on what it is calibrated (the model, the date, the sample, the numbers).
     """
 
     key: str
@@ -57,9 +57,9 @@ class Tunable:
     calibrated: str
 
 
-# Реестр ручек: порядок объявления = порядок в каталоге (`tuning_list`,
-# `GET /tuning`). Записи живут здесь, а не в документации: подсказка обязана
-# приехать вместе со значением, иначе она разъезжается с кодом.
+# The registry of the handles: the order of the declaration = the order in the catalog (`tuning_list`,
+# `GET /tuning`). The records live here, and not in the documentation: the hint must
+# arrive together with the value, otherwise it diverges from the code.
 TUNABLES: tuple[Tunable, ...] = (
     Tunable(
         key="decision_threshold",
@@ -255,12 +255,12 @@ TUNABLES: tuple[Tunable, ...] = (
 
 
 def all_tunables() -> tuple[Tunable, ...]:
-    """Весь реестр ручек — в порядке объявления."""
+    """The whole registry of the handles — in the order of the declaration."""
     return TUNABLES
 
 
 def tunable(key: str) -> Tunable | None:
-    """Запись реестра по ключу; неизвестный ключ — None (не исключение)."""
+    """The record of the registry by the key; an unknown key — None (not an exception)."""
     for item in TUNABLES:
         if item.key == key:
             return item
@@ -268,10 +268,10 @@ def tunable(key: str) -> Tunable | None:
 
 
 def current_value(settings: Settings, key: str) -> Any | None:
-    """Текущее значение ручки из настроек (`getattr`); неизвестный ключ — None.
+    """The current value of the handle from the settings (`getattr`); an unknown key — None.
 
-            Значение читается из `Settings`, а не из env: источник истины один —
-            собранные настройки процесса (дефолт, env, валидация уже применены).
+            The value is read from the `Settings`, and not from the env: the source of truth is one —
+            the assembled settings of the process (the default, the env, the validation are already applied).
     """
     if tunable(key) is None:
         return None
@@ -279,11 +279,11 @@ def current_value(settings: Settings, key: str) -> Any | None:
 
 
 def describe(settings: Settings, key: str) -> dict | None:
-    """Карточка ручки: данные реестра + текущее значение; неизвестный ключ — None.
+    """The card of the handle: the data of the registry + the current value; an unknown key — None.
 
-            Форма карточки — один контракт для MCP `tuning_get` и REST
-            `GET /tuning/{key}`: ключ, env, слот, имя, единица, текущее значение,
-            эффект, безопасность, места наблюдения, рецепт и калибровка.
+            The form of the card — one contract for the MCP `tuning_get` and the REST
+            `GET /tuning/{key}`: the key, the env, the slot, the name, the unit, the current value,
+            the effect, the safety, the places of observation, the recipe and the calibration.
     """
     item = tunable(key)
     if item is None:
@@ -304,7 +304,7 @@ def describe(settings: Settings, key: str) -> dict | None:
 
 
 def catalog(settings: Settings) -> list[dict]:
-    """Каталог ручек: карточки всех записей реестра (`tuning_list`, `GET /tuning`)."""
+    """The catalog of the handles: the cards of all the records of the registry (`tuning_list`, `GET /tuning`)."""
     cards: list[dict] = []
     for item in TUNABLES:
         card = describe(settings, item.key)

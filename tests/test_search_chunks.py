@@ -1,10 +1,10 @@
-"""SearchService и чанки (Фаза 7, шаг 4): агрегация, fallback, snippet.
+"""SearchService and the chunks (Phase 7, step 4): the aggregation, the fallback, the snippet.
 
-Проверяются (brief §6): KNN по чанкам с агрегацией до заметок (лучший чанк
-задаёт cosine и snippet), fallback на вектор полного текста для заметок без
-готовых чанков, единственность заметки в выдаче (мелкая с reuse не
-дублируется), фильтрация trash, порог сравнивается с cosine ЛУЧШЕГО чанка.
-FTS-сторона — test_search_service, RRF-механика — test_search_hybrid.
+The checked ones (the brief §6): the KNN over the chunks with the aggregation up to the notes (the best chunk
+sets the cosine and the snippet), the fallback to the vector of the full text for the notes without
+the ready chunks, the uniqueness of a note in the output (a small one with a reuse is not
+duplicated), the filtering of the trash, the threshold is compared with the cosine of the BEST chunk.
+The FTS side — test_search_service, the RRF mechanics — test_search_hybrid.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ _SOURCE_TOKENS: list[int] | None = None
 
 
 def _source_tokens() -> list[int]:
-    """Кэш токенов фикстуры (tiktoken-токенизация — не на каждый тест)."""
+    """The token cache of the fixture (the tiktoken tokenization — not for every test)."""
     global _SOURCE_TOKENS
     if _SOURCE_TOKENS is None:
         _SOURCE_TOKENS = encoding().encode(RU_SENTENCES * 400)
@@ -51,19 +51,19 @@ def _source_tokens() -> list[int]:
 
 
 def text_with_tokens(n_tokens: int) -> str:
-    """Текст ровно из n_tokens токенов повторённой русской фикстуры."""
+    """A text of exactly n_tokens tokens of the repeated Russian fixture."""
     return encoding().decode(_source_tokens()[:n_tokens])
 
 
 def long_note_with_fact() -> str:
-    """Многочанковая заметка (~2700 токенов) с уникальным фактом на
-    токен-позиции ~1500 — внутрь окна chunk 2 (в chunk 1/3 не попадает)."""
+    """A multi-chunk note (~2700 tokens) with a unique fact at
+    the token position ~1500 — inside the window of the chunk 2 (it does not get into the chunk 1/3)."""
     return text_with_tokens(1500) + _FACT + text_with_tokens(1200)
 
 
 @pytest.fixture(autouse=True)
 def _prod_limits(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """MAX_NOTE_CHARS=20000 (потолок диапазона) — многочанковые заметки в тестах."""
+    """MAX_NOTE_CHARS=20000 (the ceiling of the range) — the multi-chunk notes in the tests."""
     monkeypatch.setenv("MAX_NOTE_CHARS", PROD_MAX_NOTE_CHARS)
     get_settings.cache_clear()
     yield
@@ -84,7 +84,7 @@ def services() -> tuple[NoteService, SearchService, HashEmbedder]:
 
 
 def _vectorize_pending_chunks(embedder: HashEmbedder) -> int:
-    """Довекторизовать pending-чанки (как это сделает воркер, шаг 5)."""
+    """Vectorize the pending chunks (as the worker will do it, step 5)."""
     with session(get_settings()) as conn, transaction(conn):
         pending = chunks.pending_chunk_rows(conn, 10_000)
         for row in pending:
@@ -93,7 +93,7 @@ def _vectorize_pending_chunks(embedder: HashEmbedder) -> int:
 
 
 def _insert_legacy_note(text: str) -> int:
-    """Заметка эпохи до Фазы 7: notes_vec есть, строк в notes_chunks нет."""
+    """A note of the era before Phase 7: there is notes_vec, there are no rows in notes_chunks."""
     embedder = HashEmbedder(get_settings().embedding_dim)
     with session(get_settings()) as conn, transaction(conn):
         cursor = conn.execute(
@@ -109,10 +109,10 @@ class TestAggregation:
     def test_fact_in_middle_found_via_best_chunk(
         self, monkeypatch
     ) -> None:
-        """Сценарий брифа §1: запрос по факту из середины длинной заметки
-        находит её; косинус — от лучшего чанка, snippet — из него же.
-        Порог занижен (HashEmbedder на подстроке не даёт 0.35 — это зона
-        живой Ollama, шаг 7); механика агрегации — та же."""
+        """The scenario of the brief §1: a query by a fact from the middle of a long note
+        finds it; the cosine — from the best chunk, the snippet — from it as well.
+        The threshold is lowered (the HashEmbedder on a substring does not give 0.35 — it is the zone
+        of the live Ollama, step 7); the aggregation mechanics — the same."""
         monkeypatch.setenv("MAX_NOTE_CHARS", PROD_MAX_NOTE_CHARS)
         monkeypatch.setenv("SCORE_THRESHOLD", "0.0")
         get_settings.cache_clear()
@@ -140,14 +140,14 @@ class TestAggregation:
             reverse=True,
         )
         best_cosine, best_chunk_text = scored[0]
-        assert "appsrv" in best_chunk_text  # факт целиком в лучшем чанке
-        assert hit["cosine"] == pytest.approx(best_cosine, abs=1e-4)  # float32 в vec0
+        assert "appsrv" in best_chunk_text  # the fact is whole in the best chunk
+        assert hit["cosine"] == pytest.approx(best_cosine, abs=1e-4)  # the float32 in vec0
         assert hit["snippet"] == best_chunk_text[: get_settings().snippet_chars]
         assert hit["snippet"] != text[: get_settings().snippet_chars]
 
     def test_rank_by_best_chunk_cosine_dim8(self, monkeypatch) -> None:
-        """Векторный источник ранжируется по cosine лучшего чанка: A (0.6)
-        в выдаче, B (максимум 0.3 < порога) — векторного hit не имеет."""
+        """The vector source is ranked by the cosine of the best chunk: A (0.6)
+        is in the output, B (the maximum 0.3 < the threshold) has no vector hit."""
         monkeypatch.setenv("EMBEDDING_DIM", "8")
         get_settings.cache_clear()
         init_db(get_settings())
@@ -167,9 +167,9 @@ class TestFallback:
     def test_legacy_note_without_chunks_found_by_full_vector(
         self, services
     ) -> None:
-        """Заметка до Фазы 7 (нет notes_chunks) — fallback на notes_vec:
-        найдена, cosine полного текста (1.0 на тождественном запросе),
-        snippet от начала полного текста."""
+        """A note before Phase 7 (no notes_chunks) — a fallback to notes_vec:
+        it is found, the cosine of the full text (1.0 on an identical query),
+        the snippet from the beginning of the full text."""
         notes, searcher, _embedder = services
         text = "Легаси-заметка про ТаскФлоу: деплой прошёл 2026-08-29 без инцидентов"
         note_id = _insert_legacy_note(text)
@@ -181,9 +181,9 @@ class TestFallback:
     def test_pending_chunks_fall_back_to_full_vector(
         self, monkeypatch
     ) -> None:
-        """Многочанковая заметка с pending-чанками ищется по полному вектору:
-        cosine равен близости запроса к ПОЛНОМУ вектору, snippet — от начала
-        текста (не чанка). Порог занижаем, т.к. подстрока короче заметки."""
+        """A multi-chunk note with the pending chunks is searched by the full vector:
+        the cosine equals the closeness of the query to the FULL vector, the snippet — from the beginning
+        of the text (not of a chunk). We lower the threshold, because a substring is shorter than the note."""
         monkeypatch.setenv("MAX_NOTE_CHARS", PROD_MAX_NOTE_CHARS)
         monkeypatch.setenv("SCORE_THRESHOLD", "0.0")
         get_settings.cache_clear()
@@ -191,8 +191,8 @@ class TestFallback:
         embedder = HashEmbedder(get_settings().embedding_dim)
         notes, searcher = _make_services(embedder)
         text = text_with_tokens(3000)
-        note_id = notes.save(text)["id"]  # Фаза 8: чанки pending у воркера
-        # полный вектор достраивает воркер (notes-очередь) — догоняем:
+        note_id = notes.save(text)["id"]  # Phase 8: the chunks are pending at the worker
+        # the full vector is completed by the worker (the notes queue) — we catch up:
         assert vectorize_notes(get_settings(), embedder) == 1
         with session(get_settings()) as conn:
             assert chunks.count_pending(conn) == len(
@@ -201,20 +201,20 @@ class TestFallback:
         query = "Полнотекстовый поиск держит русские словоформы"
         results = searcher.search(query)["results"]
         hit = next(r for r in results if r["id"] == note_id)
-        # векторные кандидаты: заметка без готовых чанков → cosine ПОЛНОГО вектора
+        # the vector candidates: a note without the ready chunks → the cosine of the FULL vector
         assert hit["cosine"] == pytest.approx(
             cosine(embedder.embed(query), embedder.embed(text)), abs=1e-4
         )
         assert hit["snippet"] == text[: get_settings().snippet_chars]
 
     def test_small_note_reuse_not_duplicated(self, services) -> None:
-        """Мелкая заметка (reuse: чанк-вектор == полный) входит в выдачу
-        ОДИН раз — оба источника не дублируют её."""
+        """A small note (a reuse: the chunk vector == the full one) gets into the output
+        ONLY once — both sources do not duplicate it."""
         notes, searcher, _embedder = services
         text = "Единственная маленькая заметка про чанки"
         note_id = notes.save(text)["id"]
-        # Фаза 8: вектор появляется после догонки воркером (чанки pending →
-        # поиск идёт фоллбеком по notes_vec).
+        # Phase 8: the vector appears after the catch-up by the worker (the chunks are pending →
+        # the search goes by the fallback over notes_vec).
         assert vectorize_notes(get_settings(), _embedder) == 1
         results = searcher.search(text, top_k=5)["results"]
         assert [r["id"] for r in results].count(note_id) == 1
@@ -222,7 +222,7 @@ class TestFallback:
         assert results[0]["snippet"] == text[: get_settings().snippet_chars]
 
     def test_trash_note_chunks_filtered(self, services) -> None:
-        """Soft delete прячет заметку и из чанк-поиска (вектора живы)."""
+        """A soft delete hides the note from the chunk search as well (the vectors are alive)."""
         notes, searcher, embedder = services
         note_id = notes.save(long_note_with_fact())["id"]
         _vectorize_pending_chunks(embedder)
@@ -231,12 +231,12 @@ class TestFallback:
         assert [r["id"] for r in results] == []
 
 
-# --- хелперы размера 8 (сценарные вектора, как в test_search_hybrid) --------
+# --- the helpers of dimension 8 (the scenario vectors, as in test_search_hybrid) --------
 
 
 def _notes_with_chunk_vectors_dim8(monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
-    """Детерминированный векторный ландшафт: A — лучший чанк 0.6 по запросу E1,
-    B — максимум 0.3 (ниже порога 0.35) — векторного источника не имеет."""
+    """A deterministic vector landscape: A — the best chunk 0.6 by the query E1,
+    B — the maximum 0.3 (below the threshold 0.35) — has no vector source."""
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     monkeypatch.setenv("SCORE_THRESHOLD", "0.35")
     get_settings.cache_clear()
@@ -280,7 +280,7 @@ def _notes_with_chunk_vectors_dim8(monkeypatch: pytest.MonkeyPatch) -> tuple[int
 
 
 class ScriptedEmbedder:
-    """Сценарный эмбеддер: готовые вектора по порядку (запрос dim=8)."""
+    """A scenario embedder: the ready vectors in order (the query dim=8)."""
 
     def __init__(self, dim: int, queue: list[list[float]]) -> None:
         self.dim = dim
