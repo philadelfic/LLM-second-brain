@@ -1,13 +1,13 @@
-"""Тесты REST-зеркал области «user» (lsb-0009-03, arch lsb-0009 §3.6).
+"""Tests of the REST mirrors of the "user" area (lsb-0009-03, arch lsb-0009 §3.6).
 
-Операторская поверхность фактов о пользователе: тот же Bearer и тот же
-сервисный слой, что у MCP, но выдачи полные — без среза белыми списками.
-Коды: 201 — создание, 200 — чтение/правка/удаление, 422 — валидация формы и
-мягкие отказы сервиса (текст = дословный hint канона §3.7), 404 — факт не
-найден/удалён (soft delete). Листинга нет (зеркала однотипны MCP-ручкам).
-Дедуп работает вычислительно (FTS5 trigram + триграммное сходство), поэтому
-тесты детерминированы без кодировщика: внешние LLM в тестовом окружении
-недоступны (NFR-3) — поиск деградирует в FTS-only с `warning`.
+The operator surface of user facts: the same Bearer and the same
+service layer as MCP, but the outputs are full — without allow-list slicing.
+Codes: 201 — creation, 200 — read/edit/delete, 422 — form validation and
+soft service refusals (the text = the verbatim hint of canon §3.7), 404 — the fact is not
+found/deleted (soft delete). There is no listing (the mirrors are alike to the MCP handlers).
+Dedup works computationally (FTS5 trigram + trigram similarity), therefore
+the tests are deterministic without an encoder: external LLMs in the test environment
+are unavailable (NFR-3) — the search degrades to FTS-only with a `warning`.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from app.services.user_facts import (
 
 
 def fact(**overrides: object) -> dict:
-    """Валидный факт (как в test_user_facts_service); overrides правят поля."""
+    """A valid fact (as in test_user_facts_service); overrides change the fields."""
     payload: dict = {
         "name": "Prefers short answers",
         "body": "Answer briefly, no preamble.",
@@ -68,8 +68,8 @@ class TestUserFactsCrud:
         missing = client.get("/user-facts/999", headers=_headers(token))
         assert missing.status_code == 404
         assert missing.json()["detail"] == HINT_NOT_FOUND
-        # Листинга нет: `/user-facts` объявлен только на POST (arch §3.6),
-        # поэтому GET на этот путь ручки не находит (405/404 — не 200).
+        # No listing: `/user-facts` is declared only on POST (arch §3.6),
+        # so GET on this path finds no handler (405/404 — not 200).
         assert client.get(
             "/user-facts", headers=_headers(token)
         ).status_code in (404, 405)
@@ -97,7 +97,7 @@ class TestUserFactsCrud:
         )
         assert empty_body.status_code == 422
         assert empty_body.json()["detail"] == HINT_BODY_REQUIRED
-        # Ни один отказ не создал факт: валидация идёт до записи.
+        # None of the refusals created a fact: validation goes before the write.
         assert client.get(
             "/user-facts/search", params={"q": "answers"}, headers=_headers(token)
         ).json()["results"] == []
@@ -114,7 +114,7 @@ class TestUserFactsCrud:
         assert body_only.json() == {"id": 1, "changed": True}
         record = client.get("/user-facts/1", headers=_headers(token)).json()
         assert record["body"] == "Answer in two lines."
-        assert record["name"] == "Prefers short answers"  # «не передано» = оставить
+        assert record["name"] == "Prefers short answers"  # "not passed" = keep
         name_only = client.put(
             "/user-facts/1", json={"name": "Wants short replies"},
             headers=_headers(token),
@@ -122,7 +122,7 @@ class TestUserFactsCrud:
         assert name_only.status_code == 200
         record = client.get("/user-facts/1", headers=_headers(token)).json()
         assert record["name"] == "Wants short replies"
-        assert record["body"] == "Answer in two lines."  # тело сохранено
+        assert record["body"] == "Answer in two lines."  # the body is saved
         for field in ("name", "body"):
             null_field = client.put(
                 "/user-facts/1", json={field: None}, headers=_headers(token)
@@ -148,7 +148,7 @@ class TestUserFactsCrud:
         )
         assert big_body.status_code == 422
         assert big_body.json()["detail"] == HINT_BODY_LIMIT
-        # Отказы правку не применили: факт остался в прежнем состоянии.
+        # The refusals did not apply the edit: the fact stayed in its previous state.
         assert client.get("/user-facts/1", headers=_headers(token)).json() == {
             "id": 1,
             "name": "Wants short replies",
@@ -175,9 +175,9 @@ class TestUserFactsCrud:
             "/user-facts/search", params={"q": "answers"}, headers=_headers(token)
         ).json()["results"] == []
         again = client.delete("/user-facts/1", headers=_headers(token))
-        assert again.status_code == 404  # повторное удаление — уже не найден
+        assert again.status_code == 404  # repeated deletion — no longer found
         assert again.json()["detail"] == HINT_NOT_FOUND
-        # Soft delete: строка жива, проставлен только `deleted_at`.
+        # Soft delete: the row is alive, only `deleted_at` is set.
         with sqlite3.connect(get_settings().db_path) as conn:
             row = conn.execute(
                 "SELECT name, deleted_at FROM user_facts WHERE id = 1"
@@ -189,7 +189,7 @@ class TestUserFactsDedup:
     def test_strong_match_422_with_hint(
         self, client: TestClient, token: str
     ) -> None:
-        """Сильное совпадение → 422 с дословным hint'ом, записи нет (как в MCP)."""
+        """A strong match → 422 with the verbatim hint, no record (as in MCP)."""
         _create(client, token)
         duplicate = client.post(
             "/user-facts", json=fact(), headers=_headers(token)
@@ -205,7 +205,7 @@ class TestUserFactsDedup:
     def test_middle_zone_201_with_related(
         self, client: TestClient, token: str
     ) -> None:
-        """Средняя зона (0.55..0.85) → 201 + справочный список похожих."""
+        """The middle zone (0.55..0.85) → 201 + an informational list of similar ones."""
         _create(client, token)
         response = client.post(
             "/user-facts",
@@ -216,7 +216,7 @@ class TestUserFactsDedup:
         answer = response.json()
         assert answer["id"] == 2 and answer["stored"] is True
         assert answer["related"] == [{"id": 1, "name": "Prefers short answers"}]
-        # Оба канонических текста в hint'е: постоянный + средней зоны.
+        # Both canonical texts in the hint: the permanent + the middle zone ones.
         assert HINT_ATOMIC in answer["hint"]
         assert "possibly related facts: 1 — Prefers short answers" in answer["hint"]
 
@@ -226,7 +226,7 @@ class TestUserFactsSearch:
         self, client: TestClient, token: str
     ) -> None:
         _create(client, token)
-        # Заметка и навык с тем же словом: поиск области их не отдаёт.
+        # A note and a skill with the same word: the area search does not return them.
         created_note = client.post(
             "/notes",
             json={"text": "Deploy routine for the staging host.",
@@ -254,7 +254,7 @@ class TestUserFactsSearch:
         ).json()
         (hit,) = found["results"]
         assert hit["id"] == 1 and hit["name"] == "Prefers short answers"
-        # Полное тело поиск не отдаёт (только excerpt), warning виден (NFR-3).
+        # The full body is not returned by the search (only an excerpt), the warning is visible (NFR-3).
         assert set(hit) == {"id", "name", "excerpt"}
         assert found["warning"]
         assert client.get(
@@ -268,7 +268,7 @@ class TestUserFactsSearch:
 
 class TestUserFactsAuth:
     def test_bearer_required(self, client: TestClient) -> None:
-        """Bearer на всё, кроме /health (NFR-2)."""
+        """Bearer for everything except /health (NFR-2)."""
         calls = [
             client.post("/user-facts", json=fact()),
             client.get("/user-facts/search", params={"q": "answers"}),

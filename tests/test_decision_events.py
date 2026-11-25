@@ -98,8 +98,8 @@ def test_decision_answer_probabilities_logged(monkeypatch, caplog) -> None:
     assert answer["kind"] == "noul"
     assert answer["label"] == "true"
     assert answer["probability"] == pytest.approx(0.95)
-    # LSBN-F-37 (ревью): одного `threshold` на всё событие нет — фактически
-    # применённый порог и его шкала пишутся на каждый ответ.
+    # LSBN-F-37 (review): there is no single `threshold` for the whole event — in fact
+    # the applied threshold and its scale are written on every answer.
     assert not hasattr(judge_event, "threshold")
     assert answer["applied_threshold"] == pytest.approx(0.5)
     assert answer["applied_scale"] == "probability"
@@ -110,7 +110,7 @@ def test_decision_answer_probabilities_logged(monkeypatch, caplog) -> None:
     assert classify_event.questions == [CLASSIFY_QUESTION]
     assert classify_event.answers[CLASSIFY_QUESTION]["label"] == "work/sbos2020"
     assert classify_event.answers[CLASSIFY_QUESTION]["probability"] == pytest.approx(0.9)
-    # Метки без confidence: сравнение по голой probability и DECISION_THRESHOLD.
+    # Labels without confidence: comparison by bare probability and DECISION_THRESHOLD.
     classify_answer = classify_event.answers[CLASSIFY_QUESTION]
     assert classify_answer["applied_scale"] == "probability"
     assert classify_answer["applied_threshold"] == pytest.approx(0.5)
@@ -157,7 +157,7 @@ def test_decision_check_fields(monkeypatch, caplog) -> None:
 def test_decision_answer_fields(monkeypatch, caplog) -> None:
     """`decision_answer`: operation/applied_threshold/applied_scale/duration_ms/answers.
 
-    LSBN-F-37 (ревью): порог и шкала — на каждый ответ; вероятности — только в журнале.
+    LSBN-F-37 (review): the threshold and the scale — per answer; probabilities — only in the log.
     """
     settings = decision_settings(monkeypatch)
     with caplog.at_level(logging.INFO, logger="app"):
@@ -173,7 +173,7 @@ def test_decision_answer_fields(monkeypatch, caplog) -> None:
 
 
 def test_decision_answer_applied_confidence_scale(monkeypatch, caplog) -> None:
-    """choice по confidence: applied_scale=confidence и порог choice (LSBN-F-37)."""
+    """choice by confidence: applied_scale=confidence and the choice threshold (LSBN-F-37)."""
     settings = decision_settings(monkeypatch)
     classifier, decider, decision, generative = make_classifier(
         settings,
