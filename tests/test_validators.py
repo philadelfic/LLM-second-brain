@@ -201,7 +201,7 @@ def test_structure_judge_merge_with_path_passes():
 
 def test_structure_judge_merge_path_markdown_cleaned():
     # Review I-2: the path token is cleaned of markdown markup the way the
-    # live parser (`promotion._parse`) does - the clean path goes into the
+    # former live parser (`promotion._parse`) did - the clean path goes into the
     # value, the verdict is not lost to a repair round.
     for answer in ("MERGE **work/projects**", "MERGE `work/projects`"):
         verdict = validate_answer(answer, _marker_ctx("structure_judge"))
@@ -351,7 +351,7 @@ def test_describe_list_is_format_violation():
 
 def test_describe_answer_without_sentences_is_violation():
     # Review I-1: an answer with no sentences ("...", "!!!", ". . .") is a
-    # violation - the live `_trim` (promotion.py) raises on the same answers
+    # violation - the former `_trim` (promotion.py) raised on the same answers
     # ("описание без предложений").
     for answer in ("...", "!!!", ". . ."):
         violations = validate(answer, _describe_ctx())

@@ -2,7 +2,7 @@
 
     One place where each of the eight generative operations CHECKS and PARSES
     the model's answer in a single call (design D-1: today every service fuses
-    the check with the parse - `classifier._parse`, `promotion._parse`,
+    the check with the parse - `classifier._parse` (the retired `promotion._parse` moved here),
     `judge._verdict`, `summary._incomplete_reason` (for the last one the parts
     formulas now come from `parts_contract`, P-10); splitting the two roles
     apart would let them drift, so one callable answers both questions and
@@ -491,7 +491,7 @@ _STRUCTURE_COMMANDS = ("CREATE", "REJECT", "MERGE")
 #: The token-edge punctuation ignored when a command is recognized.
 _TOKEN_PUNCT = ".,;:!?"
 #: The markdown markup characters dropped from a MERGE path token - the same
-#: cleanup the live parser applies (`promotion._parse` searches the slug path
+#: cleanup the former live parser applied (`promotion._parse` searched the slug path
 #: in the answer with the markup characters removed; review I-2).
 _PATH_MARKUP = str.maketrans("", "", "*`~_")
 
@@ -503,7 +503,7 @@ def _clean_token(token: str) -> str:
 def validate_structure_judge(answer: str, ctx: ValidationContext) -> Verdict:
     """The structure judge validator (spec 6.2): exactly ONE command - CREATE,
             REJECT or MERGE with a non-empty path. The case does not matter;
-            the path token is cleaned of markdown markup (the `promotion._parse`
+            the path token is cleaned of markdown markup (the former `promotion._parse`
             cleanup, review I-2 - the clean path goes into the value). The path
             membership in the known nodes is NOT checked in 3.10.0 (the rules
             have none). The value - (command, path).
@@ -686,14 +686,14 @@ def validate_classify(answer: str, ctx: ValidationContext) -> Verdict:
     return Verdict(tuple(violations), value, normalized)
 
 
-#: The sentence split - the same measure as `promotion._trim`.
+#: The sentence split - the same measure as the former `promotion._trim`.
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s|$)")
 #: A list marker or a heading at a line start (the describe format check).
 _LIST_OR_HEADING_RE = re.compile(r"^\s*(?:[-+*]\s+|[#>])")
 
 
 def _sentence_count(text: str) -> int:
-    """The sentence count - the same measure as `promotion._trim`: the
+    """The sentence count - the same measure as the former `promotion._trim`: the
             whitespace collapsed, the split on the sentence-ending punctuation,
             the empty pieces dropped."""
     collapsed = " ".join(text.split())
@@ -708,10 +708,10 @@ def _describe_format_count(text: str) -> int:
 
 
 def validate_describe(answer: str, ctx: ValidationContext) -> Verdict:
-    """The describe validator (spec 6.2): 1-2 sentences (the `_trim`
+    """The describe validator (spec 6.2): 1-2 sentences (the former `promotion._trim`
             measure), no lists or headings; no length limit. An answer with
             no sentences at all ("...", "!!!", ". . .") is an `empty`
-            violation - the same behavior as the live `promotion._trim`
+            violation - the same behavior as the former `promotion._trim`
             (review I-1). The value - the normalized text (the silent sentence
             trim is gone with 3.10.0).
     """
