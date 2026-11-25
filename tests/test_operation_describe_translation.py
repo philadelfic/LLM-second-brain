@@ -120,7 +120,7 @@ def _settings(
     # The decision slot has its own env (the reserve slot — the F-12 mechanics).
     monkeypatch.setenv("DECISION_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("DECISION_MODEL", "decision-test")
-    # LSBN-S-21: режим один — флага `SLOT_MODEL` в конфигурации нет.
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
     monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()

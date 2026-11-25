@@ -84,7 +84,7 @@ def test_summary_job_does_not_write_versions(settings: Settings) -> None:
         classifier=None,
     )
     specs = {spec.name: spec for spec in build_job_specs(worker, settings)}
-    # LSBN-S-21: в единственном режиме цикл выжимки нарезан — у джобы
-    # выжимки своё имя (`summarize`).
+    # LSBN-S-21: in the single mode the summary cycle is cut out — the summary
+    # job has its own name (`summarize`).
     assert asyncio.run(specs["summarize"].process()) >= 1
     assert len(_versions(note_id)) == 1

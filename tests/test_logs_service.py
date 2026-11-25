@@ -1,11 +1,11 @@
-"""Тесты сервиса области «Логи ассистента» (LSBN-F-10, f10-02).
+"""The tests of the service of the «Assistant logs» area (LSBN-F-10, f10-02).
 
-Arch assistant-logs §6.1/§7.3/§5.4/§11: форма записи проверяется ДО БД, каждый
-отказ — дословный hint (тексты сверяем литералами канона); запись атомарна
-(INSERT + baseline-версия в одной транзакции), правка версионируется тем же
-слоем истории (№41), удаление мягкое и тоже оставляет событие; «не передано» в
-правке = «оставить»; `source`/`session` подставляет контекст вызова
-(`bind_origin`), а не модель; SQL области адресует только свои таблицы.
+Arch assistant-logs §6.1/§7.3/§5.4/§11: the form of a record is checked BEFORE the DB, every
+refusal — a verbatim hint (we verify the texts with the literals of the canon); the record is atomic
+(the INSERT + the baseline version in one transaction), the edit is versioned by the same
+history layer (#41), the deletion is soft and also leaves an event; «not passed» in
+an edit = «keep»; the `source`/`session` are taken from the context of the call
+(`bind_origin`), and not the model; the SQL of the area addresses only its own tables.
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ from app.storage.db import init_db, session
 
 DIM = 8
 
-# Дословные литералы канона arch §7.3 (править только в арх-доке).
+# The verbatim literals of the canon arch §7.3 (edit only in the arch doc).
 CANON_HINTS = {
     HINT_ACTION_REQUIRED: (
         "not saved: action is required — say what was done (≤500 characters)"
@@ -81,7 +81,7 @@ REASON = "замер показал вдвое большую скорость"
 
 @pytest.fixture
 def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """Схема в тестовой БД; размерность 8 — модель не участвует."""
+    """The schema in the test DB; dimension 8 — the model does not take part."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -91,12 +91,12 @@ def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Setti
 
 @pytest.fixture
 def logs(settings: Settings) -> LogsService:
-    """Сервис области без эмбеддера: путь записи его не зовёт (§13.2, поиск 03)."""
+    """The area service without an embedder: the record path does not call it (§13.2, the search 03)."""
     return LogsService(settings)
 
 
 def _rows(settings: Settings) -> list[dict]:
-    """Все строки области (включая мягко удалённые) — сырая проверка факта."""
+    """All the rows of the area (including the softly deleted) — a raw check of the fact."""
     with session(settings) as conn:
         return [
             dict(row)
@@ -105,7 +105,7 @@ def _rows(settings: Settings) -> list[dict]:
 
 
 def _versions(settings: Settings, log_id: int) -> list[dict]:
-    """Версии записи в общей истории (№41) — по возрастанию номера."""
+    """The versions of the record in the common history (#41) — by the ascending number."""
     with session(settings) as conn:
         rows = conn.execute(
             "SELECT version, event, source, changed, snapshot, delta "
@@ -117,7 +117,7 @@ def _versions(settings: Settings, log_id: int) -> list[dict]:
 
 
 def _fails(logs: LogsService, hint: str, **kwargs) -> None:
-    """Попытка записи обязана упасть дословным hint'ом канона §7.3."""
+    """An attempt of a record must fail with the verbatim hint of the canon §7.3."""
     kwargs.setdefault("action", "что-то")
     kwargs.setdefault("reason", "зачем-то")
     with pytest.raises(LogValidationError) as exc:
@@ -127,7 +127,7 @@ def _fails(logs: LogsService, hint: str, **kwargs) -> None:
 
 class TestDictionary:
     def test_entity_kinds_are_canon(self) -> None:
-        """Словарь объекта §5.4: версионные / внешние / полный набор."""
+        """The object dictionary of §5.4: the versioned / the external / the full set."""
         assert VERSIONED_ENTITY_KINDS == {
             "note",
             "skill",
@@ -145,14 +145,14 @@ class TestDictionary:
         assert ENTITY_KINDS == VERSIONED_ENTITY_KINDS | EXTERNAL_ENTITY_KINDS
 
     def test_hints_are_canon_verbatim(self) -> None:
-        """Тексты мягких отказов — дословные константы §7.3."""
+        """The texts of the soft refusals — the verbatim constants of §7.3."""
         for constant, canon in CANON_HINTS.items():
             assert constant == canon
 
 
 class TestSave:
     def test_save_baseline_version(self, settings: Settings, logs: LogsService) -> None:
-        """Запись → {created, id, version: 1}; baseline и pending-вектор."""
+        """A record → {created, id, version: 1}; the baseline and the pending vector."""
         answer = logs.save(ACTION, REASON)
         assert answer == {"created": True, "id": answer["id"], "version": 1}
         rows = _rows(settings)
@@ -163,23 +163,23 @@ class TestSave:
         assert len(versions) == 1
         assert versions[0]["version"] == 1
         assert versions[0]["event"] == "baseline"
-        # Проекция §5.4 — ровно контентные поля, без служебных (§5.4, FR-4.2).
+        # The projection of §5.4 — exactly the content fields, without the service ones (§5.4, FR-4.2).
         assert json.loads(versions[0]["snapshot"]) == (
             history.assistant_log_projection(rows[0])
         )
 
     def test_save_requires_action(self, settings: Settings, logs: LogsService) -> None:
-        """Пустой `action` → отказ канона, записи нет."""
+        """An empty `action` → a refusal of the canon, there is no record."""
         _fails(logs, HINT_ACTION_REQUIRED, action="   ")
         assert _rows(settings) == []
 
     def test_save_requires_reason(self, settings: Settings, logs: LogsService) -> None:
-        """Пустой `reason` → отказ канона, записи нет."""
+        """An empty `reason` → a refusal of the canon, there is no record."""
         _fails(logs, HINT_REASON_REQUIRED, reason="")
         assert _rows(settings) == []
 
     def test_save_limits(self, settings: Settings, logs: LogsService) -> None:
-        """Каждый текстовый лимит — свой hint; ни одна попытка не пишет."""
+        """Each text limit — its own hint; not a single attempt writes."""
         _fails(
             logs,
             HINT_ACTION_LIMIT,
@@ -209,14 +209,14 @@ class TestSave:
         assert _rows(settings) == []
 
     def test_save_entity_unknown(self, settings: Settings, logs: LogsService) -> None:
-        """Тип объекта вне словаря §5.4 → мягкий отказ с перечислением."""
+        """An object type outside the dictionary of §5.4 → a soft refusal with the enumeration."""
         _fails(logs, HINT_ENTITY_UNKNOWN.format(given="widget"), entity="widget")
         assert _rows(settings) == []
 
     def test_save_versioned_needs_id(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """Версионная сущность без `entity_id` → отказ канона §7.3 п.3."""
+        """A versioned entity without `entity_id` → a refusal of the canon §7.3 p.3."""
         _fails(
             logs,
             HINT_ENTITY_ID_REQUIRED.format(given="note"),
@@ -227,14 +227,14 @@ class TestSave:
     def test_save_version_needs_id(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """`entity_version` без `entity_id` → отказ канона §7.3 п.3."""
+        """`entity_version` without `entity_id` → a refusal of the canon §7.3 p.3."""
         _fails(logs, HINT_ENTITY_VERSION_NEEDS_ID, entity_version=3)
         assert _rows(settings) == []
 
     def test_save_external_needs_ref(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """Неверсионный объект без текстовой ссылки — отказ; со ссылкой — запись."""
+        """A non-versioned object without a text link — a refusal; with a link — a record."""
         _fails(
             logs,
             HINT_ENTITY_REF_REQUIRED.format(given="commit"),
@@ -251,7 +251,7 @@ class TestSave:
     def test_save_versioned_with_id_and_version(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """Версионный объект с id и версией сохраняется как есть (§7.3 п.3)."""
+        """A versioned object with an id and a version is kept as is (§7.3 p.3)."""
         answer = logs.save(
             ACTION, REASON, entity="note", entity_id=41, entity_version=3
         )
@@ -266,12 +266,12 @@ class TestSave:
     def test_save_defaults_from_origin(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """`source`/`session` — из `bind_origin`, если не переданы (§7.1)."""
+        """`source`/`session` — from `bind_origin`, if they are not passed (§7.1)."""
         with history.bind_origin("mcp", session="s-1"):
             logs.save(ACTION, REASON)
         row = _rows(settings)[0]
         assert (row["source"], row["session"]) == ("mcp", "s-1")
-        # Явные значения вызывающего сильнее контекста вызова.
+        # The explicit values of the caller are stronger than the context of the call.
         with history.bind_origin("mcp", session="s-1"):
             logs.save(ACTION, REASON, source="job:areas-queue", session="j-2")
         row = _rows(settings)[1]
@@ -280,7 +280,7 @@ class TestSave:
     def test_save_source_unknown(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """Источник не из словаря §5.1 и без префикса `job:` — мягкий отказ."""
+        """A source outside the dictionary of §5.1 and without the `job:` prefix — a soft refusal."""
         _fails(
             logs,
             HINT_SOURCE_UNKNOWN.format(given="telepathy"),
@@ -289,7 +289,7 @@ class TestSave:
         assert _rows(settings) == []
 
     def test_save_notifies_areas(self, settings: Settings, logs: LogsService) -> None:
-        """Успешная запись будит петлю `areas` ровно один раз; отказ — не будит."""
+        """A successful record wakes the `areas` loop exactly once; a refusal — does not wake it."""
         calls: list[int] = []
         logs.set_areas_notifier(lambda: calls.append(1))
         logs.save(ACTION, REASON)
@@ -301,7 +301,7 @@ class TestSave:
 
 class TestRead:
     def test_get_full_record(self, settings: Settings, logs: LogsService) -> None:
-        """`get` — полная запись §7.1, тело не режется (тела режет 03)."""
+        """`get` — the full record of §7.1, the body is not cut (the bodies are cut by 03)."""
         log_id = logs.save(
             ACTION,
             REASON,
@@ -322,7 +322,7 @@ class TestRead:
         assert "hint" not in record
 
     def test_get_not_found_hint(self, settings: Settings, logs: LogsService) -> None:
-        """Нет записи → мягкий ответ `{id, hint}` канона §7.3."""
+        """There is no record → a soft answer `{id, hint}` of the canon §7.3."""
         assert logs.get(404) == {"id": 404, "hint": HINT_NOT_FOUND}
         log_id = logs.save(ACTION, REASON)
         logs.delete(log_id["id"])
@@ -334,7 +334,7 @@ class TestRead:
 
 class TestUpdate:
     def test_update_partial_keeps(self, settings: Settings, logs: LogsService) -> None:
-        """Передано одно поле — остальные не тронуты (сентинелы)."""
+        """One field is passed — the rest are untouched (the sentinels)."""
         log_id = logs.save(ACTION, REASON, entity="note", entity_id=41)
         answer = logs.update(log_id["id"], outcome="вектор догнан")
         assert answer == {"id": log_id["id"], "updated": True}
@@ -347,7 +347,7 @@ class TestUpdate:
     def test_update_creates_version(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """Фактическая правка → версия-дельта + `vector_status='pending'`."""
+        """An actual edit → a delta version + `vector_status='pending'`."""
         log_id = logs.save(ACTION, REASON)
         assert logs.update(log_id["id"], reason="передумал") == {
             "id": log_id["id"],
@@ -363,7 +363,7 @@ class TestUpdate:
         assert json.loads(versions[1]["delta"]) == {"reason": "передумал"}
 
     def test_update_empty_hint(self, settings: Settings, logs: LogsService) -> None:
-        """Ни одно поле не передано → `HINT_UPDATE_EMPTY`, версий не прибавилось."""
+        """Not a single field is passed → `HINT_UPDATE_EMPTY`, the versions did not increase."""
         log_id = logs.save(ACTION, REASON)
         before = _versions(settings, log_id["id"])
         assert logs.update(log_id["id"]) == {
@@ -374,7 +374,7 @@ class TestUpdate:
         assert _versions(settings, log_id["id"]) == before
 
     def test_update_not_found(self, settings: Settings, logs: LogsService) -> None:
-        """Правка удалённой/несуществующей записи → `HINT_NOT_FOUND`."""
+        """An edit of a deleted/nonexistent record → `HINT_NOT_FOUND`."""
         log_id = logs.save(ACTION, REASON)
         logs.delete(log_id["id"])
         assert logs.update(log_id["id"], outcome="поздно") == {
@@ -391,7 +391,7 @@ class TestUpdate:
     def test_update_validates_entity_links(
         self, settings: Settings, logs: LogsService
     ) -> None:
-        """Связки объекта проверяются и на правке (§7.3 п.3)."""
+        """The couplings of the object are checked also on an edit (§7.3 p.3)."""
         log_id = logs.save(ACTION, REASON)
         with pytest.raises(LogValidationError) as exc:
             logs.update(log_id["id"], entity="note")
@@ -405,7 +405,7 @@ class TestUpdate:
 
 class TestDelete:
     def test_delete_soft_and_event(self, settings: Settings, logs: LogsService) -> None:
-        """Удаление мягкое + событие истории; повторное — мягкий ответ."""
+        """A soft deletion + an event of the history; a repeated one — a soft answer."""
         log_id = logs.save(ACTION, REASON)
         assert logs.delete(log_id["id"]) == {"id": log_id["id"], "deleted": True}
         row = _rows(settings)[0]
@@ -422,13 +422,13 @@ class TestDelete:
             "deleted": False,
             "hint": HINT_NOT_FOUND,
         }
-        # Строка жива: данные области не теряются (§11, FR-4.3).
+        # The row is alive: the data of the area is not lost (§11, FR-4.3).
         assert len(_rows(settings)) == 1
 
 
 class TestIsolation:
     def test_logs_sql_isolation(self) -> None:
-        """SQL сервиса адресует только таблицы области (§13.2/§13.4)."""
+        """The SQL of the service addresses only the tables of the area (§13.2/§13.4)."""
         source = Path("app/services/logs.py").read_text(encoding="utf-8")
         tables = set(
             re.findall(r"(?:FROM|INTO|UPDATE|JOIN)\s+([a-z_][a-z0-9_]*)", source)

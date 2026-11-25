@@ -309,7 +309,7 @@ def test_the_malformed_operation_address_is_fatal(monkeypatch) -> None:
 
 
 def test_the_judge_values_are_required(monkeypatch) -> None:
-    """`JUDGE_MODEL` / `JUDGE_BASE_URL` обязательны в каждом контуре.
+    """`JUDGE_MODEL` / `JUDGE_BASE_URL` are mandatory in every contour.
 
     `JUDGE_*` is the env of the operation `judge`: a contour that forgot the
     values would come up with a silently dead dedup judge.

@@ -620,7 +620,7 @@ class Settings(BaseSettings):
 
     # --- misc ---
     log_level: str = "INFO"
-    log_file: str = ""  # JSON-лог в файл (ротация); пусто — только stdout
+    log_file: str = ""  # a JSON log to a file (rotation); empty — stdout only
     log_max_bytes: int = 50_000_000
     log_backups: int = 5
     author_default: str = "unknown"
@@ -1038,12 +1038,12 @@ class Settings(BaseSettings):
         need_low("slot_prompt_reserve_tokens", self.slot_prompt_reserve_tokens, 1)
         need_low("slot_max_output_tokens", self.slot_max_output_tokens, 1)
         need_low("judge_timeout_sec", self.judge_timeout_sec, 1)
-        # Думающий судья без бюджета — фатально (живой сбой 12.11.2026): при
-        # JUDGE_CONTEXT_TOKENS=0 авто-бюджет (JUDGE_NUM_PREDICT=0) деградирует к
-        # прошлой капе операции judge — 256 токенов (slot_budget.LEGACY_OUTPUT_BUDGET).
-        # Рассуждающая модель сжигает все 256 токенов на размышление, вердикт не
-        # выходит (content пустой, done_reason=length), каждый вызов — OFF_CONTRACT.
-        # NFR-6: отказываемся стартовать с читаемым сообщением вместо тихой деградации.
+        # A thinking judge without a budget is fatal (live failure 12.11.2026): with
+        # JUDGE_CONTEXT_TOKENS=0 the auto budget (JUDGE_NUM_PREDICT=0) degrades to
+        # the previous cap of the judge operation — 256 tokens (slot_budget.LEGACY_OUTPUT_BUDGET).
+        # The reasoning model burns all 256 tokens on reasoning, the verdict does not
+        # come out (content is empty, done_reason=length), every call — OFF_CONTRACT.
+        # NFR-6: we refuse to start with a readable message instead of a silent degradation.
         if (
             self.judge_think
             and self.judge_num_predict == 0

@@ -228,8 +228,8 @@ def test_same_think_keeps_attention(tmp_path, monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     "override",
-    # LSBN-S-21: в единственном режиме слой группы вне цепочки — таймаут
-    # выжимки это env операции `summarize` (`SUMMARIZE_TIMEOUT_SEC`).
+    # LSBN-S-21: in the single mode the group layer outside the chain — the
+    # summary timeout is the env of the `summarize` operation (`SUMMARIZE_TIMEOUT_SEC`).
     [{"summarize_timeout_sec": 120}, {"judge_timeout_sec": 60}],
     ids=["summarize", "judge"],
 )

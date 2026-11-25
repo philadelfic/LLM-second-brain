@@ -1,8 +1,8 @@
-"""Общее тестовое окружение.
+"""The common test environment.
 
-Верхнеуровневый setdefault выполняется при импорте conftest — строго ДО
-импорта `app.main` (модуль создаёт приложение на уровне модуля для uvicorn
-и требует обязательных env-переменных).
+The top-level setdefault is executed at the import of conftest — strictly BEFORE
+the import of `app.main` (the module creates the application at the module level for uvicorn
+and requires the mandatory env variables).
 """
 
 from __future__ import annotations
@@ -14,18 +14,18 @@ from collections.abc import Iterator
 import pytest
 from fastapi.testclient import TestClient
 
-# Валидное окружение по умолчанию для всех тестов.
-# Loopback:1 — гарантированно закрытый порт: соединение с «Ollama» падает
-# мгновенно (ConnectError), без DNS-таймаутов. Юнит/e2e по умолчанию живут
-# в режиме «внешние LLM недоступны» (NFR-3) — это штатная деградация;
-# живая Ollama — integration-тесты с отдельным маркером (шаг 3.6),
-# успешный же путь тестируется через детерминированный HashEmbedder.
+# A valid environment by default for all the tests.
+# Loopback:1 — a surely closed port: the connection to «Ollama» fails
+# instantly (ConnectError), without the DNS timeouts. The unit/e2e live by default
+# in the mode «the external LLMs are unavailable» (NFR-3) — it is the standard degradation;
+# the live Ollama — the integration tests with a separate marker (step 3.6),
+# the successful path itself is tested via the deterministic HashEmbedder.
 TEST_ENV: dict[str, str] = {
     "EMBEDDING_BASE_URL": "http://127.0.0.1:1",
     "SUMMARY_BASE_URL": "http://127.0.0.1:1",
     "SUMMARY_MODEL": "test-summary-model",
-    # LLM-судья дедупа (Фаза 8, Этап 3.1; Фаза 11 — блок judge_*):
-    # обязательные как у суммаризатора.
+    # The LLM judge of the dedup (Phase 8, Stage 3.1; Phase 11 — the judge_* block):
+    # mandatory as for the summarizer.
     "JUDGE_BASE_URL": "http://127.0.0.1:1",
     "JUDGE_MODEL": "test-judge-model",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -54,8 +54,8 @@ TEST_ENV: dict[str, str] = {
 for _name, _value in TEST_ENV.items():
     os.environ.setdefault(_name, _value)
 
-# Импорт после выставления окружения: app.main на уровне модуля вызывает
-# create_app(), который без обязательных переменных фатален.
+# The import after the setting of the environment: app.main at the module level calls
+# create_app(), which is fatal without the mandatory variables.
 from app.config import get_settings
 from app.main import create_app
 from app.storage.db import init_db
@@ -66,22 +66,22 @@ from fakes import clear_seeded_skills
 def test_env(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[dict[str, str]]:
-    """Чистый кэш настроек, валидное окружение и БД во временной папке."""
+    """A clean settings cache, a valid environment and a DB in a temporary folder."""
     db_path = tmp_path / "notes.db"
     monkeypatch.setenv("DB_PATH", str(db_path))
-    # BACKUP_DIR — во временную папку: дефолт /data/backups тестовому процессу
-    # недоступен (root-owned /data) — backup-петля ловит PermissionError на
-    # каждый старт приложения (шум backup_failed + редкий флейк наблюдений;
-    # фаза 2, аппрув пула 7). Тесты test_backup.py переопределяют своим
-    # monkeypatch.setenv — их значение применяется позже и побеждает.
+    # BACKUP_DIR — into a temporary folder: the default /data/backups is not available to the test process
+    # (the root-owned /data) — the backup loop catches a PermissionError on
+    # every start of the application (the noise of backup_failed + a rare flake of the observations;
+    # phase 2, the approval of pool 7). The tests test_backup.py override it with their
+    # monkeypatch.setenv — their value is applied later and wins.
     backup_dir = tmp_path / "backups"
     monkeypatch.setenv("BACKUP_DIR", str(backup_dir))
     env = {**TEST_ENV, "DB_PATH": str(db_path), "BACKUP_DIR": str(backup_dir)}
     get_settings.cache_clear()
-    # LSBN-F-22 (M3): сбросить процессный union-контекст — holder переживает
-    # тесты (lifespan миграционных тестов его ставит на свою tmp-базу), а
-    # соседним тестам он чужой: search/notes/dedup ходили бы в ту базу.
-    # Импорт локально: шапка conftest выше setdefault env (E402 — канон).
+    # LSBN-F-22 (M3): reset the process-level union context — the holder survives
+    # the tests (the lifespan of the migration tests sets it to their own tmp base), and
+    # it is foreign to the neighbouring tests: the search/notes/dedup would go to that base.
+    # The import is local: the header of conftest is above the setdefault env (E402 — the canon).
     from app.services.migration import refresh_migration_context
 
     refresh_migration_context(get_settings())
@@ -91,34 +91,34 @@ def test_env(
 
 @pytest.fixture
 def client(test_env: dict[str, str]) -> Iterator[TestClient]:
-    """Клиент к приложению, собранному из тестового окружения.
+    """A client to the application assembled from the test environment.
 
-    Notifier'ы (суммаризации и векторизации) отключены: REST-тесты проверяют
-    контракты CRUD и pending-счётчики детерминированно (воркер спит на
-    back-off, а не будится сразу при save — иначе после save была бы видна
-    первая реальная попытка кодирования и `/health.embedding_ok` флейкал бы;
-    то же у `/health.summarizer_ok`).
+    The notifiers (the summarization and the vectorization) are disabled: the REST tests check
+    the CRUD contracts and the pending counters deterministically (the worker sleeps on
+    the back-off, and is not woken right away on save — otherwise after the save the first
+    real attempt of the embedding would be visible and `/health.embedding_ok` would flake;
+    the same for `/health.summarizer_ok`).
 
-    Перед стартом приложения снимаем сид skill-создателя (lsb-0007-04):
-    свежая БД несёт pending-навык «Create skills», и петля areas воркера
-    сразу делает попытку кодирования — в тестах внешние LLM недоступны, и
-    `/health.embedding_ok` стал бы False недетерминированно (гонка с первой
-    итерацией петли). Маркер сида в `skills_meta` остаётся, поэтому lifespan
-    сид не воссоздаёт; тесты заметок/узлов работают с пустым реестром
-    навыков, а сам сид проверяет tests/test_skills_announce.py.
+    Before the start of the application we remove the skill-creator seed (lsb-0007-04):
+    a fresh DB carries the pending skill «Create skills», and the areas loop of the worker
+    makes an attempt of the encoding right away — in the tests the external LLMs are unavailable, and
+    `/health.embedding_ok` would become False non-deterministically (a race with the first
+    iteration of the loop). The marker of the seed in `skills_meta` stays, therefore the lifespan
+    does not recreate the seed; the tests of the notes/nodes work with an empty registry
+    of the skills, and the seed itself is checked by tests/test_skills_announce.py.
     """
     settings = get_settings()
-    init_db(settings)  # схема + сид + маркер — до старта приложения
-    clear_seeded_skills(settings)  # пустой реестр, маркер на месте
+    init_db(settings)  # the schema + the seed + the marker — before the start of the application
+    clear_seeded_skills(settings)  # an empty registry, the marker is in place
     with TestClient(create_app()) as test_client:
         test_client.app.state.services.notes.set_summary_notifier(None)
-        # Вектор-нотификатор — тем же способом: воркер не будится мгновенно
-        # при save и pending-состояния читаются детерминированно.
+        # The vector notifier — in the same way: the worker is not woken instantly
+        # on save and the pending states are read deterministically.
         test_client.app.state.services.notes.set_vector_notifier(None)
         yield test_client
 
 
 @pytest.fixture
 def token(test_env: dict[str, str]) -> str:
-    """Тестовый Bearer-токен."""
+    """The test Bearer token."""
     return test_env["MCP_AUTH_TOKEN"]

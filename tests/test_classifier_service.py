@@ -1,12 +1,12 @@
-"""ClassificationService (Фаза 10, Шаг 4; Фаза 11 — клиент слота summary).
+"""ClassificationService (Phase 10, Step 4; Phase 11 — the client of the summary slot).
 
-Контракт chat слота summary для классификатора (ollama — POST /api/chat,
-openai — /v1/chat/completions), JSON-разметка. Юнит-тесты через
-httpx.MockTransport — без сети; живой слот классификации (та же модель,
-что суммаризация) — интеграционные, маркер `integration`. Контракты:
-REQUIREMENTS §5.7 (три поля разметки, маленький num_predict, think:false,
-известные узлы в user-сообщении; параметры разметки — внутренние данные,
-не в MCP), промпт — из реестра (решение №7).
+The chat contract of the summary slot for the classifier (ollama — POST /api/chat,
+openai — /v1/chat/completions), the JSON markup. The unit tests via
+httpx.MockTransport — without a network; the live classification slot (the same model,
+as the summarization) — the integration ones, the marker `integration`. The contracts:
+REQUIREMENTS §5.7 (the three markup fields, a small num_predict, think:false,
+the known nodes in the user message; the markup parameters — internal data,
+not in MCP), the prompt — from the registry (the decision #7).
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
 
 
 def ok_body(content: str) -> dict:
-    """Штатный ответ /api/chat: content — JSON-разметка классификатора."""
+    """The standard answer of /api/chat: the content — the JSON markup of the classifier."""
     return {
         "model": "test-summary-model",
         "message": {"role": "assistant", "content": content},
@@ -80,7 +80,7 @@ def last_payload(recorder: Recorder) -> dict:
 NOTE = "СУБО 2020: реестр зарплат на сервере appsrv payroll"
 
 
-# --- успешный путь ----------------------------------------------------------
+# --- the successful path ----------------------------------------------------------
 
 def test_classify_returns_classification(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
@@ -88,7 +88,7 @@ def test_classify_returns_classification(monkeypatch) -> None:
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
     result = service.classify(NOTE, KNOWN)
     assert (result.hint_path, result.confidence) == ("work/sbos-2020", 0.9)
-    assert result.meta is not None  # №49: результат несёт метаданные вызова
+    assert result.meta is not None  # #49: the result carries the metadata of the call
     assert service.last_attempt_ok is True
     service.close()
 
@@ -103,7 +103,7 @@ def test_general_note_returns_null_hints(monkeypatch) -> None:
 
 
 def test_known_nodes_in_user_message(monkeypatch) -> None:
-    """Известные узлы (path: description) попадают в user-сообщение (§5.7)."""
+    """The known nodes (path: description) get into the user message (§5.7)."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "work", "confidence": 0.8}')
     service, recorder = make_service(settings, [httpx.Response(200, json=body)])
@@ -117,11 +117,11 @@ def test_known_nodes_in_user_message(monkeypatch) -> None:
 
 
 def test_payload_small_num_predict_and_think_false(monkeypatch) -> None:
-    """Маленький бюджет JSON-разметки и think:false (без рассуждений).
+    """A small budget of the JSON markup and think:false (without the reasoning).
 
-    Релиз 3.10.0 (LSBN-E-2, P-03): режим бюджета по умолчанию — `unlimited`
-    (лимит генерации не отправляется), поэтому тест контракта тела запроса
-    включает режим `capped` явно.
+    Release 3.10.0 (LSBN-E-2, P-03): the default budget mode — `unlimited`
+    (the generation limit is not sent), therefore the test of the request body contract
+    enables the `capped` mode explicitly.
     """
     settings = make_settings(monkeypatch, CLASSIFY_BUDGET_MODE="capped")
     body = ok_body('{"hint_path": null, "confidence": 0.0}')
@@ -130,18 +130,18 @@ def test_payload_small_num_predict_and_think_false(monkeypatch) -> None:
     payload = last_payload(recorder)
     assert payload["options"]["num_predict"] == CLASSIFIER_NUM_PREDICT
     assert payload["think"] is False
-    # LSBN-S-21: у операции classify своя модель (env CLASSIFY_MODEL).
+    # LSBN-S-21: the classify operation has its own model (env CLASSIFY_MODEL).
     assert payload["model"] == settings.classify_model
-    # Фаза 11: температура — уровень клиента слота (0.1, как у суммаризации;
-    # отдельная нулевая у классификатора осталась в v2.0).
+    # Phase 11: the temperature — the level of the slot client (0.1, as in the summarization;
+    # the separate zero one of the classifier stayed in v2.0).
     assert payload["options"]["temperature"] == 0.1
-    assert "keep_alive" not in payload  # решение №6
+    assert "keep_alive" not in payload  # the decision #6
     service.close()
 
 
 def test_hint_path_normalized(monkeypatch) -> None:
-    """Полный путь нормализуется по слагам (кириллица/пробелы → дефис,
-    нижний регистр) — как validates пути узлов реестра."""
+    """A full path is normalized by the slugs (the Cyrillic/the spaces → a hyphen,
+    lower case) — as validates does with the paths of the registry nodes."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "work/SBOS 2020", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
@@ -151,7 +151,7 @@ def test_hint_path_normalized(monkeypatch) -> None:
 
 
 def test_single_segment_hint_normalized(monkeypatch) -> None:
-    """Глубина-1 hint (домен) нормализуется (регистр/дефисы)."""
+    """A depth-1 hint (the domain) is normalized (the case/the hyphens)."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "Work", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
@@ -161,7 +161,7 @@ def test_single_segment_hint_normalized(monkeypatch) -> None:
 
 
 def test_code_fence_stripped(monkeypatch) -> None:
-    """Модель может обернуть JSON в код-фенс — вынимаем объект."""
+    """The model may wrap the JSON in a code fence — we take out the object."""
     settings = make_settings(monkeypatch)
     content = '```json\n{"hint_path": "work", "confidence": 0.7}\n```'
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body(content))])
@@ -171,7 +171,7 @@ def test_code_fence_stripped(monkeypatch) -> None:
 
 
 def test_thinking_response_wrapper_stripped(monkeypatch) -> None:
-    """Обвязка thinking/response (ornith:35b) срезается до разбора JSON."""
+    """The thinking/response wrapper (ornith:35b) is cut off before the JSON parsing."""
     settings = make_settings(monkeypatch)
     content = (
         ' thinking\nThe user asks: "You are a tag classifier..." '
@@ -181,12 +181,12 @@ def test_thinking_response_wrapper_stripped(monkeypatch) -> None:
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body(content))])
     result = service.classify(NOTE, KNOWN)
     assert (result.hint_path, result.confidence) == ("work", 0.7)
-    # №49: метаданные вызова (бюджет, тип модели, токены) едут в отрыве от разбора JSON
+    # #49: the metadata of the call (the budget, the model type, the tokens) goes apart from the JSON parsing
     assert result.meta is not None and result.meta.operation == "classify"
     service.close()
 
 
-# --- негативы ---------------------------------------------------------------
+# --- the negatives ---------------------------------------------------------------
 
 def test_invalid_confidence_raises(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
@@ -199,7 +199,7 @@ def test_invalid_confidence_raises(monkeypatch) -> None:
 
 
 def test_invalid_path_slug_raises(monkeypatch) -> None:
-    """Не-слаг сегмента hint_path — некорректная разметка → ClassificationError."""
+    """A non-slug segment of hint_path — an incorrect markup → ClassificationError."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "work/не слаг", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
@@ -209,9 +209,9 @@ def test_invalid_path_slug_raises(monkeypatch) -> None:
 
 
 def test_invalid_domain_slug_raises(monkeypatch) -> None:
-    """Не-слаг domain_hint — некорректная разметка → ClassificationError,
-    last_attempt_ok=False (пул 2: иначе NamespaceValidationError убивал
-    summary-петлю через _auto_move_target)."""
+    """A non-slug domain_hint — an incorrect markup → ClassificationError,
+    last_attempt_ok=False (pool 2: otherwise NamespaceValidationError killed
+    the summary loop through _auto_move_target)."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "Работа", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
@@ -222,8 +222,8 @@ def test_invalid_domain_slug_raises(monkeypatch) -> None:
 
 
 def test_default_path_rejected(monkeypatch) -> None:
-    """Вложенность под default запрещена: hint_path 'default/...' →
-    ClassificationError (default — системный узел)."""
+    """The nesting under default is forbidden: hint_path 'default/...' →
+    ClassificationError (default — a system node)."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "default/work", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])
@@ -234,7 +234,7 @@ def test_default_path_rejected(monkeypatch) -> None:
 
 
 def test_too_deep_path_rejected(monkeypatch) -> None:
-    """Лишний уровень: hint_path из 4 сегментов → ClassificationError."""
+    """An extra level: a hint_path of 4 segments → ClassificationError."""
     settings = make_settings(monkeypatch)
     body = ok_body('{"hint_path": "a/b/c/d", "confidence": 0.9}')
     service, _ = make_service(settings, [httpx.Response(200, json=body)])

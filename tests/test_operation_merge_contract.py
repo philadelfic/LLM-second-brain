@@ -255,11 +255,11 @@ def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
 
 
 def test_the_json_contract_is_gone(tmp_path, monkeypatch):
-    """Сторож: JSON-контракта в коде нет (LSBN-S-21, 3.10.0).
+    """A guard: there is no JSON contract in the code (LSBN-S-21, 3.10.0).
 
-    Контракт частей — один (`parts-by-delimiter`, из реестра операций), поэтому
-    JSON-парсер частей и его починки убраны вместе с режимом, который их
-    выбирал.
+    The parts contract is a single one (`parts-by-delimiter`, from the operation
+    registry), therefore the JSON parts parser and its fixes were removed together
+    with the mode that selected them.
     """
     import app.services.summary as summary_module
 
