@@ -122,6 +122,7 @@ from app.services.validators import (
     ValidationContext,
     Violation,
     validate_summarize,
+    validate_title,
 )
 
 # --- the merge contract (LSBN-F-23) -----------------------------------------
@@ -468,19 +469,44 @@ class SummaryService:
         return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
     def title(self, text: str) -> SummaryResult:
-        """A note title of ≤5 words (Phase 11, decision #9: the title generation
-                    of migration notes; a thinking call of the summary slot; the trimming
-                    to TITLE_MAX_WORDS is the worker's job).
+        """A note title of ≤5 words on the shared repair loop (P-16).
+
+                Phase 11, decision #9: the title generation of migration notes; a
+                thinking call of the summary slot. Release 3.10.0 (LSBN-E-2): the
+                answer is validated by the `title` validator (≤ title_max_words
+                words, no markdown, no quotes — spec 6.2) and repaired in the
+                same thread; the MECHANICAL trimming is gone (`_truncate_title`
+                deleted) — the title is written only when it is VALID. A cycle
+                quarantine raises `SummaryError` with the loop's numbers — the
+                worker freezes the note-carrier row (attention); the nested
+                title of a split part follows the same path (design §4.5: its
+                quarantine is the failure of the whole split).
         """
         if not text or not text.strip():
             raise ValueError("title: пустой текст заметки")
+        ctx = ValidationContext(
+            operation="title",
+            contract=operation_contract(self._settings, "title"),
+            sources=(text,),
+            max_note_chars=self._settings.max_note_chars,
+            title_max_words=TITLE_MAX_WORDS,
+        )
         try:
-            result = self._chat(TITLE_PROMPT, text, operation="title")
+            outcome = self._repair_job(
+                "title",
+                system_prompt=TITLE_PROMPT,
+                user_text=text,
+                validator=validate_title,
+                ctx=ctx,
+            )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
+        if outcome.status != STATUS_OK:
+            self.last_attempt_ok = False
+            raise self._quarantine_error("title", outcome)
         self.last_attempt_ok = True
-        return SummaryResult(text=result.content, meta=result.meta)
+        return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
     def merge(
         self, text_a: str, text_b: str, *, title: str | None = None
