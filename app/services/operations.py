@@ -32,11 +32,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from app.services import repair_stats
 from app.services.slot_budget import resolve_budgets
 
 if TYPE_CHECKING:  # annotations only - the module stays pure
@@ -547,6 +550,13 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             own model is visible as an empty model with the source `default`
             ("not configured").
 
+            Release 3.10.0 (LSBN-F-42, P-23): the repair part (spec 6.9,
+            design 4.7) - the mode of the budget and its reason, the window,
+            the rounds of the last job, the counters of the outcomes and the
+            last repair reason. The counters come from `repair_stats` (the leaf
+            module of D-7), the last job from the journal of the rounds: no
+            SQL, no model calls.
+
     """
     block: dict[str, dict[str, object]] = {}
     for operation in OPERATION_NAMES:
@@ -557,8 +567,156 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             "source": sources["model"],
         }
         entry.update(_operation_budgets(operation, settings))
+        # LSBN-F-42 (P-23): the repair part of the block (spec 6.9, design
+        # 4.7) - the mode of the budget, the window, the rounds of the last
+        # job, the counters of the outcomes and the last repair reason.
+        entry.update(_operation_repair(operation, settings))
+        if operation == "summarize":
+            # The defects belong to the summary alone (design 4.7).
+            entry["defects"] = _summary_defects()
         block[operation] = entry
     return block
+
+
+# --- the repair part of `/health.operations` (release 3.10.0, P-23, LSBN-F-42) --
+
+#: The channel of the journal of the rounds (spec 6.10) - the same name as
+#: `observability.ROUNDS_LOGGER`; the name is written here so that the module
+#: keeps its import graph free of the observability (the guard of I-1).
+ROUNDS_LOGGER_NAME = "app.rounds"
+
+#: The terminal record of a job (spec 6.10) - the one the mirror reads.
+REPAIR_RESULT_EVENT = "repair_result"
+
+
+class _RepairMirror(logging.Handler):
+    """The last finished job of the repair cycle - read from the journal channel.
+
+    The journal of the rounds (spec 6.10) is the channel `app.rounds`: the
+    records of the cycle go to the log, NOT to the database. The mirror reads
+    the terminal record (`repair_result`) in memory, so `/health` shows the last
+    job without a query and without a second writer of the counters (D-7: the
+    counters live in `repair_stats`).
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self._lock = threading.Lock()
+        self._last: dict[str, object] | None = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if getattr(record, "event", None) != REPAIR_RESULT_EVENT:
+            return
+        violation = getattr(record, "violation", None)
+        detail: dict[str, object] | None = None
+        if isinstance(violation, dict):
+            detail = {
+                key: violation.get(key) for key in ("kind", "need", "got", "part")
+            }
+        with self._lock:
+            self._last = {
+                "rounds": int(getattr(record, "rounds", 0) or 0),
+                "outcome": getattr(record, "outcome", None),
+                "stop_reason": getattr(record, "stop_reason", None),
+                "detail": detail,
+            }
+
+    def last(self) -> dict[str, object] | None:
+        """The last finished job - a copy of the record (None - no job yet)."""
+        with self._lock:
+            return dict(self._last) if self._last is not None else None
+
+    def reset(self) -> None:
+        """Forget the last job (a restart, the tests)."""
+        with self._lock:
+            self._last = None
+
+
+#: The mirror is attached to the channel at the import of the module: the
+#: health is read AFTER the run, so the record of the first job must not be
+#: lost. The handler only reads the records - it writes nothing.
+_MIRROR = _RepairMirror()
+logging.getLogger(ROUNDS_LOGGER_NAME).addHandler(_MIRROR)
+
+
+def _repair_mirror() -> _RepairMirror:
+    """The mirror of the journal of the rounds (the channel `app.rounds`)."""
+    return _MIRROR
+
+
+def _last_repair_reason(last: dict[str, object] | None) -> str | None:
+    """The reason of the last job (spec 6.9): the stop reason or the kind.
+
+    A valid answer in the first round - None; a stop - the stop reason; a
+    repaired answer - the kind of the last eliminated violation.
+    """
+    if not last:
+        return None
+    if last.get("outcome") == repair_stats.OUTCOME_OK:
+        return None
+    stop_reason = last.get("stop_reason")
+    if stop_reason:
+        return str(stop_reason)
+    detail = last.get("detail")
+    kind = detail.get("kind") if isinstance(detail, dict) else None
+    return str(kind) if kind else None
+
+
+def _repair_snapshot() -> dict[str, object]:
+    """The repair part of the snapshot (spec 6.9, design 4.7).
+
+    The counters are the SIX outcomes of the CODE (`repair_stats.COUNTER_NAMES`
+    - the sixth is `off_contract`; the fork QA-E-1: the canon of spec 6.9 still
+    names five, the canon is fixed at the gate).
+    """
+    stats = repair_stats.snapshot()
+    last = _repair_mirror().last()
+    return {
+        "counters": dict(stats["counters"]),
+        "rounds_avg": stats["avg_rounds"],
+        "rounds_last": int(last["rounds"]) if last else 0,
+        "last_repair_reason": _last_repair_reason(last),
+        "last_repair_detail": last["detail"] if last else None,
+    }
+
+
+def _operation_repair(operation: str, settings: "Settings") -> dict[str, object]:
+    """The repair part of the operation's entry (spec 6.9, design 4.7).
+
+    The mode of the budget and its reason come from the client's spec (the
+    same resolution the call uses - `SlotSpec.for_operation`), the window from
+    the same spec (`window_tokens` + `context_source`), and the soft deadline
+    from the client's watchdog. The client is imported lazily: it imports this
+    module.
+    """
+    from app.services import llm_client  # the client imports this module
+
+    spec, _sources = llm_client.SlotSpec.for_operation(operation, settings)
+    entry: dict[str, object] = {
+        "budget_mode": spec.budget_mode,
+        "budget_mode_reason": spec.budget_mode_reason,
+        "context_tokens": spec.window_tokens,
+        "context_source": spec.context_source,
+    }
+    if operation not in GENERATIVE_OPERATIONS:
+        # `embed` (a vector) and `decision` (a probability) have no repair
+        # cycle: no rounds, no counters, no soft deadline (design 4.7).
+        return entry
+    deadline, kind = llm_client.watchdog_deadline(
+        operation, spec.read_timeout, spec.watchdog_sec or None
+    )
+    entry["max_rounds"] = spec.max_rounds
+    entry["watchdog_sec"] = deadline if kind == "soft" else None
+    entry.update(_repair_snapshot())
+    return entry
+
+
+def _summary_defects() -> dict[str, int]:
+    """The defects of the summary (design 4.7) - `cap_summary` and the kinds."""
+    defects: dict[str, int] = {"cap_summary": 0}
+    for kind, count in repair_stats.snapshot()["defects"].items():
+        defects[str(kind)] = int(count)
+    return defects
 
 
 def _settings_class() -> type["Settings"]:
