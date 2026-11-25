@@ -69,6 +69,23 @@ class Script:
         )
 
 
+class TimeoutScript(Script):
+    """The FIRST call hangs past the read deadline (httpx raises); the rest answer."""
+
+    def __init__(self, contents: list[str]) -> None:
+        super().__init__(contents)
+        self.timed_out = False
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if not self.timed_out:
+            self.timed_out = True
+            self.calls += 1
+            raise httpx.ReadTimeout(
+                "scripted: the read deadline passed", request=request
+            )
+        return super().handler(request)
+
+
 def build_worker(settings, script: Script) -> BackgroundWorker:
     judge = JudgeService(
         settings, transport=httpx.MockTransport(script.handler)
@@ -182,3 +199,42 @@ def test_a_frozen_pair_does_not_break_the_neighbours(settings, caplog) -> None:
     assert done == 2  # the sibling job and the empty one finished
     assert len(records(caplog, "job_attention")) == 1
     assert len(records(caplog, "dedup_judge_failed")) == 1
+
+
+def test_timeout_freezes_the_pair_and_releases_the_batch(settings, caplog) -> None:
+    """M-3: a hard timeout — ONE call, the PAIR row is frozen for attention
+    (`timeout`), the batch is released: the sibling job stays `pending` and is
+    picked up on the next pass."""
+    seed(settings, 3)
+    script = TimeoutScript(["**NOT DUPLICATE**"])
+    worker = build_worker(settings, script)
+    assert worker.process_pending() == 3
+    with caplog.at_level(logging.INFO, logger="app"):
+        worker.process_judge_pending()
+    assert script.calls == 1
+    jobs = judge_jobs(settings)
+    frozen = [row for row in jobs if row["attention_at"] is not None]
+    assert len(frozen) == 1
+    job = frozen[0]
+    assert job["note_id"] == 2
+    assert job["status"] == "pending"
+    assert job["last_outcome"] == "timeout"
+    assert job["attempts"] == settings.slot_max_attempts
+    payload = json.loads(job["payload"])
+    assert payload["reason"] == "timeout"
+    assert payload["rounds"] == 1
+    events = records(caplog, "job_attention")
+    assert len(events) == 1
+    assert events[0].outcome == "timeout"
+    # the batch is released: the sibling job stays pending
+    sibling = [row for row in jobs if row["note_id"] == 3][0]
+    assert sibling["status"] == "pending"
+    assert sibling["attention_at"] is None
+    # ... and the next pass processes it
+    with caplog.at_level(logging.INFO, logger="app"):
+        worker.process_judge_pending()
+    jobs = judge_jobs(settings)
+    sibling = [row for row in jobs if row["note_id"] == 3][0]
+    assert sibling["status"] == "done"
+    assert sibling["attention_at"] is None
+    assert script.calls == 2

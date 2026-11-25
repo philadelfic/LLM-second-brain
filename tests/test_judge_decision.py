@@ -23,8 +23,10 @@ from app.config import get_settings
 from app.services.decision import DecisionService
 from app.services.judge import JudgeError, JudgeResult, JudgeService
 from app.services.llm_client import LLMClient, SlotSpec
+from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
 from app.services.slot_outcome import SlotOutcome
+from app.services.validators import ValidationContext, validate_judge
 
 TEXT_NEW = "По дороге домой зашёл в магазин: взял молоко и хлеб."
 TEXT_CANDIDATE = "Купил молоко и хлеб по дороге домой."
@@ -284,11 +286,18 @@ def test_fallback_disabled_waits(monkeypatch, caplog) -> None:
 
 
 def test_contract_unchanged() -> None:
-    """`JudgeResult.verdict` — a bool, the marker parser is unchanged."""
-    assert JudgeService._verdict("**DUPLICATE**") is True
-    assert JudgeService._verdict("**NOT DUPLICATE**") is False
-    with pytest.raises(JudgeError):
-        JudgeService._verdict("I am not sure")
+    """`JudgeResult.verdict` — a bool; the marker parser is the LIVE validator.
+
+    Release 3.10.0 (P-19, M-2): the dead `JudgeService._verdict` is gone — the
+    live parser is `validators.validate_judge`.
+    """
+    ctx = ValidationContext(
+        operation="judge", contract=OPERATION_REGISTRY["judge"].contract
+    )
+    assert validate_judge("**DUPLICATE**", ctx).value is True
+    assert validate_judge("**NOT DUPLICATE**", ctx).value is False
+    # an answer without a marker — a violation, never a silent "not duplicate"
+    assert validate_judge("I am not sure", ctx).violations
 
 
 def test_decision_disabled_same_as_before(monkeypatch, caplog) -> None:
