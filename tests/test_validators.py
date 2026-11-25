@@ -6,6 +6,7 @@ measurable limit crossed, garbage, an empty answer.
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -19,8 +20,10 @@ def _summarize_ctx(**overrides) -> ValidationContext:
         "operation": "summarize",
         "contract": "text",
         "sources": (
-            "Заметка о настройке сервера резервного копирования и хранении "
-            "ежедневных снимков данных.",
+            (
+                "Заметка о настройке сервера резервного копирования и хранении "
+                "ежедневных снимков данных."
+            ),
         ),
         "max_summary_chars": 150,
     }
@@ -70,6 +73,29 @@ def test_summarize_language_skipped_for_a_short_note():
 def test_summarize_mixed_answer_passes():
     answer = "Планировщик хранит снапшоты в S3 и держит ротацию семь суток."
     assert validate(answer, _summarize_ctx()) == []
+
+
+def test_summarize_language_skipped_for_latin_dominant_note():
+    # The pilot refinement of Q-4(a) (25.11): the language check applies ONLY
+    # to a cyrillic-dominant note. A latin-dominant note (code, identifiers;
+    # LATIN well over CYRILLIC letters) gets no wrong_language violation even
+    # for a fully Russian summary.
+    note = (
+        "backup_server(snapshot_path, retention_days) { rotate(storage); } "
+        "// ежедневные снимки данных сервера хранятся неделю"
+    )
+    counts = Counter(validators_module._script(ch) for ch in note if ch.isalpha())
+    assert counts["LATIN"] > counts["CYRILLIC"]
+    assert validators_module._language_share(note, "Выжимка на русском.") is None
+    ctx = _summarize_ctx(sources=(note,))
+    assert validate("Снапшоты вращаются, хранится семь копий.", ctx) == []
+
+
+def test_summarize_language_skipped_when_scripts_tie():
+    # No strictly dominant script in the note - the check is skipped (Q-4).
+    note = "ж" * 15 + "x" * 15
+    assert validators_module._language_share(note, "Ответ на русском.") is None
+    assert validate("Ответ на русском языке.", _summarize_ctx(sources=(note,))) == []
 
 
 def _title_ctx(**overrides) -> ValidationContext:
@@ -173,6 +199,21 @@ def test_structure_judge_merge_with_path_passes():
     assert verdict.value == ("merge", "work/projects")
 
 
+def test_structure_judge_merge_path_markdown_cleaned():
+    # Review I-2: the path token is cleaned of markdown markup the way the
+    # live parser (`promotion._parse`) does - the clean path goes into the
+    # value, the verdict is not lost to a repair round.
+    for answer in ("MERGE **work/projects**", "MERGE `work/projects`"):
+        verdict = validate_answer(answer, _marker_ctx("structure_judge"))
+        assert verdict.violations == (), answer
+        assert verdict.value == ("merge", "work/projects"), answer
+
+
+def test_structure_judge_merge_only_markup_is_missing_path():
+    violations = validate("MERGE **", _marker_ctx("structure_judge"))
+    assert violations[0].kind == "missing_path"
+
+
 def test_structure_judge_merge_without_path():
     violations = validate("MERGE", _marker_ctx("structure_judge"))
     assert violations[0].kind == "missing_path"
@@ -246,7 +287,36 @@ def test_classify_unknown_path_is_bad_path():
 
 def test_classify_path_compared_after_normalization():
     answer = '{"hint_path": "  /Work/Projects/ ", "confidence": 0.5}'
-    assert validate(answer, _classify_ctx()) == []
+    verdict = validate_answer(answer, _classify_ctx())
+    assert verdict.violations == ()
+    assert verdict.value == {"hint_path": "work/projects", "confidence": 0.5}
+
+
+def test_classify_value_carries_the_canonical_known_path():
+    # Review I-4: the parsed value carries the canonical known path (the way
+    # the live classifier._parse returns the registry path), not the raw
+    # string - the service saves exactly the parsed value (I-8).
+    verdict = validate_answer(
+        '{"hint_path": "Work/Projects/", "confidence": 0.5}', _classify_ctx()
+    )
+    assert verdict.violations == ()
+    assert verdict.value == {"hint_path": "work/projects", "confidence": 0.5}
+
+
+def test_classify_nan_confidence_is_bad_confidence():
+    # Review M-1: NaN is not a number within 0..1 - the live parser rejects
+    # it (`0.0 <= conf <= 1.0` is False for NaN), so must the validator.
+    violations = validate('{"hint_path": null, "confidence": NaN}', _classify_ctx())
+    assert violations[0].kind == "bad_confidence"
+
+
+def test_classify_fenced_array_is_not_json():
+    # Review I-3/M-6: a fenced JSON array is not_json - the same verdict as
+    # the unfenced one (the live parser rejects both).
+    fenced = '```json\n[{"hint_path": "work/projects", "confidence": 0.5}]\n```'
+    bare = '[{"hint_path": "work/projects", "confidence": 0.5}]'
+    for answer in (fenced, bare):
+        assert validate(answer, _classify_ctx())[0].kind == "not_json", answer
 
 
 def test_classify_not_json():
@@ -277,6 +347,17 @@ def test_describe_list_is_format_violation():
     violations = validate(answer, _describe_ctx())
     assert violations[0].kind == "format"
     assert violations[0].got == 2
+
+
+def test_describe_answer_without_sentences_is_violation():
+    # Review I-1: an answer with no sentences ("...", "!!!", ". . .") is a
+    # violation - the live `_trim` (promotion.py) raises on the same answers
+    # ("описание без предложений").
+    for answer in ("...", "!!!", ". . ."):
+        violations = validate(answer, _describe_ctx())
+        assert violations, answer
+        assert violations[0].kind == "empty", answer
+        assert 0 < len(violations[0].detail) <= 160, answer
 
 
 def test_describe_valid_passes():
@@ -325,7 +406,7 @@ def test_merge_part_too_long_numbers():
     assert violations[0].part == 2
     assert violations[0].need == 5000
     assert violations[0].got == 312
-    claim = validators_module.format_claim("merge", violations[0], ctx)
+    claim = validators_module.format_claim(violations[0], ctx)
     assert "2" in claim
     assert "5312" in claim
     assert "5000" in claim
@@ -343,7 +424,7 @@ def test_coverage_floor_split_passes_merge_flags_low_coverage():
     assert violations[0].kind == "low_coverage"
     assert violations[0].need == 1.0
     assert abs(violations[0].got - 6 / 7) < 1e-9
-    claim = validators_module.format_claim("merge", violations[0], merge_ctx)
+    claim = validators_module.format_claim(violations[0], merge_ctx)
     assert "0.86" in claim
     assert "1.00" in claim
 
@@ -418,8 +499,8 @@ def test_fixture_summarize_long_carries_card_numbers():
     assert violations[0].kind == "too_long"
     assert violations[0].need == 150
     assert violations[0].got == 213
-    claim = validators_module.format_claim("summarize", violations[0], ctx)
-    assert claim == validators_module.format_claim("summarize", violations[0], ctx)
+    claim = validators_module.format_claim(violations[0], ctx)
+    assert claim == validators_module.format_claim(violations[0], ctx)
     for number in ("213", "150", "63"):
         assert number in claim
 
@@ -446,8 +527,8 @@ def test_fixture_title_junk_markdown_is_format():
     assert violations[0].need == 0
     assert violations[0].got >= 2
     assert violations[0].detail == "markdown"
-    claim = validators_module.format_claim("title", violations[0], ctx)
-    assert claim == validators_module.format_claim("title", violations[0], ctx)
+    claim = validators_module.format_claim(violations[0], ctx)
+    assert claim == validators_module.format_claim(violations[0], ctx)
     assert "markdown" in claim
 
 
@@ -480,8 +561,8 @@ def test_fixture_parts_broken_is_no_parts():
         assert violations[0].need == 1
         assert violations[0].got == 0
         assert 0 < len(violations[0].detail) <= 160
-        claim = validators_module.format_claim(operation, violations[0], ctx)
-        assert claim == validators_module.format_claim(operation, violations[0], ctx)
+        claim = validators_module.format_claim(violations[0], ctx)
+        assert claim == validators_module.format_claim(violations[0], ctx)
         assert _DELIM in claim
 
 
@@ -495,7 +576,7 @@ def test_fixture_parts_part_over_limit_numbers():
     assert violations[0].need == 2000
     assert violations[0].got == 500
     assert violations[0].detail == "2=2500"
-    claim = validators_module.format_claim("merge", violations[0], ctx)
+    claim = validators_module.format_claim(violations[0], ctx)
     for number in ("2", "2500", "2000"):
         assert number in claim
 
@@ -506,8 +587,8 @@ def test_fixture_classify_without_confidence_is_bad_schema():
     violations = validate(answer, ctx)
     assert violations[0].kind == "bad_schema"
     assert violations[0].detail == "confidence"
-    claim = validators_module.format_claim("classify", violations[0], ctx)
-    assert claim == validators_module.format_claim("classify", violations[0], ctx)
+    claim = validators_module.format_claim(violations[0], ctx)
+    assert claim == validators_module.format_claim(violations[0], ctx)
     assert "confidence" in claim
 
 
@@ -517,8 +598,8 @@ def test_fixture_structure_judge_marker_not_in_set():
     violations = validate(answer, ctx)
     assert violations[0].kind == "bad_marker"
     assert 0 < len(violations[0].detail) <= 160
-    claim = validators_module.format_claim("structure_judge", violations[0], ctx)
-    assert claim == validators_module.format_claim("structure_judge", violations[0], ctx)
+    claim = validators_module.format_claim(violations[0], ctx)
+    assert claim == validators_module.format_claim(violations[0], ctx)
     assert "Маркер не из набора" in claim
 
 
@@ -534,6 +615,43 @@ def test_split_empty_answer_is_no_parts():
     assert [v.kind for v in violations] == ["no_parts"]
     assert violations[0].need == 1
     assert violations[0].got == 0
+
+
+def test_parts_answer_of_only_delimiters_is_no_parts():
+    # Review M-3 (P-11): an answer of the delimiters alone reaches the
+    # SummaryError branch of _validate_parts - no non-empty part after the
+    # split; the live parser (`summary`) fails the same answer the same way.
+    answer = _DELIM + "\n" + _DELIM
+    for operation in ("merge", "split"):
+        violations = validate(answer, _parts_ctx(operation, ("текст",)))
+        assert [v.kind for v in violations] == ["no_parts"], operation
+        assert violations[0].detail == (
+            "no non-empty part after the delimiter split"
+        ), operation
+
+
+def test_part_too_long_claim_keeps_true_numbers_for_many_parts():
+    # Review M-2: the pairs detail is capped to the 160-char budget without
+    # cutting a pair in half - the claim lists the first parts with their
+    # true lengths and summarizes the rest, no false "0 симв." numbers.
+    part = ("слово " * 36).rstrip()
+    answer = ("\n" + _DELIM + "\n").join([part] * 30)
+    ctx = _parts_ctx("merge", ("исходник один",), max_note_chars=100)
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "part_too_long"
+    assert violations[0].parts == tuple(range(1, 31))
+    detail = violations[0].detail
+    assert len(detail) <= 160
+    pairs = validators_module._parse_pairs(detail)
+    assert pairs and all(length == len(part) for _, length in pairs)
+    extra = validators_module._extra_pairs(detail)
+    assert len(pairs) + extra == 30
+    claim = validators_module.format_claim(violations[0], ctx)
+    assert "— 0 симв" not in claim
+    for number, length in pairs:
+        assert f"Часть {number} — {length} симв" in claim
+    if extra:
+        assert f"ещё в {extra} частях" in claim
 
 
 def test_i8_parsed_value_matches_expected_for_every_operation():

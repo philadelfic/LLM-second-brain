@@ -43,6 +43,7 @@ from app.services.prompts import (
     CLAIM_FORMAT_COMMANDS,
     CLAIM_FORMAT_MARKERS,
     CLAIM_FORMAT_OUTSIDE,
+    CLAIM_PARTS_MORE,
     CLAIM_PARTS_TAIL,
     CLAIM_TEMPLATES,
     CLAIM_TITLE_FORMAT_BOTH,
@@ -66,6 +67,11 @@ LANG_MIN_LETTERS = 20
 #: The answer passes when the share of the note's dominant-script letters
 #: among the answer's letters is STRICTLY greater than this.
 LANG_MIN_SHARE = 0.5
+#: The ONLY script the check is tied to (the pilot refinement of Q-4(a) on
+#: 25.11): the check applies when the note is strictly CYRILLIC-dominant.
+#: For a latin-dominant note (code, identifiers, English) latin letters in
+#: the answer are not a language deviation - no check at all.
+LANG_SOURCE_SCRIPT = "CYRILLIC"
 
 # --- the normalization (spec 6.1) ---------------------------------------------
 
@@ -89,7 +95,8 @@ class Violation:
 
             The detail payload conventions per kind (read back by
             `format_claim`; the payload is produced by this module only):
-            `part_too_long`/`short_part` - "N=LEN" pairs joined by ";";
+            `part_too_long`/`short_part` - "N=LEN" pairs joined by ";", the
+            summarized tail "+N" (pairs not listed - see `_pairs_detail`);
             `bad_schema` - the missing key names joined by ", ";
             `bad_path` - the offending path;
             `format` - the variant key ("markdown"/"quotes"/"markdown+quotes"
@@ -154,8 +161,17 @@ class AnswerValidator(Protocol):
 
 
 def _strip_one_wrap(text: str) -> str:
-    """Remove ONE symmetric whole-answer wrap, longest wrap first (spec 6.1)."""
+    """Remove ONE symmetric whole-answer wrap, longest wrap first (spec 6.1).
+
+            A fence-opened text (```) is not a backtick-wrapped one: the
+            backtick wrap would eat the opening fence marker and the fence
+            would never open (review I-3: ```json ... ``` decayed into
+            ``json ... ``), so the backtick wrap is skipped for it and the
+            fence is opened by `_strip_fence` instead.
+    """
     for wrap in _WRAPS:
+        if wrap == "`" and text.startswith("```"):
+            continue
         if len(text) >= 2 * len(wrap) and text.startswith(wrap) and text.endswith(wrap):
             return text[len(wrap) : -len(wrap)].strip()
     return text
@@ -176,8 +192,10 @@ def _strip_fence(text: str) -> str:
 def normalize_answer(answer: str, contract: str) -> str:
     """The spec 6.1 normalization: the edge whitespace always; for the
             marker/label/JSON contracts - one symmetric whole-answer wrap on
-            top; for the JSON contract - the code fences as well. The INNER
-            markup stays: it is a `format` violation, not shape noise.
+            top; for the JSON contract - the code fences as well. A
+            fence-opened answer is never treated as backtick-wrapped (I-3).
+            The INNER markup stays: it is a `format` violation, not shape
+            noise.
     """
     text = (answer or "").strip()
     if contract in (CONTRACT_MARKER, CONTRACT_LABEL):
@@ -210,7 +228,7 @@ def _empty_verdict(normalized: str) -> Verdict:
 # --- the claim text (spec 6.3) -------------------------------------------------
 
 
-def _fmt_number(value: float | int | None) -> str:
+def _fmt_number(value: float | None) -> str:
     """The deterministic number formatting of a claim: a float carries two
             decimals, an integer stays an integer."""
     if isinstance(value, float):
@@ -218,21 +236,53 @@ def _fmt_number(value: float | int | None) -> str:
     return str(value)
 
 
+#: The detail budget of FR-39.3 - `Violation.__post_init__` truncates at 160.
+_DETAIL_BUDGET = 160
+
+
 def _pairs_detail(pairs: list[tuple[int, int]]) -> str:
-    """The "N=LEN" pairs payload of a parts violation (`Violation.detail`)."""
-    return ";".join(f"{number}={length}" for number, length in pairs)
+    """The "N=LEN" pairs payload of a parts violation (`Violation.detail`).
+
+            When the whole list does not fit into the detail budget
+            (FR-39.3), the FIRST pairs are kept verbatim - their numbers
+            stay true - and the tail is summarized as "+N" (N - the number
+            of the pairs not listed). A pair is never cut in half: the blind
+            truncation would give the claim false numbers (review M-2: 30
+            parts read back as "Part 1 - 0 chars").
+    """
+    chunks = [f"{number}={length}" for number, length in pairs]
+    if len(";".join(chunks)) <= _DETAIL_BUDGET:
+        return ";".join(chunks)
+    kept = 1  # the first pair is always listed with its true numbers
+    while kept < len(chunks):
+        tail = f";+{len(chunks) - kept - 1}" if kept + 1 < len(chunks) else ""
+        if len(";".join(chunks[: kept + 1])) + len(tail) > _DETAIL_BUDGET:
+            break
+        kept += 1
+    return ";".join(chunks[:kept] + [f"+{len(chunks) - kept}"])
 
 
 def _parse_pairs(detail: str) -> list[tuple[int, int]]:
-    """Read back the "N=LEN" pairs written by `_pairs_detail`."""
+    """Read back the "N=LEN" pairs written by `_pairs_detail`; the "+N"
+            summarized tail ends the walk (it is read by `_extra_pairs`)."""
     pairs: list[tuple[int, int]] = []
     for chunk in detail.split(";"):
+        if not chunk or chunk.startswith("+"):
+            break
         number, _, length = chunk.partition("=")
         try:
             pairs.append((int(number), int(length)))
         except ValueError:
             return []
     return pairs
+
+
+def _extra_pairs(detail: str) -> int:
+    """The "+N" tail of `_pairs_detail`: how many pairs the budget took out."""
+    for chunk in detail.split(";"):
+        if chunk.startswith("+") and chunk[1:].isdigit():
+            return int(chunk[1:])
+    return 0
 
 
 def _marker_set(operation: str) -> tuple[str, ...]:
@@ -245,12 +295,15 @@ def _marker_set(operation: str) -> tuple[str, ...]:
     return ("-",)
 
 
-def format_claim(operation: str, violation: Violation, ctx: ValidationContext) -> str:
-    """The Russian claim text for ONE violation (spec 6.3): deterministic -
-            the same violation always yields the same text (FR-39.7). The
-            repair loop sends ONE claim per round - by the first violation of
-            the validator's list.
+def format_claim(violation: Violation, ctx: ValidationContext) -> str:
+    """The Russian claim text for ONE violation (spec 6.1/6.3): deterministic
+            - the same violation always yields the same text (FR-39.7). The
+            signature takes the operation from the context (spec 6.1 has no
+            separate operation argument - review M-4). The repair loop sends
+            ONE claim per round - by the first violation of the validator's
+            list.
     """
+    operation = ctx.operation
     kind = violation.kind
     if kind == "format":
         return _format_variant_claim(operation, violation)
@@ -270,6 +323,9 @@ def format_claim(operation: str, violation: Violation, ctx: ValidationContext) -
         if not pairs:
             pairs = [(violation.part or 0, 0)]
         lines = [template.format(n=number, len=length, need=need) for number, length in pairs]
+        extra = _extra_pairs(violation.detail)
+        if extra:
+            lines.append(CLAIM_PARTS_MORE.format(n=extra))
         if kind == "part_too_long":
             lines.append(CLAIM_PARTS_TAIL)
         return " ".join(lines)
@@ -319,14 +375,19 @@ def _script(ch: str) -> str:
 
 def _language_share(note: str, answer: str) -> float | None:
     """The share of the note's dominant-script letters among the answer's
-            letters; None - the check is skipped (spec 6.2, Q-4): fewer than
-            LANG_MIN_LETTERS letters in the note or no strictly dominant script.
+            letters; None - the check is skipped (spec 6.2, Q-4 as refined by
+            the pilot on 25.11): fewer than LANG_MIN_LETTERS letters in the
+            note, no strictly dominant script, or the dominant script is not
+            LANG_SOURCE_SCRIPT - a latin-dominant note (code, identifiers,
+            English) gets NO language check.
     """
     note_letters = [ch for ch in note if ch.isalpha()]
     if len(note_letters) < LANG_MIN_LETTERS:
         return None
     counts = Counter(_script(ch) for ch in note_letters)
     (dominant, top), *rest = counts.most_common()
+    if dominant != LANG_SOURCE_SCRIPT:
+        return None
     if rest and top <= rest[0][1]:
         return None
     answer_letters = [ch for ch in answer if ch.isalpha()]
@@ -340,7 +401,8 @@ def validate_summarize(answer: str, ctx: ValidationContext) -> Verdict:
     """The summarize validator (spec 6.2): non-empty; the length within
             max_summary_chars - the same measure as `cap_summary` (the stripped
             text by code points, spaces included); the note's dominant script
-            kept (Q-4), terms and identifiers on other scripts allowed.
+            kept (Q-4, cyrillic-dominant notes only), terms and identifiers on
+            other scripts allowed.
     """
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
@@ -422,18 +484,16 @@ def validate_title(answer: str, ctx: ValidationContext) -> Verdict:
     return Verdict(tuple(violations), value, normalized)
 
 
-VALIDATORS: dict[str, AnswerValidator] = {
-    "summarize": validate_summarize,
-    "title": validate_title,
-}
-
-
 # --- P-08: judge and structure_judge --------------------------------------------
 
 #: The commands of the structure judge (the protocol of the promotion gate).
 _STRUCTURE_COMMANDS = ("CREATE", "REJECT", "MERGE")
 #: The token-edge punctuation ignored when a command is recognized.
 _TOKEN_PUNCT = ".,;:!?"
+#: The markdown markup characters dropped from a MERGE path token - the same
+#: cleanup the live parser applies (`promotion._parse` searches the slug path
+#: in the answer with the markup characters removed; review I-2).
+_PATH_MARKUP = str.maketrans("", "", "*`~_")
 
 
 def _clean_token(token: str) -> str:
@@ -443,8 +503,10 @@ def _clean_token(token: str) -> str:
 def validate_structure_judge(answer: str, ctx: ValidationContext) -> Verdict:
     """The structure judge validator (spec 6.2): exactly ONE command - CREATE,
             REJECT or MERGE with a non-empty path. The case does not matter;
-            the path membership in the known nodes is NOT checked in 3.10.0
-            (the rules have none). The value - (command, path).
+            the path token is cleaned of markdown markup (the `promotion._parse`
+            cleanup, review I-2 - the clean path goes into the value). The path
+            membership in the known nodes is NOT checked in 3.10.0 (the rules
+            have none). The value - (command, path).
     """
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
@@ -477,7 +539,7 @@ def validate_structure_judge(answer: str, ctx: ValidationContext) -> Verdict:
                 "missing_path", detail="MERGE command without a target path"
             )
             return Verdict((violation,), None, normalized)
-        path = _clean_token(tokens[index + 1])
+        path = _clean_token(tokens[index + 1]).translate(_PATH_MARKUP)
         if not path:
             violation = Violation(
                 "missing_path", detail="MERGE command without a target path"
@@ -526,14 +588,6 @@ def validate_judge(answer: str, ctx: ValidationContext) -> Verdict:
     # JUDGE_MARKERS[0] is the negative verdict marker, [1] the positive one.
     value = found[0] == JUDGE_MARKERS[1].upper()
     return Verdict((), value, normalized)
-
-
-VALIDATORS: dict[str, AnswerValidator] = {
-    "summarize": validate_summarize,
-    "title": validate_title,
-    "structure_judge": validate_structure_judge,
-    "judge": validate_judge,
-}
 
 
 # --- P-09: classify and describe ------------------------------------------------
@@ -588,9 +642,12 @@ def _normalize_path(path: str) -> str:
 
 def validate_classify(answer: str, ctx: ValidationContext) -> Verdict:
     """The classify validator (spec 6.2): one JSON object with `hint_path` (a
-            string or null) and `confidence` (a number 0..1); a non-null path
-            must be one of the known nodes (`ctx.known_paths`, compared after
-            the normalization); the extra keys are allowed, as today.
+            string or null) and `confidence` (a number 0..1, NaN rejected -
+            review M-1); a non-null path must be one of the known nodes
+            (`ctx.known_paths`, compared after the normalization) and the
+            parsed value carries the CANONICAL known path, not the raw string
+            (review I-4 / I-8: the service saves exactly the parsed value);
+            the extra keys are allowed, as today.
     """
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
@@ -615,13 +672,16 @@ def validate_classify(answer: str, ctx: ValidationContext) -> Verdict:
         return Verdict((violation,), None, normalized)
     violations: list[Violation] = []
     conf = float(confidence)
-    if conf < 0.0 or conf > 1.0:
+    if not 0.0 <= conf <= 1.0:
         bound = 0.0 if conf < 0.0 else 1.0
         violations.append(Violation("bad_confidence", need=bound, got=conf))
     if hint is not None:
-        known = {_normalize_path(path) for path in ctx.known_paths}
-        if _normalize_path(hint) not in known:
+        known = {_normalize_path(path): path for path in ctx.known_paths}
+        canonical = known.get(_normalize_path(hint))
+        if canonical is None:
             violations.append(Violation("bad_path", detail=hint))
+        else:
+            hint = canonical
     value = None if violations else {"hint_path": hint, "confidence": conf}
     return Verdict(tuple(violations), value, normalized)
 
@@ -649,14 +709,19 @@ def _describe_format_count(text: str) -> int:
 
 def validate_describe(answer: str, ctx: ValidationContext) -> Verdict:
     """The describe validator (spec 6.2): 1-2 sentences (the `_trim`
-            measure), no lists or headings; no length limit. The value - the
-            normalized text (the silent sentence trim is gone with 3.10.0).
+            measure), no lists or headings; no length limit. An answer with
+            no sentences at all ("...", "!!!", ". . .") is an `empty`
+            violation - the same behavior as the live `promotion._trim`
+            (review I-1). The value - the normalized text (the silent sentence
+            trim is gone with 3.10.0).
     """
     normalized = normalize_answer(answer, ctx.contract)
     if _is_empty(normalized):
         return _empty_verdict(normalized)
     violations: list[Violation] = []
     sentences = _sentence_count(normalized)
+    if sentences == 0:
+        violations.append(Violation("empty", detail="no sentences in the answer"))
     if sentences > 2:
         violations.append(Violation("too_many_sentences", need=2, got=sentences))
     elements = _describe_format_count(answer)
@@ -664,16 +729,6 @@ def validate_describe(answer: str, ctx: ValidationContext) -> Verdict:
         violations.append(Violation("format", need=0, got=elements, detail="lists"))
     value = None if violations else normalized
     return Verdict(tuple(violations), value, normalized)
-
-
-VALIDATORS: dict[str, AnswerValidator] = {
-    "summarize": validate_summarize,
-    "title": validate_title,
-    "structure_judge": validate_structure_judge,
-    "judge": validate_judge,
-    "classify": validate_classify,
-    "describe": validate_describe,
-}
 
 
 # --- P-10b: merge and split ------------------------------------------------------
@@ -698,7 +753,7 @@ def _validate_parts(answer: str, ctx: ValidationContext, operation: str) -> Verd
             when lot D lands `parts_contract.py` (P-10) this import re-points
             there.
     """
-    from app.services.summary import (  # noqa: PLC0415 - see the docstring
+    from app.services.summary import (
         MERGE_COVERAGE_MIN,
         SPLIT_FACTS_FLOOR,
         SPLIT_PART_MIN_CHARS,

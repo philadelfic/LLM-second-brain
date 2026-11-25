@@ -951,6 +951,7 @@ CLAIM_NO_PARTS = (
 )
 CLAIM_PART_TOO_LONG = "Часть {n} — {len} симв., лимит {need}, раздели."
 CLAIM_PARTS_TAIL = "Остальные части не меняй."
+CLAIM_PARTS_MORE = "…и ещё в {n} частях та же проблема."
 CLAIM_TOO_MANY_PARTS = (
     "{got} частей, допустимо не более {need} — изложи факты плотнее."
 )

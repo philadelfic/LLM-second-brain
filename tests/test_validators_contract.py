@@ -34,19 +34,18 @@ def _ctx(**overrides) -> ValidationContext:
 def test_claim_is_deterministic_and_carries_numbers():
     violation = Violation("too_long", need=150, got=213)
     ctx = _ctx(max_summary_chars=150)
-    first = format_claim("summarize", violation, ctx)
-    second = format_claim("summarize", violation, ctx)
+    first = format_claim(violation, ctx)
+    second = format_claim(violation, ctx)
     assert first == second
     assert "213" in first
     assert "150" in first
 
 
 def test_claim_numbers_for_word_and_coverage_kinds():
-    words = format_claim("title", Violation("too_many_words", need=5, got=7), _ctx())
+    words = format_claim(Violation("too_many_words", need=5, got=7), _ctx())
     assert "7" in words
     assert "5" in words
-    coverage = format_claim(
-        "merge", Violation("low_coverage", need=1.0, got=0.86), _ctx()
+    coverage = format_claim(Violation("low_coverage", need=1.0, got=0.86), _ctx()
     )
     assert "0.86" in coverage
     assert "1.00" in coverage
@@ -86,6 +85,13 @@ def test_normalize_label_strips_wrap_and_fences():
     assert normalize_answer(answer, "label") == '{"a": 1}'
 
 
+def test_normalize_label_strips_bare_fences():
+    # Review I-3: the fence opens even without a ** wrap around it - the
+    # single-backtick wrap must not eat the opening fence marker.
+    assert normalize_answer('```json\n{"a": 1}\n```', "label") == '{"a": 1}'
+    assert normalize_answer('```\n{"a": 1}\n```', "label") == '{"a": 1}'
+
+
 def test_detail_truncated_to_160():
     violation = Violation("format", need=0, got=1, detail="x" * 300)
     assert len(violation.detail) == 160
@@ -116,8 +122,7 @@ def test_claim_templates_cover_all_kinds():
 
 def test_judge_markers_come_from_the_prompt_constant():
     ctx = ValidationContext(operation="judge", contract="marker")
-    claim = format_claim(
-        "judge", Violation("bad_marker", need=1, got=0, detail="none found"), ctx
+    claim = format_claim(Violation("bad_marker", need=1, got=0, detail="none found"), ctx
     )
     assert JUDGE_MARKERS[0] in claim
     assert JUDGE_MARKERS[1] in claim
