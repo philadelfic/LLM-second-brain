@@ -75,20 +75,20 @@ def test_max_questions_out_of_range_fatal(monkeypatch) -> None:
         load(monkeypatch, DECISION_MAX_QUESTIONS="65")
 
 
-# --- LSBN-F-37: порог choice и длина заметки в state ---------------------------
+# --- LSBN-F-37: choice threshold and note length in state -----------------------
 
 
 def test_choice_threshold_and_note_chars_defaults(monkeypatch) -> None:
-    """Умолчания: порог choice по confidence 0.6, заметка в state — 800 знаков."""
+    """Defaults: the choice threshold by confidence 0.6, the note in state — 800 chars."""
     settings = load(monkeypatch)
     assert settings.decision_choice_threshold == 0.6
     assert settings.decision_note_chars == 800
-    # Отдельный порог choice не подменяет общий порог noul/score.
+    # A separate choice threshold does not replace the common noul/score threshold.
     assert settings.decision_threshold == 0.5
 
 
 def test_choice_threshold_and_note_chars_overridable(monkeypatch) -> None:
-    """Обе ручки читаются из env независимо друг от друга."""
+    """Both knobs are read from env independently of each other."""
     settings = load(
         monkeypatch,
         DECISION_CHOICE_THRESHOLD="0.55",
@@ -101,13 +101,13 @@ def test_choice_threshold_and_note_chars_overridable(monkeypatch) -> None:
 
 
 def test_choice_threshold_out_of_range_fatal(monkeypatch) -> None:
-    """Порог choice вне 0..1 — фатальная ошибка конфигурации (NFR-6)."""
+    """The choice threshold outside 0..1 — a fatal configuration error (NFR-6)."""
     with pytest.raises(ConfigError, match="decision_choice_threshold"):
         load(monkeypatch, DECISION_CHOICE_THRESHOLD="1.5")
 
 
 def test_note_chars_out_of_range_fatal(monkeypatch) -> None:
-    """Длина заметки в state вне 100..20000 — фатальная ошибка конфигурации."""
+    """The note length in state outside 100..20000 — a fatal configuration error."""
     with pytest.raises(ConfigError, match="decision_note_chars"):
         load(monkeypatch, DECISION_NOTE_CHARS="50")
     with pytest.raises(ConfigError, match="decision_note_chars"):

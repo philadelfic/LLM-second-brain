@@ -1,10 +1,10 @@
-"""Подсказка узла при `memory_save` без `namespace` (№28, релиз 3.2.0).
+"""Node hint on `memory_save` without `namespace` (№28, release 3.2.0).
 
-Заметка без `namespace` пишется в `default` и получает в ответе короткую
-подсказку `namespace_hint`: 1..2 узла карты, похожих на слова заголовка и
-начала текста, либо явное «подходящего узла нет» (FR-1.1…FR-1.6, arch
-§13.1/§13.2). Подсказка считается по карте узлов и словам заметки — БЕЗ
-вызова модели, не двигает заметку и не блокирует запись.
+A note without `namespace` is written to `default` and gets in the answer a short
+hint `namespace_hint`: 1..2 map nodes similar to the words of the title and
+the beginning of the text, or an explicit "no matching node" (FR-1.1…FR-1.6, arch
+§13.1/§13.2). The hint is computed from the node map and the note words — WITHOUT
+a model call, it does not move the note and does not block the write.
 """
 
 from __future__ import annotations
@@ -37,10 +37,10 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 class TestSuggest:
-    """`NamespaceService.suggest` — сравнение слов с путями и описаниями узлов."""
+    """`NamespaceService.suggest` — comparing words with paths and node descriptions."""
 
     def test_suggest_matches_description_word(self, settings) -> None:
-        """Одного совпавшего значимого слова описания достаточно (вес 2.0)."""
+        """One matched significant word of the description is enough (weight 2.0)."""
         NamespaceService(settings).create(
             "work", "Рабочие заметки про СУБО и реестр зарплат"
         )
@@ -49,7 +49,7 @@ class TestSuggest:
         assert nodes[0]["score"] >= 2.0
 
     def test_suggest_matches_path_segment(self, settings) -> None:
-        """Сегмент пути весит больше слова описания (3.0)."""
+        """A path segment weighs more than a description word (3.0)."""
         service = NamespaceService(settings)
         service.create("work", "Рабочие заметки")
         service.create("work/subo", "Подпроект по учёту")
@@ -59,18 +59,18 @@ class TestSuggest:
         )
 
     def test_suggest_prefix_matches_inflection(self, settings) -> None:
-        """«серверы» ловит «сервера»: общий префикс ≥4 символов (морфология)."""
+        """The plural form catches the base form: a common prefix ≥4 chars (morphology)."""
         NamespaceService(settings).create("infra", "Заметки про сервера и сеть")
         nodes = NamespaceService(settings).suggest("серверы", limit=2, min_score=2.0)
         assert [node["path"] for node in nodes] == ["infra"]
 
     def test_suggest_no_candidates_is_empty(self, settings) -> None:
-        """Нет совпадений — пустой список: узел не выдумывается."""
+        """No matches — an empty list: the node is not invented."""
         NamespaceService(settings).create("work", "Рабочие заметки")
         assert NamespaceService(settings).suggest("погода", limit=2, min_score=2.0) == []
 
     def test_suggest_returns_at_most_limit(self, settings) -> None:
-        """Отбор: не больше `limit`, порядок по score убыв., тай-брейк по пути."""
+        """Selection: no more than `limit`, order by score desc., tie-break by path."""
         service = NamespaceService(settings)
         service.create("alpha", "Отчёты по серверам")
         service.create("beta", "Отчёты и планы")
@@ -82,10 +82,10 @@ class TestSuggest:
 
 
 class TestSaveNamespaceHint:
-    """Поле `namespace_hint` ответа `save` при записи без явного узла."""
+    """The `namespace_hint` field of the `save` answer when writing without an explicit node."""
 
     def test_save_without_namespace_gets_namespace_hint(self, settings) -> None:
-        """Запись без узла: stored, лежит в default, подсказка указывает узел."""
+        """Write without a node: stored, lies in default, the hint points to a node."""
         NamespaceService(settings).create(
             "work", "Рабочие заметки про СУБО и реестр зарплат"
         )
@@ -101,7 +101,7 @@ class TestSaveNamespaceHint:
         assert stored == "default"
 
     def test_save_hint_when_no_candidate(self, settings) -> None:
-        """FR-1.4: нет кандидатов — явный текст «no node matched»."""
+        """FR-1.4: no candidates — an explicit text "no node matched"."""
         result = NoteService(settings).save(
             "Погода в Москве на выходные", title="Погода Москва"
         )
@@ -109,7 +109,7 @@ class TestSaveNamespaceHint:
         assert "no node matched" in result["namespace_hint"]
 
     def test_save_with_explicit_namespace_has_no_hint(self, settings) -> None:
-        """Явный узел — подсказки нет (просьбу не переспрашиваем)."""
+        """An explicit node — no hint (we do not re-ask the request)."""
         NamespaceService(settings).create("work", "Рабочие заметки про СУБО")
         result = NoteService(settings).save(
             "Заметка про СУБО", title="Про СУБО", namespace="work"
@@ -118,7 +118,7 @@ class TestSaveNamespaceHint:
         assert "namespace_hint" not in result
 
     def test_save_no_model_on_write(self, settings, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Подсказка — чтение карты, а не классификация: модели не зовём."""
+        """The hint is a map read, not a classification: we do not call a model."""
         def _forbid(*args, **kwargs):
             raise AssertionError("model must not be called on write")
 
@@ -134,7 +134,7 @@ class TestSaveNamespaceHint:
     def test_save_hint_failure_does_not_break_save(
         self, settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Сбой подсказки: запись живёт, поля нет, событие в логе."""
+        """Hint failure: the write lives, no field, an event in the log."""
         def _boom(*args, **kwargs):
             raise RuntimeError("карта недоступна")
 
@@ -149,14 +149,14 @@ class TestSaveNamespaceHint:
         )
 
     def test_save_hint_disabled(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Выключатель гасит поле целиком (MEMORY_NODE_HINT_ENABLED=false)."""
+        """The switch suppresses the field entirely (MEMORY_NODE_HINT_ENABLED=false)."""
         settings = _settings(tmp_path, monkeypatch, MEMORY_NODE_HINT_ENABLED="false")
         result = NoteService(settings).save("Заметка без узла", title="Без узла")
         assert result["stored"] is True
         assert "namespace_hint" not in result
 
     def test_save_positional_namespace_still_works(self, settings) -> None:
-        """Позиционный вызов save(text, author, ns) сохраняет смысл."""
+        """A positional save(text, author, ns) call keeps its meaning."""
         NamespaceService(settings).create("work", "Рабочие заметки")
         result = NoteService(settings).save("Заметка в узле", "author-x", "work")
         assert result["stored"] is True

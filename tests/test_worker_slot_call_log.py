@@ -34,8 +34,8 @@ from app.storage.db import init_db
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", "8")
-    # LSBN-T-37 (3.6.3): этот набор проверяет модельный путь выжимки — правило
-    # короткого текста здесь выключено; его собственный набор —
+    # LSBN-T-37 (3.6.3): this suite covers the model path of summarization — the
+    # short-text rule is disabled here; its own suite is
     # tests/test_summary_short.py.
     monkeypatch.setenv("SUMMARY_SHORT_TEXT_CHARS", "0")
     get_settings.cache_clear()
@@ -57,7 +57,7 @@ def test_slot_call_on_success(settings, caplog) -> None:
     calls = records(caplog, "slot_call")
     assert len(calls) == 1
     record = calls[0]
-    # LSBN-S-21: джоба и слот в журнале — имена ОПЕРАЦИИ (режим слота один).
+    # LSBN-S-21: the job and the slot in the log are OPERATION names (the slot mode is single).
     assert record.job == "summarize"
     assert record.slot == "summarize"
     assert record.operation == "summary"
