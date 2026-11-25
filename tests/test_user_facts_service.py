@@ -1,13 +1,13 @@
-"""Тесты UserFactsService (lsb-0009-01): форма, дедуп-подсказка без эмбеддинга,
-правка/удаление, изолированный поиск, вектора области.
+"""UserFactsService tests (lsb-0009-01): the form, the dedup hint without embedding,
+edit/delete, the isolated search, the area vector.
 
-ARCH lsb-0009 §3.1–3.4, §3.7: `name` ≤5 слов (контракт title), `body` ≤1200;
-дедуп ДО записи (FTS5 trigram top-3 + триграммное сходство; сильное совпадение
-≥ `user_similar_strong` — мягкий отказ, средняя зона ≥ `user_similar_weak` —
-запись + `related`); в каждом успешном `save` — постоянный hint атомарности;
-«не передано» = оставить (сентинелы); правка инвалидирует вектор (pending);
-удаление мягкое; `search` отдаёт excerpt ≤300 (полное тело — `get`) и изолирован
-от заметок/навыков/терминов. Эмбеддинг в момент записи НЕ вызывается.
+ARCH lsb-0009 §3.1–3.4, §3.7: `name` ≤5 words (the title contract), `body` ≤1200;
+the dedup happens BEFORE the write (FTS5 trigram top-3 + trigram similarity; a strong match
+≥ `user_similar_strong` — a soft refusal, the middle zone ≥ `user_similar_weak` —
+a write + `related`); every successful `save` carries the permanent atomicity hint;
+"not passed" = keep (the sentinels); an edit invalidates the vector (pending);
+the deletion is soft; `search` returns an excerpt ≤300 (the full body — `get`) and is isolated
+from notes/skills/terms. Embedding is NOT called at write time.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ from app.storage.db import init_db, session, transaction
 
 DIM = 8
 
-# Канон §3.7 — дословные тексты (проверяем константы против литералов:
-# править текст можно только в арх-доке).
+# Canon §3.7 — verbatim texts (we check the constants against the literals:
+# the text may only be changed in the arch doc).
 CANON_HINT_ATOMIC = (
     "one fact = one record — several facts mean several separate calls"
 )
@@ -62,19 +62,19 @@ CANON_HINT_SEARCH_EMPTY = (
 
 FACT_NAME = "Moscow timezone"
 FACT_BODY = "Oleg is in Moscow, Europe/Moscow is the default for weather and time"
-# Триграммное сходство с FACT ≈ 0.71 — средняя зона (≥ weak, < strong).
+# Trigram similarity with FACT ≈ 0.71 — the middle zone (≥ weak, < strong).
 RELATED_NAME = "Working timezone"
 RELATED_BODY = "Oleg works in Europe/Moscow timezone"
-# Сходство с FACT ≈ 0.15 — ниже порогов: запись без подсказки.
+# Similarity with FACT ≈ 0.15 — below the threshold: the write happens without a hint.
 OTHER_NAME = "Coffee preference"
 OTHER_BODY = "prefers espresso in the morning"
 
 
 class RecordingEmbedder:
-    """Фейк-эмбеддер с журналом вызовов: запись факта кодировщик НЕ зовёт.
+    """Fake embedder with a call log: writing a fact does NOT call the encoder.
 
-    Любой вызов — ошибка теста: дедуп-подсказка считается триграммами, вектора
-    записи догоняет петля `areas` воркера (FR-3.5, субстрат §3.3).
+    Any call is a test failure: the dedup hint is computed with trigrams, the write
+    vector is caught up by the worker's `areas` loop (FR-3.5, substrate §3.3).
     """
 
     def __init__(self) -> None:
@@ -87,16 +87,16 @@ class RecordingEmbedder:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return [self.embed(text) for text in texts]
 
-    def close(self) -> None:  # интерфейс-совместимость с EmbeddingService
+    def close(self) -> None:  # interface compatibility with EmbeddingService
         return None
 
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """БД размерности 8 + настройки (вектора — HashEmbedder, без сети).
+    """A DB of dimension 8 + the settings (the vector — HashEmbedder, no network).
 
-    Сид skill-создателя (lsb-0007-04) снимаем: область user его не читает и не
-    меняет, но изоляцию проверяем на пустом реестре.
+    The skill-creator seed (lsb-0007-04) is removed: the user area neither reads
+    nor changes it, but we check the isolation on an empty registry.
     """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
@@ -109,12 +109,12 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 @pytest.fixture
 def service(settings: Settings) -> UserFactsService:
-    """UserFactsService над инициализированной БД (DI-эмбеддер — HashEmbedder)."""
+    """UserFactsService over an initialized DB (the DI embedder — HashEmbedder)."""
     return UserFactsService(settings, HashEmbedder(DIM))
 
 
 def _row(fact_id: int) -> dict | None:
-    """Прямая вычитка строки (проверки «строка жива», статусов, меток)."""
+    """A direct row read (checks of "the row is alive", the statuses, the marks)."""
     with session(get_settings()) as conn:
         row = conn.execute(
             "SELECT * FROM user_facts WHERE id = ?", (fact_id,)
@@ -123,7 +123,7 @@ def _row(fact_id: int) -> dict | None:
 
 
 def _active_ids() -> list[int]:
-    """id активных фактов области (записей в области user)."""
+    """The ids of the active records of the area (the entries in the user area)."""
     with session(get_settings()) as conn:
         rows = conn.execute(
             "SELECT id FROM user_facts WHERE deleted_at IS NULL ORDER BY id"
@@ -132,18 +132,18 @@ def _active_ids() -> list[int]:
 
 
 class TestFormLimits:
-    """Лимиты формы (канон §3.7): граница — ок, граница+1 — отказ с hint."""
+    """The form limits (canon §3.7): the boundary — ok, boundary+1 — a refusal with a hint."""
 
     def test_name_five_words_ok_six_rejected(
         self, service: UserFactsService, settings: Settings
     ) -> None:
-        assert settings.user_name_max_words == 5  # контракт title заметок
+        assert settings.user_name_max_words == 5  # the title contract of the notes
         saved = service.save(name="one two three four five", body="atomic body")
         assert saved["stored"] is True
         with pytest.raises(UserFactValidationError) as exc:
             service.save(name="one two three four five six", body="atomic body")
         assert str(exc.value) == CANON_HINT_NAME_LIMIT
-        assert len(_active_ids()) == 1  # отказ записи не создаёт
+        assert len(_active_ids()) == 1  # the refused write creates nothing
 
     def test_body_1200_ok_1201_rejected(
         self, service: UserFactsService, settings: Settings
@@ -171,7 +171,7 @@ class TestFormLimits:
         assert _active_ids() == []
 
     def test_canon_texts_verbatim(self) -> None:
-        """Константы сервиса совпадают с каноном §3.7 дословно."""
+        """The service constants match the canon §3.7 verbatim."""
         assert HINT_ATOMIC == CANON_HINT_ATOMIC
         assert HINT_SIMILAR_FACT == CANON_HINT_SIMILAR
         assert HINT_BODY_LIMIT == CANON_HINT_BODY_LIMIT
@@ -181,20 +181,20 @@ class TestFormLimits:
 
 
 class TestDedup:
-    """Дедуп-подсказка ДО записи (arch §3.4): FTS-кандидаты + триграммы."""
+    """The dedup hint BEFORE the write (arch §3.4): the FTS candidates + the trigrams."""
 
     def test_near_duplicate_soft_refusal(self, service: UserFactsService) -> None:
         first = service.save(name=FACT_NAME, body=FACT_BODY)
         again = service.save(
             name=FACT_NAME,
-            body=FACT_BODY.replace("and time", "and tasks"),  # почти дословно
+            body=FACT_BODY.replace("and time", "and tasks"),  # almost verbatim
         )
         assert again["stored"] is False
         assert again["similar"] == {"id": first["id"], "name": FACT_NAME}
         assert again["hint"] == CANON_HINT_SIMILAR.format(
             id=first["id"], name=FACT_NAME
         )
-        assert _active_ids() == [first["id"]]  # записи нет
+        assert _active_ids() == [first["id"]]  # no record was written
 
     def test_partial_overlap_writes_with_related(
         self, service: UserFactsService
@@ -203,7 +203,7 @@ class TestDedup:
         saved = service.save(name=RELATED_NAME, body=RELATED_BODY)
         assert saved["stored"] is True
         assert saved["related"] == [{"id": first["id"], "name": FACT_NAME}]
-        # Постоянный hint атомарности остаётся в ответе дословно (FR-7.2).
+        # The permanent atomicity hint stays in the answer verbatim (FR-7.2).
         assert HINT_ATOMIC in saved["hint"]
         assert f"possibly related facts: {first['id']} — {FACT_NAME}" in saved["hint"]
         assert sorted(_active_ids()) == sorted([first["id"], saved["id"]])
@@ -226,29 +226,29 @@ class TestDedup:
             assert HINT_ATOMIC in service.save(name=name, body=body)["hint"]
 
     def test_deleted_fact_is_no_candidate(self, service: UserFactsService) -> None:
-        """Удалённая запись кандидатом дедупа не бывает (deleted_at IS NULL)."""
+        """A deleted record is never a dedup candidate (deleted_at IS NULL)."""
         first = service.save(name=FACT_NAME, body=FACT_BODY)
         service.delete(first["id"])
         saved = service.save(name=FACT_NAME, body=FACT_BODY)
-        assert saved["stored"] is True  # дубль удалённого — не отказ
+        assert saved["stored"] is True  # a duplicate of a deleted one — not a refusal
 
 
 class TestUpdate:
-    """Правка: «не передано» = оставить, null → отказ, pending-вектор."""
+    """An edit: "not passed" = keep, null → a refusal, a pending vector."""
 
     def test_not_passed_keeps_values(self, service: UserFactsService) -> None:
         fact_id = service.save(name=FACT_NAME, body=FACT_BODY)["id"]
-        # Оба параметра «не передано» — правки нет.
+        # Both parameters are "not passed" — no edit.
         assert service.update(fact_id) == {"id": fact_id, "changed": False}
         assert service.get(fact_id)["name"] == FACT_NAME
-        # name не передан → тело правится, имя остаётся.
+        # name not passed → the body is edited, the name stays.
         assert service.update(fact_id, body="new body text")["changed"] is True
         assert service.get(fact_id) == {
             "id": fact_id,
             "name": FACT_NAME,
             "body": "new body text",
         }
-        # body не передан (явный сентинел транспорта) → имя правится.
+        # body not passed (an explicit transport sentinel) → the name is edited.
         assert (
             service.update(fact_id, name="Timezone fact", body=_UNSET_BODY)[
                 "changed"
@@ -269,7 +269,7 @@ class TestUpdate:
         with pytest.raises(UserFactValidationError) as exc:
             service.update(fact_id, **{field: None})
         assert str(exc.value) == HINT_REQUIRED_UNSET.format(field=field)
-        # Обязательное поле не сброшено: запись цела.
+        # A required field was not cleared: the record stays intact.
         assert service.get(fact_id)["body"] == FACT_BODY
 
     def test_update_invalidates_vector_and_bumps_updated_at(
@@ -285,7 +285,7 @@ class TestUpdate:
         assert service.update(fact_id, name="Timezone fact")["changed"] is True
         row = _row(fact_id)
         assert row is not None
-        assert row["vector_status"] == "pending"  # вектора догоняет петля areas
+        assert row["vector_status"] == "pending"  # the areas loop catches up the vector
         assert row["updated_at"] > "2020-01-01T00:00:00Z"
 
     def test_update_missing_id_soft_answer(self, service: UserFactsService) -> None:
@@ -294,9 +294,9 @@ class TestUpdate:
             "changed": False,
             "hint": CANON_HINT_NOT_FOUND,
         }
-        # «не передано» в обоих — тоже мягкий ответ с hint: PUT по удалённому
-        # или несуществующему id обязан сообщать «не найден» (транспорт → 404),
-        # иначе пустой PUT маскировал бы отсутствие факта.
+        # "not passed" in both — also a soft answer with a hint: a PUT on a deleted
+        # or a non-existent id must report "not found" (transport → 404),
+        # otherwise an empty PUT would mask the absence of the fact.
         assert service.update(999, name=_UNSET_NAME, body=_UNSET_BODY) == {
             "id": 999,
             "changed": False,
@@ -304,7 +304,7 @@ class TestUpdate:
         }
 
     def test_empty_update_of_existing_fact_is_noop(self, service: UserFactsService) -> None:
-        """Пустой PUT существующего факта: без hint, без правки строки."""
+        """An empty PUT of an existing fact: no hint, no row change."""
         fact_id = service.save(name="Timezone fact", body="Europe/Moscow")["id"]
         before = _row(fact_id)
         assert service.update(fact_id, name=_UNSET_NAME, body=_UNSET_BODY) == {
@@ -318,7 +318,7 @@ class TestUpdate:
 
 
 class TestGetAndDelete:
-    """Чтение и мягкое удаление (arch §3.3–3.4)."""
+    """Reading and soft deletion (arch §3.3–3.4)."""
 
     def test_soft_delete_hides_from_all_outputs(
         self, service: UserFactsService
@@ -330,7 +330,7 @@ class TestGetAndDelete:
         assert found["results"] == []
         assert found["hint"] == CANON_HINT_SEARCH_EMPTY
         row = _row(fact_id)
-        assert row is not None and row["deleted_at"] is not None  # soft: строка жива
+        assert row is not None and row["deleted_at"] is not None  # soft: the row is alive
 
     def test_repeat_delete_soft_answer(self, service: UserFactsService) -> None:
         fact_id = service.save(name=FACT_NAME, body=FACT_BODY)["id"]
@@ -347,12 +347,12 @@ class TestGetAndDelete:
 
 
 class TestSearch:
-    """Поиск области: excerpt вместо тела, пусто — hint, изоляция."""
+    """The search of the area: an excerpt instead of the body, empty — a hint, isolation."""
 
     def test_excerpt_truncated_full_body_only_in_get(
         self, service: UserFactsService, settings: Settings
     ) -> None:
-        # > 300 символов; тело без краевых пробелов (сервис их срезает)
+        # > 300 characters; the body without the edge spaces (the service trims them)
         body = "Oleg prefers short answers in work. " * 11 + "Short."
         fact_id = service.save(name="Answer style", body=body)["id"]
         hit = service.search("prefers short answers")["results"][0]
@@ -360,21 +360,21 @@ class TestSearch:
         assert set(hit) == {"id", "name", "excerpt"}
         assert len(hit["excerpt"]) == settings.user_search_excerpt_chars == 300
         assert hit["excerpt"] == body[:300]
-        assert service.get(fact_id)["body"] == body  # полное тело — только get
+        assert service.get(fact_id)["body"] == body  # the full body — only via get
 
     def test_empty_search_soft_answer_with_hint(
         self, service: UserFactsService
     ) -> None:
         service.save(name=OTHER_NAME, body=OTHER_BODY)
-        found = service.search("quantum gardening habits")  # ни одного общего слова
+        found = service.search("quantum gardening habits")  # not a single common word
         assert found["results"] == []
         assert found["hint"] == CANON_HINT_SEARCH_EMPTY
-        assert found["warning"] is None  # эмбеддер работает — деградации нет
+        assert found["warning"] is None  # the embedder works — no degradation
 
     def test_user_search_isolated_from_other_areas(
         self, service: UserFactsService, settings: Settings
     ) -> None:
-        """user_search не отдаёт заметки/навыки/термины; обратная сторона — тоже."""
+        """user_search does not return notes/skills/terms; the other side too."""
         fact_id = service.save(name=FACT_NAME, body=FACT_BODY)["id"]
         note = NoteService(settings, HashEmbedder(DIM)).save(
             text=FACT_BODY, title="Isolation note"
@@ -391,11 +391,11 @@ class TestSearch:
                 "definition) VALUES (?, ?, ?, ?, ?)",
                 (FACT_NAME, FACT_NAME, FACT_BODY, FACT_BODY, FACT_BODY),
             )
-        # Только id области user (заметок/навыков/терминов здесь нет).
+        # Only the ids of the user area (there are no notes/skills/terms here).
         assert [hit["id"] for hit in service.search(FACT_NAME)["results"]] == [
             fact_id
         ]
-        # Обратная сторона: поиск заметок и навыков факт области не отдаёт.
+        # The other side: the search for notes and skills does not return the fact of the area.
         notes_hits = SearchService(settings, HashEmbedder(DIM)).search(FACT_NAME)
         assert [hit["id"] for hit in notes_hits["results"]] == [note["id"]]
         skills_hits = SkillsService(settings, HashEmbedder(DIM)).search(FACT_NAME)
@@ -403,7 +403,7 @@ class TestSearch:
 
 
 class TestNoEmbeddingOnWriteAndNotifier:
-    """Запись кодировщик не зовёт (FR-3.5); петля areas будится на изменения."""
+    """Writing does not call the encoder (FR-3.5); the areas loop wakes up on the changes."""
 
     def test_save_update_delete_never_call_embedder(
         self, settings: Settings
@@ -415,7 +415,7 @@ class TestNoEmbeddingOnWriteAndNotifier:
         service.save(name=RELATED_NAME, body=RELATED_BODY)
         service.update(first["id"], body="new body text")
         service.delete(first["id"])
-        assert embedder.calls == []  # ни одного вызова в момент записи
+        assert embedder.calls == []  # not a single call at write time
 
     def test_changes_wake_areas_loop(self, settings: Settings) -> None:
         service = UserFactsService(settings, HashEmbedder(DIM))
@@ -424,4 +424,4 @@ class TestNoEmbeddingOnWriteAndNotifier:
         fact_id = service.save(name=FACT_NAME, body=FACT_BODY)["id"]
         service.update(fact_id, body="new body text")
         service.delete(fact_id)
-        assert len(signals) == 3  # появился pending / правка / удаление
+        assert len(signals) == 3  # a pending appeared / an edit / a deletion
