@@ -283,3 +283,107 @@ def test_describe_valid_passes():
 
 def test_describe_empty():
     assert [v.kind for v in validate("", _describe_ctx())] == ["empty"]
+
+
+# --- P-10b: merge and split -------------------------------------------------------
+
+_DELIM = "=== PART ==="
+
+
+def _parts_ctx(operation: str, sources: tuple[str, ...], max_note_chars: int = 2000):
+    return ValidationContext(
+        operation=operation,
+        contract="parts-by-delimiter",
+        sources=sources,
+        max_note_chars=max_note_chars,
+    )
+
+
+def test_merge_empty_answer_is_no_parts():
+    violations = validate("", _parts_ctx("merge", ("текст один", "текст два")))
+    assert [v.kind for v in violations] == ["no_parts"]
+    assert violations[0].need == 1
+    assert violations[0].got == 0
+
+
+def test_merge_part_too_long_numbers():
+    source_a = "заметка о версии 12345 и сборке 67890"
+    source_b = "порт 8080 и путь /etc/app"
+    part1 = "заметка о версии 12345 и сборке 67890, порт 8080 и путь /etc/app"
+    part2 = "z" * 5312
+    answer = part1 + "\n" + _DELIM + "\n" + part2
+    ctx = _parts_ctx("merge", (source_a, source_b), max_note_chars=5000)
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "part_too_long"
+    assert violations[0].parts == (2,)
+    assert violations[0].part == 2
+    assert violations[0].need == 5000
+    assert violations[0].got == 312
+    claim = validators_module.format_claim("merge", violations[0], ctx)
+    assert "2" in claim
+    assert "5312" in claim
+    assert "5000" in claim
+
+
+def test_coverage_floor_split_passes_merge_flags_low_coverage():
+    source = "заметка о версии 12345 и сборке 67890 с портом 8080. " * 20
+    part1 = "заметка о версии 12345 и сборке 67890. " * 12
+    part2 = "сборке 67890 с портом. " * 12
+    answer = part1.rstrip() + "\n" + _DELIM + "\n" + part2.rstrip()
+    split_ctx = _parts_ctx("split", (source,))
+    assert validate(answer, split_ctx) == []
+    merge_ctx = _parts_ctx("merge", (source,))
+    violations = validate(answer, merge_ctx)
+    assert violations[0].kind == "low_coverage"
+    assert violations[0].need == 1.0
+    assert abs(violations[0].got - 6 / 7) < 1e-9
+    claim = validators_module.format_claim("merge", violations[0], merge_ctx)
+    assert "0.86" in claim
+    assert "1.00" in claim
+
+
+def test_split_too_many_parts():
+    source = ("слово " * 500).strip()
+    part = "общий текст части без деталей " * 15
+    answer = ("\n" + _DELIM + "\n").join([part] * 6)
+    ctx = _parts_ctx("split", (source,), max_note_chars=1000)
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "too_many_parts"
+    assert violations[0].need == 5
+    assert violations[0].got == 6
+
+
+def test_split_short_part_numbers():
+    source = (
+        "заметка о настройке резервного копирования и хранении снимков " * 5
+    ).strip()
+    long_part = "полная часть заметки о настройке резервного копирования " * 6
+    scrap = "мусор"
+    answer = long_part.rstrip() + "\n" + _DELIM + "\n" + scrap
+    ctx = _parts_ctx("split", (source,))
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "short_part"
+    assert violations[0].need == 100
+    assert violations[0].got == 95
+    assert violations[0].parts == (2,)
+
+
+def test_part_limit_reported_before_coverage():
+    source = ("заметка о версии 12345 с длинным описанием процессов " * 8).strip()
+    part1 = "другое содержание вовсе без фактов " * 10
+    part2 = "z" * 2500
+    answer = part1.rstrip() + "\n" + _DELIM + "\n" + part2
+    ctx = _parts_ctx("merge", (source,))
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "part_too_long"
+
+
+def test_parts_i8_no_violations_value_is_parsed_parts():
+    src = "заметка о версии 12345 и сборке 67890 порт 8080 путь etc app"
+    part1 = "заметка о версии 12345 и сборке 67890. " * 4
+    part2 = "порт 8080 путь etc app. " * 5
+    answer = part1.rstrip() + "\n" + _DELIM + "\n" + part2.rstrip()
+    merge_verdict = validate_answer(answer, _parts_ctx("merge", (src,)))
+    assert merge_verdict.violations == ()
+    assert merge_verdict.value[0].startswith("заметка о версии")
+    assert validate_answer(answer, _parts_ctx("split", (src,))).violations == ()

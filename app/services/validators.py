@@ -269,7 +269,7 @@ def format_claim(operation: str, violation: Violation, ctx: ValidationContext) -
         pairs = _parse_pairs(violation.detail)
         if not pairs:
             pairs = [(violation.part or 0, 0)]
-        lines = [template.format(n=number, length=length, need=need) for number, length in pairs]
+        lines = [template.format(n=number, len=length, need=need) for number, length in pairs]
         if kind == "part_too_long":
             lines.append(CLAIM_PARTS_TAIL)
         return " ".join(lines)
@@ -673,6 +673,142 @@ VALIDATORS: dict[str, AnswerValidator] = {
     "judge": validate_judge,
     "classify": validate_classify,
     "describe": validate_describe,
+}
+
+
+# --- P-10b: merge and split ------------------------------------------------------
+
+
+def _validate_parts(answer: str, ctx: ValidationContext, operation: str) -> Verdict:
+    """The shared core of the merge/split validators. The checks and the
+            numbers follow the live `summary._incomplete_reason` order EXACTLY:
+            the part limit; for split - the fragmentation ceiling, the part
+            minimum and the hard-facts floor; for merge - the strict coverage.
+            The empty answer is the parts contract's `no_parts` (the spec 6.2
+            rows of the parts operations carry no separate `empty` kind). The
+            value - the list of the parts' texts (the titles are a separate
+            `title` operation, not part of this answer contract).
+
+            The summary-module import is deliberately LAZY: `summary` moves onto
+            the shared repair loop in wave 3 (P-15/P-18) and `repair` imports
+            this module - a module-level import would close a cycle. The
+            imported names (`facts_coverage`, `merge_coverage`,
+            `_parse_parts_by_delimiter`, the coverage constants) are THE live
+            formulas, so the validator cannot diverge from the parser (D-1);
+            when lot D lands `parts_contract.py` (P-10) this import re-points
+            there.
+    """
+    from app.services.summary import (  # noqa: PLC0415 - see the docstring
+        MERGE_COVERAGE_MIN,
+        SPLIT_FACTS_FLOOR,
+        SPLIT_PART_MIN_CHARS,
+        SPLIT_PARTS_SLACK,
+        SummaryError,
+        _parse_parts_by_delimiter,
+        facts_coverage,
+        merge_coverage,
+    )
+
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        violation = Violation(
+            "no_parts", need=1, got=0, detail="no characters after normalization"
+        )
+        return Verdict((violation,), None, normalized)
+    try:
+        parts = [
+            part.text
+            for part in _parse_parts_by_delimiter(normalized, label=operation)
+        ]
+    except SummaryError:
+        violation = Violation(
+            "no_parts",
+            need=1,
+            got=0,
+            detail="no non-empty part after the delimiter split",
+        )
+        return Verdict((violation,), None, normalized)
+    violations: list[Violation] = []
+    limit = max(1, ctx.max_note_chars)
+    long_pairs = [
+        (number, len(part))
+        for number, part in enumerate(parts, start=1)
+        if len(part) > limit
+    ]
+    if long_pairs:
+        violations.append(
+            Violation(
+                "part_too_long",
+                need=limit,
+                got=sum(length - limit for _, length in long_pairs),
+                part=long_pairs[0][0],
+                parts=tuple(number for number, _ in long_pairs),
+                detail=_pairs_detail(long_pairs),
+            )
+        )
+    merged = "\n".join(ctx.sources)
+    if operation == "split":
+        minimum = max(1, -(-len(merged) // limit))
+        if len(parts) > minimum + SPLIT_PARTS_SLACK:
+            violations.append(
+                Violation(
+                    "too_many_parts",
+                    need=minimum + SPLIT_PARTS_SLACK,
+                    got=len(parts),
+                )
+            )
+        short_pairs = [
+            (number, len(part))
+            for number, part in enumerate(parts, start=1)
+            if len(part) < SPLIT_PART_MIN_CHARS
+        ]
+        if short_pairs:
+            violations.append(
+                Violation(
+                    "short_part",
+                    need=SPLIT_PART_MIN_CHARS,
+                    got=sum(
+                        SPLIT_PART_MIN_CHARS - length for _, length in short_pairs
+                    ),
+                    part=short_pairs[0][0],
+                    parts=tuple(number for number, _ in short_pairs),
+                    detail=_pairs_detail(short_pairs),
+                )
+            )
+        coverage = facts_coverage(merged, parts)
+        floor = SPLIT_FACTS_FLOOR
+    else:
+        coverage = merge_coverage(merged, parts)
+        floor = MERGE_COVERAGE_MIN
+    if coverage < floor:
+        violations.append(Violation("low_coverage", need=floor, got=coverage))
+    value = None if violations else parts
+    return Verdict(tuple(violations), value, normalized)
+
+
+def validate_merge(answer: str, ctx: ValidationContext) -> Verdict:
+    """The merge validator (spec 6.2): at least one part, each within
+            max_note_chars, the strict coverage of the joined sources."""
+    return _validate_parts(answer, ctx, "merge")
+
+
+def validate_split(answer: str, ctx: ValidationContext) -> Verdict:
+    """The split validator (spec 6.2): at least one part within the limit, at
+            most the arithmetic minimum + SPLIT_PARTS_SLACK parts, no scrap
+            below SPLIT_PART_MIN_CHARS, the hard facts above
+            SPLIT_FACTS_FLOOR (0.3)."""
+    return _validate_parts(answer, ctx, "split")
+
+
+VALIDATORS: dict[str, AnswerValidator] = {
+    "summarize": validate_summarize,
+    "title": validate_title,
+    "structure_judge": validate_structure_judge,
+    "judge": validate_judge,
+    "classify": validate_classify,
+    "describe": validate_describe,
+    "merge": validate_merge,
+    "split": validate_split,
 }
 
 
