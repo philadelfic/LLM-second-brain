@@ -153,3 +153,52 @@ def test_the_iptables_backend_reads_the_env_of_the_operation(
     assert proc.returncode == 0, proc.stderr
     assert "10.0.0.5:11434" in proc.stdout
     assert "10.0.0.6" not in proc.stdout
+
+
+def test_the_iptables_backend_cuts_the_port_of_a_shared_host(
+    tmp_path: pathlib.Path,
+) -> None:
+    """One host, two ports: the rule cuts the port of THAT operation.
+
+    The operations of a contour may share the model host and differ only in
+    the port — the rule addresses the port, so the neighbour's port stays open.
+    """
+    env_file = tmp_path / ".env.test"
+    env_file.write_text(
+        "SUMMARIZE_BASE_URL=http://10.0.0.5:11434\n"
+        "TITLE_BASE_URL=http://10.0.0.5:11435\n",
+        encoding="utf-8",
+    )
+    proc, _calls = _run(
+        tmp_path, "--dry-run", "off", "summarize",
+        env={"SLOT_GATE_MODE": "iptables", "SLOT_GATE_ENV": str(env_file)},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "10.0.0.5:11434" in proc.stdout
+    assert "11435" not in proc.stdout
+
+
+def test_the_decision_channel_has_its_own_proxy_container(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The decision channel is not an operation of the registry.
+
+    It has its OWN knob (`SLOT_GATE_PROXY_DEC_CONTAINER`) and its own default
+    name in the contour (`lsb-test-model-proxy-dec`) — the general
+    `<OPERATION>` knob names the operations of the registry only.
+    """
+    proc, _calls = _run(tmp_path, "--dry-run", "off", "decision")
+    assert proc.returncode == 0, proc.stderr
+    assert "would run: docker stop lsb-test-model-proxy-dec" in proc.stdout
+
+
+def test_the_decision_proxy_container_is_configurable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The knob of the decision channel is read (and the default is used)."""
+    proc, _calls = _run(
+        tmp_path, "--dry-run", "off", "decision",
+        env={"SLOT_GATE_PROXY_DEC_CONTAINER": "lsb-proxy-of-decision"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "would run: docker stop lsb-proxy-of-decision" in proc.stdout

@@ -59,9 +59,9 @@
     picks the ROLE of the answer (the verdict of the judge, the retelling text
     of the summarizer, the label of the classifier); without it the role is
     read from the prompt (the historical behaviour — one stub serves several
-    operations at once). The legacy slot-group names (`embedding`, `summary`)
-    are accepted too — the `legacy` mode lives until the acceptance — with a
-    hint about the operation name.
+    operations at once). The names of the old slot GROUPS (`embedding`,
+    `summary`) are REFUSED: the groups are gone with the layer (release
+    3.10.0) — the operation names are the only names.
 
     The embedding routes are deliberately NOT emulated (501): branches 3/4/8/9 do
     not touch the vectorization slot, and a half-vector of a wrong dimension
@@ -108,9 +108,9 @@ OPERATIONS = (
     "decision",
 )
 
-# The legacy slot-group names: accepted (the `legacy` mode lives until the
-# acceptance) with a hint about the operation name.
-LEGACY_SLOT_NAMES = ("embedding", "summary")
+# The names of the old slot GROUPS: refused (the groups are gone with the
+# layer — release 3.10.0) with a hint about the operation names.
+RETIRED_GROUP_NAMES = ("embedding", "summary")
 
 # The role of the answer per operation: the judge answers with the verdict
 # marker, the summarizer — with the retelling text, the classifier — with a
@@ -467,6 +467,24 @@ class FakeSlotServer(ThreadingHTTPServer):
 
 
 def main(argv: list[str] | None = None) -> int:
+    # The names of the old slot GROUPS are refused with a hint (the groups are
+    # gone with the layer — release 3.10.0): the contour hook takes the
+    # operation names.
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    for _index, _item in enumerate(argv_list):
+        if (
+            _item == "--operation"
+            and _index + 1 < len(argv_list)
+            and argv_list[_index + 1] in RETIRED_GROUP_NAMES
+        ):
+            print(
+                f"ERROR: '{argv_list[_index + 1]}' is not an operation — the slot "
+                "groups are gone (release 3.10.0). The operation names are: "
+                + ", ".join(OPERATIONS),
+                file=sys.stderr,
+            )
+            return 2
+
     parser = argparse.ArgumentParser(
         description="Fake slot provider of the LSB 3.2.0 acceptance outage branches",
         epilog="Modes: see MODES in this file (auth / empty-length / offcontract / "
@@ -480,31 +498,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="a model name reported by /api/tags and /v1/models "
                              "(repeatable; default: the test contour's names)")
     parser.add_argument("--operation", default=None,
-                        choices=list(OPERATIONS) + list(LEGACY_SLOT_NAMES),
+                        choices=list(OPERATIONS),
                         help="the OPERATION the stub plays: the role of the answer "
-                             "follows it (the legacy slot-group names are accepted "
-                             "too, with a hint)")
+                             "follows it (the names of the old slot groups are "
+                             "refused)")
     parser.add_argument("--verbose", action="store_true",
                         help="log every request to stderr")
     parser.add_argument("--delay", type=float, default=0.0,
                         help="answer delay for chat routes, seconds "
                              "(the fast acceptance profile keeps the queues "
                              "observable; decision routes are not delayed)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(argv_list)
 
     operation = args.operation
-    if operation in LEGACY_SLOT_NAMES:
-        # The legacy slot-group names are accepted (the `legacy` mode lives until
-        # the acceptance) — with a hint about the operation name.
-        hint = {
-            "embedding": "the operation name is 'embed'",
-            "summary": "the operation names are 'summarize', 'title', 'merge', "
-                       "'split', 'classify', 'describe'",
-        }[operation]
-        print(f"note: '{operation}' is the legacy slot-group name — {hint} "
-              f"(the same channel)", file=sys.stderr, flush=True)
-        # The role of the legacy group: the group of the summarizer.
-        operation = "summarize" if operation == "summary" else "embed"
 
     models = tuple(args.model) or DEFAULT_MODELS
     server = FakeSlotServer((args.host, args.port), args.mode, models, args.verbose,

@@ -24,8 +24,10 @@ hooks it calls — the parts that made the two scenarios red.
 
 from __future__ import annotations
 
+import ast
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -226,7 +228,7 @@ def test_slot_gate_accepts_the_operation_names() -> None:
         ("classify", "lsb-test-model-proxy-classify"),
         ("judge", "lsb-test-model-proxy-judge"),
         ("embed", "lsb-test-model-proxy-embed"),
-        ("decision", "lsb-test-model-proxy-decision"),
+        ("decision", "lsb-test-model-proxy-dec"),
     ):
         proc = _run("slot_gate.sh", "--dry-run", "off", operation)
         assert proc.returncode == 0, proc.stderr
@@ -302,6 +304,21 @@ def test_fake_slot_accepts_the_operation_names() -> None:
     assert "invalid choice" in proc.stderr
 
 
+def test_fake_slot_refuses_the_name_of_a_group() -> None:
+    """The names of the old slot groups are not operations any more.
+
+    The stub plays the role of an OPERATION (release 3.10.0): a group name is
+    a usage error (the code is 2), not a quiet alias of an operation.
+    """
+    for group in ("summary", "embedding"):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "fake_slot.py"), "--operation", group],
+            cwd=REPO_ROOT, capture_output=True, text=True, timeout=60,
+        )
+        assert proc.returncode == 2, group
+        assert "is not an operation" in proc.stderr, proc.stderr
+
+
 def test_fake_slot_answers_in_the_role_of_the_operation() -> None:
     """The operation picks the role of the answer: the judge — the verdict."""
     from scripts.fake_slot import FakeSlotServer, _chat_answer
@@ -331,6 +348,58 @@ def test_fake_slot_answers_in_the_role_of_the_operation() -> None:
 
 
 # --- 4. the one mode ------------------------------------------------------------
+
+
+def _runner_hook_instructions() -> list[list[str]]:
+    """The commands of the hook that the runner tells the operator to set.
+
+    They are read from the source of the runner (the strings are joined by the
+    parser — the instructions are written across several lines): the runner is
+    the single source of truth, the test follows it.
+    """
+    tree = ast.parse((SCRIPTS / "e2e_release32.py").read_text(encoding="utf-8"))
+    commands: list[list[str]] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            continue
+        for match in re.finditer(r"scripts/slot_fake\.sh ([a-z0-9][a-z0-9 \-]*)",
+                                 node.value):
+            tokens = match.group(1).split()
+            if not tokens:
+                continue
+            if tokens[0] in {"on", "off", "status"}:
+                if (len(tokens) == 2 and not tokens[1].startswith("decision-")):
+                    # A template: the runner appends the operation of the branch.
+                    tokens.append("judge")
+            else:
+                # A bare mode template: the runner appends the operation too.
+                tokens = ["on", tokens[0], "judge"]
+            commands.append(tokens)
+    return commands
+
+
+def test_the_instructions_of_the_runner_are_accepted_by_the_hook() -> None:
+    """The instructions the runner prints are the ones the hook accepts.
+
+    The hook of the contour takes the OPERATIONS (release 3.10.0): an
+    instruction that names a slot GROUP is refused by the hook (the code is 2)
+    — the runner must not print such an instruction.
+    """
+    commands = _runner_hook_instructions()
+    assert commands, "the runner prints no instruction of the hook"
+
+    for tokens in commands:
+        for token in tokens:
+            assert token not in {"summary", "embedding"}, tokens
+
+    env = {
+        "SLOT_FAKE_PROJECT_DIR": str(REPO_ROOT),
+        "SLOT_FAKE_COMPOSE": "docker-compose.yml",
+        "SLOT_FAKE_APP_CONTAINER": "lsb-not-a-container-for-the-test",
+    }
+    for tokens in commands:
+        proc = _run("slot_fake.sh", "--dry-run", *tokens, env=env)
+        assert proc.returncode == 0, (tokens, proc.stderr)
 
 
 def test_the_scenarios_read_the_names_of_the_operations() -> None:

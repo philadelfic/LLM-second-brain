@@ -2,8 +2,8 @@
 
 Маркер `integration` (pyproject). Сервер векторизации берётся из env
 `LIVE_EMBED_URL` (дефолт — рабочий адрес REQUIREMENTS §4); модель и
-размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings; в режиме
-`operation` — `EMBED_MODEL`, LSBN-S-19), размерность проверок —
+размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings), размерность
+проверок —
 `LIVE_EMBED_DIM`; суммаризатор — из
 `LIVE_SUMMARIZE_URL`/`LIVE_SUMMARIZE_MODEL` (дефолт localhost, lfm2.5:latest).
 Запускать удобнее раннером `scripts/run_live_tests.sh` — он выставляет env

@@ -1614,22 +1614,21 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
               f"{stat}")
     # The surface of the OPERATIONS is the primary one (release 3.10.0: the
     # groups are gone) — the scenarios read the operations.
-    if True:
-        for queue in OPERATION_QUEUES:
-            stat = queue_stat(snapshot, queue)
-            check(f"/health.queues reports the operation queue {queue} "
-                  "with waiting/attention",
-                  stat is not None and "waiting" in stat and "attention" in stat,
-                  f"{stat}")
-        for operation in OPERATION_SLOTS:
-            stat = slot_stat(snapshot, operation)
-            check(f"/health.slots reports the operation {operation} "
-                  "(ok/last_outcome/paused_until/attention/diagnostics)",
-                  stat is not None
-                  and {"ok", "last_outcome", "paused_until", "attention",
-                       "last_finish_reason", "last_budget",
-                       "last_budget_source", "last_had_thinking"} <= set(stat),
-                  f"{stat}")
+    for queue in OPERATION_QUEUES:
+        stat = queue_stat(snapshot, queue)
+        check(f"/health.queues reports the operation queue {queue} "
+              "with waiting/attention",
+              stat is not None and "waiting" in stat and "attention" in stat,
+              f"{stat}")
+    for operation in OPERATION_SLOTS:
+        stat = slot_stat(snapshot, operation)
+        check(f"/health.slots reports the operation {operation} "
+              "(ok/last_outcome/paused_until/attention/diagnostics)",
+              stat is not None
+              and {"ok", "last_outcome", "paused_until", "attention",
+                   "last_finish_reason", "last_budget",
+                   "last_budget_source", "last_had_thinking"} <= set(stat),
+              f"{stat}")
     info(f"model slots at the start: embedding_ok={snapshot.get('embedding_ok')}, "
          f"summarizer_ok={snapshot.get('summarizer_ok')}, "
          f"judge_ok={snapshot.get('judge_ok')}")
@@ -2463,8 +2462,8 @@ async def future_block_todo() -> None:
            "LSB_SLOT_AUTH_FIX_CMD='scripts/slot_fake.sh on ok'; "
            "LSB_JUDGE_OFFCONTRACT_CMD='scripts/slot_fake.sh on offcontract judge', "
            "LSB_JUDGE_OFFCONTRACT_FIX_CMD='scripts/slot_fake.sh off'; "
-           "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summary "
-           "judge', LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok summary judge'; "
+           "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summarize "
+           "judge', LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok summarize judge'; "
            "LSB_DECISION_ON_CMD='scripts/slot_fake.sh on decision-ok', "
            "LSB_DECISION_UNSUPPORTED_CMD='scripts/slot_fake.sh on "
            "decision-unsupported', LSB_DECISION_OFF_CMD='scripts/slot_fake.sh on "
@@ -2591,10 +2590,10 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
                "restart with SUMMARIZE_NUM_PREDICT=0 / SUMMARIZE_CONTEXT_TOKENS set and a "
                "working slot: the notes waiting for a summary must get it and the "
                "judge queue must drain by itself. scripts/slot_fake.sh: "
-               "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summary "
+               "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summarize "
                "judge' (SLOT_FAKE_MODEL_TYPE / SLOT_FAKE_NUM_PREDICT "
                "tune the tight budget), LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok "
-               "summary judge' (the raised budget is the stock env: the re-creation "
+               "summarize judge' (the raised budget is the stock env: the re-creation "
                "drops the tight knobs and changes the slot fingerprint, which "
                "releases the frozen pair)")
         return

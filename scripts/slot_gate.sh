@@ -64,7 +64,9 @@
 #                    that operation — e.g. SLOT_GATE_PROXY_SUMMARIZE_CONTAINER
 #                    (default: lsb-test-model-proxy-summarize). EVERY operation
 #                    has its OWN proxy container, so muting one operation never
-#                    closes the channel of a neighbour.
+#                    closes the channel of a neighbour. The decision channel is
+#                    not an operation of the registry: it has its own knob and
+#                    its own name (see below).
 #   SLOT_GATE_PROXY_DEC_CONTAINER    (docker only) proxy container of the DECISION
 #                    operation (default: lsb-test-model-proxy-dec). Ветвь `judge`
 #                    сценария 2 глушит его вместе с судьёй: решение по паре
@@ -288,6 +290,17 @@ ipt_text() {
 # и ту же модель, но идут через разные контейнеры).
 proxy_for_operation() {
     local op="$1" key
+    # The decision channel is NOT an operation of the registry: it has its own
+    # knob and its own name in the contour (`...-dec`) — the generic
+    # `<OPERATION>` knob names the operations of the registry only.
+    if [[ "$op" == "decision" ]]; then
+        if [[ -n "${SLOT_GATE_PROXY_DEC_CONTAINER:-}" ]]; then
+            printf '%s' "${SLOT_GATE_PROXY_DEC_CONTAINER}"
+        else
+            printf '%s%s' "$PROXY_CONTAINER_PREFIX" "dec"
+        fi
+        return 0
+    fi
     key="SLOT_GATE_PROXY_$(printf '%s' "$op" | tr '[:lower:]' '[:upper:]')_CONTAINER"
     if [[ -n "${!key:-}" ]]; then
         printf '%s' "${!key}"
@@ -566,8 +579,7 @@ gate_iptables() {
 
     for slot in "${WANTED[@]}"; do
         # The name of the target: a single target - the name of the operation
-        # (its env matters more than the env of the group), `all` - the name of
-        # the slot group.
+        # (the env of THAT operation), `all` - every operation of the registry.
         target_name="$slot"
         [[ "$TARGET" != "all" ]] && target_name="$TARGET"
         found=0
@@ -666,7 +678,7 @@ gate_iptables() {
     done
     echo "container $CONTAINER: ${container_ips[*]}"
 
-    # Уникальные цели: summary и judge часто сидят на одном адресе — правило одно.
+    # Уникальные цели: две операции часто сидят на одном адресе — правило одно.
     for entry in "${slots[@]}"; do
         read -r _slot host port <<<"$entry"
         for ip in "${container_ips[@]}"; do
