@@ -21,7 +21,7 @@ from fakes import clear_seeded_skills
 
 from app.config import get_settings
 from app.main import create_app
-from app.services import operations, repair_stats
+from app.services import llm_client, operations, repair_stats
 from app.services.operations import GENERATIVE_OPERATIONS, operations_health
 from app.services.round_journal import RoundJournal
 from app.services.worker import ensure_worker_jobs_schema
@@ -53,6 +53,9 @@ REPAIR_FIELDS = {
     "counters",
 }
 
+#: The default context window of an operation (`slot_budget`).
+DEFAULT_CONTEXT_TOKENS = 32768
+
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
@@ -79,12 +82,21 @@ def health_client(settings):
 
 @pytest.fixture(autouse=True)
 def _clean_counters():
-    """The counters and the mirror are global - every test starts clean."""
+    """The counters and the mirror are global - every test starts clean.
+
+    The degradation of the budget mode (the state of the process) and the
+    samples of the watchdog are global too - they are cleaned before and
+    after the test (I-1, nit 3).
+    """
     repair_stats.reset()
     operations._repair_mirror().reset()
+    llm_client.reset_budget_degradation()
+    llm_client.reset_watchdog()
     yield
     repair_stats.reset()
     operations._repair_mirror().reset()
+    llm_client.reset_budget_degradation()
+    llm_client.reset_watchdog()
 
 
 # --- criterion 1: the fields of spec 6.9 -------------------------------------
@@ -119,10 +131,85 @@ def test_embed_has_no_repair_fields(settings):
 
 
 def test_the_defects_are_only_of_the_summary(settings):
-    """The defects belong to the summary alone (design 4.7)."""
+    """The defects belong to the summary alone (design 4.7).
+
+    I-2: the composition is the kinds of the violations; `cap_summary` is not
+    emitted - the writer of that counter does not exist in the branch (P-15b),
+    a zero of a counter nobody writes is a lie.
+    """
     block = operations_health(settings)
-    assert block["summarize"]["defects"]["cap_summary"] == 0
+    assert block["summarize"]["defects"] == {}
     assert "defects" not in block["title"]
+
+
+def test_the_defects_are_the_kinds_of_the_violations(settings):
+    """The composition of the defects is fixed (I-2, M-1/M4).
+
+    The counter of the kinds is global (it counts the violations of every
+    operation) - the delta from the canon is declared in the report of the
+    step.
+    """
+    repair_stats.note_defect("too_long")
+    repair_stats.note_defect("low_coverage")
+    block = operations_health(settings)
+    assert block["summarize"]["defects"] == {"too_long": 1, "low_coverage": 1}
+    assert "cap_summary" not in block["summarize"]["defects"]
+    assert "defects" not in block["title"]
+
+
+def test_the_budget_mode_is_the_effective_one(settings, monkeypatch):
+    """I-1: the mode of the budget is the EFFECTIVE one.
+
+    The provider rejected a request of the operation without a limit: the
+    call goes in `capped` for the lifetime of the process - the health must
+    show the same mode and the reason `provider_rejected_unlimited`
+    (spec 6.6, design 4.7).
+    """
+    entry = operations_health(settings)["summarize"]
+    assert entry["budget_mode"] == "unlimited"
+    assert entry["budget_mode_reason"] is None
+
+    monkeypatch.setattr(llm_client, "_CAPPED_OPERATIONS", {"summarize"})
+    entry = operations_health(settings)["summarize"]
+    assert entry["budget_mode"] == "capped"
+    assert entry["budget_mode_reason"] == "provider_rejected_unlimited"
+
+
+def test_the_budget_mode_and_its_reason_follow_the_configuration(
+    settings, monkeypatch
+):
+    """The mode of the budget and its reason are the values of the canon (6.6)."""
+    monkeypatch.setenv("SUMMARIZE_BUDGET_MODE", "capped")
+    get_settings.cache_clear()
+    entry = operations_health(get_settings())["summarize"]
+    assert entry["budget_mode"] == "capped"
+    assert entry["budget_mode_reason"] == "operator_flag"
+
+
+def test_the_average_of_the_rounds_is_the_mean_of_the_jobs(settings):
+    """M-1/M3: the average of the rounds is a number, not a zero."""
+    repair_stats.finish_job(repair_stats.OUTCOME_OK, 2)
+    repair_stats.finish_job(
+        repair_stats.OUTCOME_QUARANTINE, 1, stop_reason="rounds_exhausted"
+    )
+    entry = operations_health(settings)["summarize"]
+    assert entry["rounds_avg"] == 1.5
+
+
+def test_the_active_soft_deadline_is_visible(settings, monkeypatch):
+    """M-1/M5: the soft deadline is a number when it acts (spec 6.7)."""
+    monkeypatch.setenv("SUMMARIZE_WATCHDOG_SEC", "1")
+    get_settings.cache_clear()
+    entry = operations_health(get_settings())["summarize"]
+    assert entry["watchdog_sec"] == 30.0
+
+
+def test_the_window_and_the_rounds_come_from_the_specification(settings):
+    """M-1/M6/M11: the window and the rounds of the cycle are the values."""
+    entry = operations_health(settings)["summarize"]
+    assert entry["context_tokens"] == DEFAULT_CONTEXT_TOKENS
+    assert entry["context_source"] == "default"
+    assert entry["max_rounds"] == 3
 
 
 def test_the_soft_deadline_is_inactive_without_the_samples(settings):

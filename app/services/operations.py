@@ -559,6 +559,9 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
 
     """
     block: dict[str, dict[str, object]] = {}
+    # M-3: ONE snapshot of the repair per call - the eight blocks of one
+    # answer cannot show different jobs.
+    repair, defect_counts = _repair_snapshot()
     for operation in OPERATION_NAMES:
         values, sources = resolve_operation(operation, settings)
         entry: dict[str, object] = {
@@ -570,10 +573,10 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
         # LSBN-F-42 (P-23): the repair part of the block (spec 6.9, design
         # 4.7) - the mode of the budget, the window, the rounds of the last
         # job, the counters of the outcomes and the last repair reason.
-        entry.update(_operation_repair(operation, settings))
+        entry.update(_operation_repair(operation, settings, repair))
         if operation == "summarize":
             # The defects belong to the summary alone (design 4.7).
-            entry["defects"] = _summary_defects()
+            entry["defects"] = _summary_defects(defect_counts)
         block[operation] = entry
     return block
 
@@ -607,19 +610,25 @@ class _RepairMirror(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if getattr(record, "event", None) != REPAIR_RESULT_EVENT:
             return
-        violation = getattr(record, "violation", None)
-        detail: dict[str, object] | None = None
-        if isinstance(violation, dict):
-            detail = {
-                key: violation.get(key) for key in ("kind", "need", "got", "part")
-            }
-        with self._lock:
-            self._last = {
-                "rounds": int(getattr(record, "rounds", 0) or 0),
-                "outcome": getattr(record, "outcome", None),
-                "stop_reason": getattr(record, "stop_reason", None),
-                "detail": detail,
-            }
+        try:
+            violation = getattr(record, "violation", None)
+            detail: dict[str, object] | None = None
+            if isinstance(violation, dict):
+                detail = {
+                    key: violation.get(key) for key in ("kind", "need", "got", "part")
+                }
+            with self._lock:
+                self._last = {
+                    "rounds": int(getattr(record, "rounds", 0) or 0),
+                    "outcome": getattr(record, "outcome", None),
+                    "stop_reason": getattr(record, "stop_reason", None),
+                    "detail": detail,
+                }
+        except Exception:  # pragma: no cover - a handler must not raise
+            # A handler of the journal channel must not let an exception out:
+            # it would break the call of the worker - the terminal record of
+            # the job (D-9) and the counter of the job would be lost.
+            self.handleError(record)
 
     def last(self) -> dict[str, object] | None:
         """The last finished job - a copy of the record (None - no job yet)."""
@@ -648,39 +657,57 @@ def _last_repair_reason(last: dict[str, object] | None) -> str | None:
     """The reason of the last job (spec 6.9): the stop reason or the kind.
 
     A valid answer in the first round - None; a stop - the stop reason; a
-    repaired answer - the kind of the last eliminated violation.
+    repaired answer - the kind of the last eliminated violation; a termination
+    the cycle could not classify (no stop reason) - `runaway`, the same rule
+    as the counter of the job (`repair_stats.outcome_counter`).
     """
     if not last:
         return None
-    if last.get("outcome") == repair_stats.OUTCOME_OK:
+    outcome = last.get("outcome")
+    if outcome == repair_stats.OUTCOME_OK:
         return None
     stop_reason = last.get("stop_reason")
     if stop_reason:
         return str(stop_reason)
     detail = last.get("detail")
     kind = detail.get("kind") if isinstance(detail, dict) else None
-    return str(kind) if kind else None
+    if kind:
+        return str(kind)
+    if outcome == repair_stats.OUTCOME_REPAIR_OK:
+        return None
+    # An unclassified termination (a quarantine without a stop reason, a
+    # transport failure) - the counter of the job is `runaway` too.
+    return repair_stats.COUNTER_RUNAWAY
 
 
-def _repair_snapshot() -> dict[str, object]:
+def _repair_snapshot() -> tuple[dict[str, object], dict[str, int]]:
     """The repair part of the snapshot (spec 6.9, design 4.7).
 
     The counters are the SIX outcomes of the CODE (`repair_stats.COUNTER_NAMES`
     - the sixth is `off_contract`; the fork QA-E-1: the canon of spec 6.9 still
     names five, the canon is fixed at the gate).
+
+    The snapshot is taken ONCE per `operations_health` call (M-3): the
+    counters and the mirror are read together, so the eight blocks of one
+    answer cannot show different jobs. Returns the fields of the block and the
+    counts of the violations.
     """
     stats = repair_stats.snapshot()
     last = _repair_mirror().last()
-    return {
+    fields: dict[str, object] = {
         "counters": dict(stats["counters"]),
         "rounds_avg": stats["avg_rounds"],
         "rounds_last": int(last["rounds"]) if last else 0,
         "last_repair_reason": _last_repair_reason(last),
         "last_repair_detail": last["detail"] if last else None,
     }
+    defects = {str(kind): int(count) for kind, count in stats["defects"].items()}
+    return fields, defects
 
 
-def _operation_repair(operation: str, settings: "Settings") -> dict[str, object]:
+def _operation_repair(
+    operation: str, settings: "Settings", repair: dict[str, object]
+) -> dict[str, object]:
     """The repair part of the operation's entry (spec 6.9, design 4.7).
 
     The mode of the budget and its reason come from the client's spec (the
@@ -688,13 +715,26 @@ def _operation_repair(operation: str, settings: "Settings") -> dict[str, object]
     the same spec (`window_tokens` + `context_source`), and the soft deadline
     from the client's watchdog. The client is imported lazily: it imports this
     module.
+
+    I-1: the mode shown is the EFFECTIVE one - the degradation of the process
+    (the provider rejected a request without a limit) is applied here too, the
+    same way `SlotClient._budgets` applies it: the operation goes in `capped`
+    for the lifetime of the process and the reason is
+    `provider_rejected_unlimited` (spec 6.6, design 4.7).
     """
     from app.services import llm_client  # the client imports this module
 
     spec, _sources = llm_client.SlotSpec.for_operation(operation, settings)
+    budget_mode = spec.budget_mode
+    budget_mode_reason = spec.budget_mode_reason
+    if operation in llm_client.capped_operations():
+        # The provider rejected a request of this operation without a limit:
+        # the call goes in `capped` for the lifetime of the process.
+        budget_mode = "capped"
+        budget_mode_reason = "provider_rejected_unlimited"
     entry: dict[str, object] = {
-        "budget_mode": spec.budget_mode,
-        "budget_mode_reason": spec.budget_mode_reason,
+        "budget_mode": budget_mode,
+        "budget_mode_reason": budget_mode_reason,
         "context_tokens": spec.window_tokens,
         "context_source": spec.context_source,
     }
@@ -707,16 +747,25 @@ def _operation_repair(operation: str, settings: "Settings") -> dict[str, object]
     )
     entry["max_rounds"] = spec.max_rounds
     entry["watchdog_sec"] = deadline if kind == "soft" else None
-    entry.update(_repair_snapshot())
+    entry["counters"] = dict(repair["counters"])
+    for key, value in repair.items():
+        if key != "counters":
+            entry[key] = value
     return entry
 
 
-def _summary_defects() -> dict[str, int]:
-    """The defects of the summary (design 4.7) - `cap_summary` and the kinds."""
-    defects: dict[str, int] = {"cap_summary": 0}
-    for kind, count in repair_stats.snapshot()["defects"].items():
-        defects[str(kind)] = int(count)
-    return defects
+def _summary_defects(defects: dict[str, int]) -> dict[str, int]:
+    """The defects of the summary (design 4.7) - the kinds of the violations.
+
+    I-2: the canon (spec 6.9, design 4.7) names `cap_summary` - the writer of
+    that counter does not exist in the branch (the task of the fuse, P-15b),
+    so the key is NOT emitted: a zero of a counter nobody writes is a lie. The
+    kinds of the violations are the counters of the process
+    (`repair_stats.note_defect`) - the counter is GLOBAL (it counts the
+    violations of every operation); the delta from the canon is declared in
+    the report of the step.
+    """
+    return dict(defects)
 
 
 def _settings_class() -> type["Settings"]:
