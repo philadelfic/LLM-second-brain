@@ -94,6 +94,10 @@ def _settings(
     get_settings.cache_clear()
     resolved = get_settings()
     init_db(resolved)
+    # Leave the cache EMPTY (as make_settings in test_summary_service does):
+    # a later test without its own env must re-resolve the settings, not
+    # inherit this file's mock hosts and MAX_ROUNDS.
+    get_settings.cache_clear()
     return resolved
 
 

@@ -75,6 +75,10 @@ def _settings(
         monkeypatch.setenv(key, value)
     get_settings.cache_clear()
     resolved = get_settings()
+    # Оставить кэш ПУСТЫМ (как make_settings в test_summary_service): тесты
+    # без своего env должны переразрешить настройки, а не получить мок-хосты
+    # и MAX_ROUNDS этого файла.
+    get_settings.cache_clear()
     return resolved
 
 
