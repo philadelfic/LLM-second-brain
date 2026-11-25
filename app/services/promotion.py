@@ -13,7 +13,8 @@
     2. **Description generation**: an LLM over 2–3 of the group's summaries (the
        Describer — the summarization model, a small num_predict, think:false — the
        Step-4 classifier pattern); the ≤2-sentences descriptions contract is held
-       by a truncation to 2 sentences.
+       by the shared repair cycle: a claim in the thread, a quarantine otherwise
+       (release 3.10.0, P-21 — no silent truncation).
     3. **The cosine anti-synonymy prefilter**: the candidate description's
        embedding against the descriptions of all registry nodes; cosine ≥
        NAMESPACE_SYNONYM_SIMILARITY (0.85) → a merge WITHOUT an LLM (the Phase 8
@@ -54,7 +55,6 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -62,13 +62,18 @@ import httpx
 
 from app.config import Settings
 from app.services.llm_client import CHECK_OK, LLMClient, LLMError, SlotSpec
-from app.services.namespaces import (
-    NamespaceService,
-    count_sentences,
-)
-from app.services.operations import operation_think
+from app.services.namespaces import NamespaceService, NamespaceValidationError
+from app.services.operations import OPERATION_REGISTRY, operation_think
 from app.services.prompts import PromptRegistry
+from app.services.repair import (
+    STATUS_OK,
+    RepairError,
+    RepairOutcome,
+    outcome_for,
+    repair,
+)
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
+from app.services.validators import ValidationContext
 from app.storage.db import DEFAULT_NAMESPACE, session, transaction
 
 # The candidate's descriptions are built from summaries: top by confidence, deterministically.
@@ -102,9 +107,18 @@ class DescriberError(RuntimeError):
         message: str,
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
+        rounds: int | None = None,
+        stop_reason: str | None = None,
+        violation: Any = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
+        # Release 3.10.0 (P-21): the quarantine of the repair cycle — the
+        # number of rounds, the stop reason and the last violation with its
+        # numbers (the trigger puts them into `promotion_failed`).
+        self.rounds = rounds
+        self.stop_reason = stop_reason
+        self.violation = violation
 
 
 class StructureJudgeError(RuntimeError):
@@ -122,9 +136,16 @@ class StructureJudgeError(RuntimeError):
         message: str,
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
+        rounds: int | None = None,
+        stop_reason: str | None = None,
+        violation: Any = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
+        # Release 3.10.0 (P-21): the same quarantine fields as DescriberError.
+        self.rounds = rounds
+        self.stop_reason = stop_reason
+        self.violation = violation
 
 
 class Verdict:
@@ -135,6 +156,115 @@ class Verdict:
     def __init__(self, action: str, target: str | None = None) -> None:
         self.action = action
         self.target = target
+
+
+def _run_operation_repair(
+    operation: str,
+    call: Callable[[tuple[tuple[str, str], ...]], Any],
+    system: str,
+    user_text: str,
+    sources: tuple[str, ...],
+    domain: str,
+    slug: str,
+    path: str,
+    llm: LLMClient,
+) -> RepairOutcome:
+    """The shared `repair()` cycle of one service job (P-21): `carrier = "none"`.
+
+    Both services (`describe`, `structure_judge`) come here: one cycle, one
+    validator source (`OPERATION_REGISTRY`), one carrier decision (OQ-3 — the
+    candidate is not advanced in this run, a retry is at the next run).
+    """
+    spec = OPERATION_REGISTRY[operation]
+    validator = spec.validator
+    if validator is None:  # pragma: no cover - the registry always binds one
+        raise RuntimeError(f"{operation}: the operation has no validator")
+    slot = llm.spec
+    return repair(
+        call,
+        system,
+        user_text,
+        validator,
+        ValidationContext(operation=operation, contract=spec.contract),
+        operation=operation,
+        job=f"promotion:{path}",
+        max_rounds=slot.max_rounds,
+        subject=path,
+        carrier="none",
+        ids={"domain": domain, "slug": slug},
+        sources=sources,
+        model=slot.model,
+        provider=slot.provider,
+        model_type=slot.model_type,
+        budget_mode=slot.budget_mode,
+        budget_mode_reason=slot.budget_mode_reason,
+    )
+
+
+def _rounds_word(rounds: int | None) -> str:
+    """The Russian plural of «раунд» (the form is unambiguous for 1/2/5)."""
+    count = rounds or 0
+    if count % 10 == 1 and count % 100 != 11:
+        return "раунд"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "раунда"
+    return "раундов"
+
+
+def _quarantine_error(
+    error_class: type[DescriberError] | type[StructureJudgeError],
+    operation: str,
+    path: str,
+    outcome: RepairOutcome,
+) -> DescriberError | StructureJudgeError:
+    """The service error of a quarantine (P-21, AC-39.10).
+
+    The message names the stop reason, the rounds and the last violation with
+    its numbers; the fields travel on the exception for `promotion_failed`.
+    """
+    violation = outcome.violations[0] if outcome.violations else None
+    parts = [
+        f"{operation}: ответ не принят за {outcome.rounds} "
+        f"{_rounds_word(outcome.rounds)}",
+        f"stop_reason={outcome.stop_reason}",
+        f"path={path}",
+    ]
+    if violation is not None:
+        parts.append(f"violation={violation.kind}")
+        if violation.need is not None or violation.got is not None:
+            parts.append(f"need={violation.need} got={violation.got}")
+        if violation.part is not None:
+            parts.append(f"part={violation.part}")
+        if violation.detail:
+            parts.append(f"detail={violation.detail}")
+    return error_class(
+        ", ".join(parts),
+        outcome=outcome_for(outcome.stop_reason),
+        rounds=outcome.rounds,
+        stop_reason=outcome.stop_reason,
+        violation=violation,
+    )
+
+
+def _failure_fields(error: BaseException) -> dict[str, Any]:
+    """The fields of `promotion_failed` (P-21): stop reason, violation, numbers."""
+    fields: dict[str, Any] = {
+        "rounds": getattr(error, "rounds", None),
+        "stop_reason": getattr(error, "stop_reason", None),
+    }
+    violation = getattr(error, "violation", None)
+    if violation is not None:
+        fields.update(
+            {
+                "violation": violation.kind,
+                "need": violation.need,
+                "got": violation.got,
+                "part": violation.part,
+                "parts": list(violation.parts),
+                "detail": violation.detail,
+            }
+        )
+    return fields
 
 
 class Describer(Protocol):
@@ -179,8 +309,10 @@ class DescriptionService:
             A separate small call (think:false, num_predict 128) — the Step-4
             classifier pattern: the same model as summarization, one slot client
             (Phase 11: the summary slot's LLMClient; ollama calls are serialized by
-            ollama_slot). An overly long answer is trimmed to 2 sentences — the
-            descriptions contract is held by mechanics, not by hoping in the model.
+            ollama_slot). The descriptions contract is held by the shared repair
+            cycle of the `describe` operation (release 3.10.0, P-21): a claim goes
+            into the thread, a quarantine leaves the candidate without a
+            description.
     """
 
     def __init__(
@@ -210,18 +342,38 @@ class DescriptionService:
         self.last_attempt_ok: bool | None = None
 
     def describe(self, summaries: list[str], slug: str, domain: str) -> str:
-        """The new node's description from the group's summaries (≤2 sentences)."""
+        """The new node's description from the group's summaries (≤2 sentences).
+
+                Release 3.10.0 (P-21, LSBN-F-40 / AC-39.10): the call goes
+                through the shared `repair()` cycle with `carrier = "none"`
+                (OQ-3 — the candidate is its own carrier: it is not advanced in
+                this run, a retry is at the next run). The validator of the
+                operation checks AND parses the answer; a quarantine is
+                `DescriberError` with the stop reason, the round count and the
+                last violation.
+        """
         if not summaries:
             raise ValueError("describe: ожидается непустой список суммари")
-        try:
-            content = self._llm.chat(
-                self._prompts.describe_system,
-                self._prompts.describe_user.format(
-                    domain=domain,
-                    slug=slug,
-                    summaries="\n".join(f"- {s}" for s in summaries),
-                ),
+        system = self._prompts.describe_system
+        user_text = self._prompts.describe_user.format(
+            domain=domain,
+            slug=slug,
+            summaries="\n".join(f"- {s}" for s in summaries),
+        )
+        path = f"{domain}/{slug}"
+
+        def call(pairs: tuple[tuple[str, str], ...]):
+            return self._llm.chat_result(
+                system,
+                user_text,
                 operation="describe",  # LSBN-F-34: the budget/think — the operation chain
+                followups=pairs,
+            )
+
+        try:
+            outcome = _run_operation_repair(
+                "describe", call, system, user_text, tuple(summaries),
+                domain, slug, path, self._llm,
             )
         except LLMError as exc:
             # The client text is preserved: HTTP status, the slot address, the
@@ -232,8 +384,20 @@ class DescriptionService:
             raise DescriberError(
                 str(exc), outcome=classify_llm_error(exc)
             ) from exc
+        except RepairError as exc:
+            # A validator wiring bug (NFR-11): the job is already journaled with
+            # its traceback; the candidate behaves as after any failure.
+            self.last_attempt_ok = False
+            raise DescriberError(
+                str(exc),
+                outcome=outcome_for(exc.stop_reason),
+                stop_reason=exc.stop_reason,
+            ) from exc
+        if outcome.status != STATUS_OK:
+            self.last_attempt_ok = False
+            raise _quarantine_error(DescriberError, "describe", path, outcome)
         self.last_attempt_ok = True
-        return self._trim(content)
+        return str(outcome.value)
 
     def close(self) -> None:
         """Close resources (interface-compatible with the other clients)."""
@@ -250,41 +414,8 @@ class DescriptionService:
         """
         return self._llm.check()
 
-    # --- internal -------------------------------------------------------------
-
-    @staticmethod
-    def _trim(content: str) -> str:
-        """Normalize and trim to 2 sentences (the descriptions contract).
-
-                    The model may ignore "1–2 sentences" — we hold the contract by
-                    trimming: the first two sentences, the rest is dropped. An empty
-                    result — DescriberError (a node without a description never exists).
-        """
-        text = " ".join(content.split())
-        if not text:
-            raise DescriberError("пустое описание узла")
-        sentences = [part.strip() for part in re.split(r"[.!?]+(?:\s|$)", text)]
-        sentences = [part for part in sentences if part]
-        if not sentences:
-            raise DescriberError(f"описание без предложений: {content[:120]}")
-        if len(sentences) > 2:
-            sentences = sentences[:2]
-        trimmed = ". ".join(sentences)
-        if not trimmed.endswith((".", "!", "?")):
-            trimmed += "."
-        if count_sentences(trimmed) > 2:  # a safety net: the ≤2-sentences contract
-            raise DescriberError(f"описание не обрезается до 2 предложений: {trimmed[:120]}")
-        return trimmed
-
 
 # --- structure judge (the dedup judge's model, the Phase 8 pattern) --------
-
-# The MERGE verdict's target path: slugs of latin/digits/hyphen, a path of 1..3 levels
-# (lsb-0005-03: node nesting up to depth 3).
-VERDICT_PATH_RE = re.compile(
-    r"[a-z0-9]+(?:-[a-z0-9]+)*"
-    r"(?:/[a-z0-9]+(?:-[a-z0-9]+)*){0,2}"
-)
 
 
 class StructureJudgeService:
@@ -337,25 +468,37 @@ class StructureJudgeService:
         nearest_path: str | None,
         nearest_cosine: float | None,
     ) -> Verdict:
-        """A verdict on a candidate: CREATE / MERGE <path> / REJECT."""
-        try:
-            content = self._llm.chat(
-                self._prompts.structure_judge_system,
-                self._prompts.structure_judge_user.format(
-                    domain=domain,
-                    slug=slug,
-                    description=description,
-                    nodes="\n".join(
-                        f"- {node['path']}: {node['description']}"
-                        for node in existing
-                    )
-                    or "(нет)",
-                    nearest=(
-                        f"{nearest_path} (косинус {nearest_cosine:.2f})"
-                        if nearest_path is not None
-                        else "нет близких узлов"
-                    ),
-                ),
+        """A verdict on a candidate: CREATE / MERGE <path> / REJECT.
+
+                Release 3.10.0 (P-21, LSBN-F-40 / AC-39.10): the verdict is
+                produced by the shared `repair()` cycle with `carrier = "none"`
+                (OQ-3 — the candidate is not advanced in this run). The
+                validator of the operation checks AND parses the answer
+                (spec 6.2): `MERGE` without a path is a claim `missing_path`,
+                not a service-side parse; the parsed pair comes back as the
+                value of the last round.
+        """
+        system = self._prompts.structure_judge_system
+        user_text = self._prompts.structure_judge_user.format(
+            domain=domain,
+            slug=slug,
+            description=description,
+            nodes="\n".join(
+                f"- {node['path']}: {node['description']}" for node in existing
+            )
+            or "(нет)",
+            nearest=(
+                f"{nearest_path} (косинус {nearest_cosine:.2f})"
+                if nearest_path is not None
+                else "нет близких узлов"
+            ),
+        )
+        path = f"{domain}/{slug}"
+
+        def call(pairs: tuple[tuple[str, str], ...]):
+            return self._llm.chat_result(
+                system,
+                user_text,
                 # The budget/think — the operation chain (LSBN-F-34):
                 # STRUCTURE_JUDGE_NUM_PREDICT → JUDGE_NUM_PREDICT → auto;
                 # think: NAMESPACE_JUDGE_THINK → STRUCTURE_JUDGE_THINK →
@@ -363,6 +506,13 @@ class StructureJudgeService:
                 num_predict=None,
                 think=self._think(),
                 operation="structure_judge",
+                followups=pairs,
+            )
+
+        try:
+            outcome = _run_operation_repair(
+                "structure_judge", call, system, user_text, (description,),
+                domain, slug, path, self._llm,
             )
         except LLMError as exc:
             # The client text is preserved: HTTP status, the slot address, the
@@ -373,13 +523,21 @@ class StructureJudgeService:
             raise StructureJudgeError(
                 str(exc), outcome=classify_llm_error(exc)
             ) from exc
-        try:
-            verdict = self._parse(content)
-        except StructureJudgeError:
-            self.last_attempt_ok = False  # an unrecognized verdict is also a failure
-            raise
+        except RepairError as exc:
+            # A validator wiring bug (NFR-11): the candidate behaves as after
+            # any failure (no verdict, a retry at the next run).
+            self.last_attempt_ok = False
+            raise StructureJudgeError(
+                str(exc),
+                outcome=outcome_for(exc.stop_reason),
+                stop_reason=exc.stop_reason,
+            ) from exc
+        if outcome.status != STATUS_OK:
+            self.last_attempt_ok = False  # a quarantine is also a failure
+            raise _quarantine_error(StructureJudgeError, "structure_judge", path, outcome)
+        command, target = outcome.value
         self.last_attempt_ok = True
-        return verdict
+        return Verdict(command, target)
 
     def close(self) -> None:
         """Close resources (interface-compatible with the other clients)."""
@@ -412,32 +570,6 @@ class StructureJudgeService:
                 shared slot; a thoughtless verdict — 10–50 tokens).
         """
         return operation_think("structure_judge", self._settings)
-
-    @staticmethod
-    def _parse(content: str) -> Verdict:
-        """Parse the CREATE / MERGE <path> / REJECT mark.
-
-                    Markdown-bold is stripped, case does not matter. "MERGE" requires a
-                    target node in the answer: the path is extracted from the original
-                    content (not from the upper-cased) by the slug regexp; without a path —
-                    a failure (an underdefined verdict is never turned into a creation).
-                    An answer without a mark — StructureJudgeError.
-        """
-        upper = " ".join(content.replace("*", " ").upper().split())
-        if "REJECT" in upper:
-            return Verdict("reject")
-        if "MERGE" in upper:
-            match = VERDICT_PATH_RE.search(content.replace("*", ""))
-            if match is None:
-                raise StructureJudgeError(
-                    f"MERGE verdict without target node: {content[:120]}"
-                )
-            return Verdict("merge", match.group(0))
-        if "CREATE" in upper:
-            return Verdict("create")
-        raise StructureJudgeError(
-            f"structure judge gave no verdict CREATE/MERGE/REJECT: {content[:120]}"
-        )
 
 
 # --- the domain trigger -----------------------------------------------------
@@ -710,10 +842,13 @@ class PromotionService:
     ) -> str | None:
         """The full cycle of one candidate: created|merged|rejected|None.
 
-                    None — a describer/judge failure (transport): the candidate stays
-                    WITHOUT a verdict, a retry at the next run (NFR-3); it does not count
-                    in the summary. A returned verdict is always recorded (cooldown):
-                    merged/rejected — into promotions, created — by a registry node.
+                    None — the candidate keeps its state and retries at the next run
+                    (NFR-3): a transport failure of the describer/judge, a quarantine
+                    of the repair cycle (no description/verdict), a verdict with a
+                    target the registry does not accept, or a candidate the registry
+                    refuses to create. A returned verdict is always recorded
+                    (cooldown): merged/rejected — into promotions, created — by a
+                    registry node.
 
                     `judge_enabled` — False: the structural judge is not called
                     (its breaker is closed — release 3.9.0, LSBN-S-8); the candidate
@@ -761,7 +896,7 @@ class PromotionService:
             logger.warning(
                 "promotion: description generation failed — candidate kept",
                 extra={"event": "promotion_failed", "domain": domain, "slug": slug,
-                       "reason": "describer"},
+                       "reason": "describer", **_failure_fields(exc)},
             )
             return None  # no candidate description: a retry — the next run
         self._last_attempt_ok = True
@@ -786,23 +921,21 @@ class PromotionService:
             # records it at the breaker of the `structure_judge` operation. The
             # candidate itself stays as before (without a verdict, a retry at the
             # next run — NFR-3).
-            self._judge_failures.append(
-                {
-                    "reason": "judge",
-                    "domain": domain,
-                    "slug": slug,
-                    "path": path,
-                    "error": exc,
-                }
-            )
-            logger.warning(
-                "promotion: structure judge failed — candidate kept",
-                extra={"event": "promotion_failed", "domain": domain, "slug": slug,
-                       "reason": "judge"},
-            )
+            self._judge_failed(domain, slug, path, exc)
             return None
         if verdict.action == "merge":
-            target = self._namespaces.validate_path(verdict.target or "")
+            try:
+                target = self._namespaces.validate_path(verdict.target or "")
+            except NamespaceValidationError as exc:
+                # P-21 review I-1: a target the registry does not accept (depth
+                # > 3, a segment without latin/digits, nesting under default) is
+                # the JUDGE's refusal, not a run failure. The path contract stays
+                # in ONE place (`NamespaceService.validate_path`): the verdict is
+                # reported as `promotion_failed` (reason=judge), the candidate
+                # stays without a verdict, the other candidates are processed
+                # (NFR-3).
+                self._judge_failed(domain, slug, path, StructureJudgeError(str(exc)))
+                return None
             if target == path:
                 # The judge "merged" the candidate with itself — the verdict is incorrect:
                 # we neither create the candidate nor forbid it forever (no record),
@@ -845,18 +978,56 @@ class PromotionService:
                        "description": description},
             )
             return "rejected"
-        self._create(path, description)
+        if not self._create(path, description):
+            return None
         return "created"
 
-    def _create(self, path: str, description: str) -> None:
-        """Create a provisional leaf and move the group (one UPDATE)."""
-        self._namespaces.create(path, description, status="provisional")
+    def _judge_failed(
+        self, domain: str, slug: str, path: str, error: StructureJudgeError
+    ) -> None:
+        """Record a judge failure of one candidate: the worker's breaker + the event.
+
+                    `promotion_failed` (reason=judge) is the only channel where the
+                    quarantine is visible without the exception's carrier (spec 6.5,
+                    OQ-3): the stop reason, the violation kind and its numbers travel
+                    in `_failure_fields`.
+        """
+        self._judge_failures.append(
+            {
+                "reason": "judge",
+                "domain": domain,
+                "slug": slug,
+                "path": path,
+                "error": error,
+            }
+        )
+        logging.getLogger("app").warning(
+            "promotion: structure judge failed — candidate kept",
+            extra={"event": "promotion_failed", "domain": domain, "slug": slug,
+                   "reason": "judge", **_failure_fields(error)},
+        )
+
+    def _create(self, path: str, description: str) -> bool:
+        """Create a provisional leaf and move the group (one UPDATE); False — refused."""
+        try:
+            self._namespaces.create(path, description, status="provisional")
+        except NamespaceValidationError as exc:
+            # H-5 of the P-21 review: a path/description the registry does not
+            # accept must not cancel the whole run (NFR-3); the candidate keeps
+            # its state, the signal stays in the log.
+            logging.getLogger("app").warning(
+                "promotion: candidate does not pass the registry contract — kept",
+                extra={"event": "promotion_failed", "path": path,
+                       "reason": "invalid_path", **_failure_fields(exc)},
+            )
+            return False
         moved = self._retro_move(path, path)
         logging.getLogger("app").info(
             "promotion: provisional leaf created",
             extra={"event": "node_created", "path": path, "moved": moved,
                    "status": "provisional"},
         )
+        return True
 
     def _merge(self, path: str, canonical: str) -> None:
         """Merge the candidate into the canonical node (one UPDATE + the verdict).

@@ -24,10 +24,7 @@ from app.config import get_settings
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.promotion import (
-    DescriptionService,
-    DescriberError,
     PromotionService,
-    StructureJudgeError,
     StructureJudgeService,
     Verdict,
 )
@@ -336,41 +333,6 @@ class TestMergeIntoRoot:
         assert all(row["hint_path"] == "work" for row in rows)
 
 
-class TestVerdictParsing:
-    """Парсер вердиктов StructureJudgeService (без сети — _parse напрямую)."""
-
-    @pytest.mark.parametrize(
-        ("content", "expected_action", "expected_target"),
-        [
-            ("**CREATE**", "create", None),
-            ("CREATE", "create", None),
-            ("Create", "create", None),
-            ("**REJECT**", "reject", None),
-            ("REJECT", "reject", None),
-            ("**MERGE work/other**", "merge", "work/other"),
-            ("MERGE projects/site", "merge", "projects/site"),
-            ("MERGE work", "merge", "work"),
-            ("MERGE a/b/c", "merge", "a/b/c"),  # глубина-3 (lsb-0005-03)
-        ],
-    )
-    def test_verdicts_recognized(self, content, expected_action, expected_target) -> None:
-        verdict = StructureJudgeService._parse(content)  # type: ignore[arg-type]
-        assert verdict.action == expected_action
-        assert verdict.target == expected_target
-
-    @pytest.mark.parametrize(
-        "content",
-        ["", "I DON'T KNOW", "I think so"],
-    )
-    def test_verdicts_unrecognized_fail(self, content) -> None:
-        with pytest.raises(StructureJudgeError):
-            StructureJudgeService._parse(content)  # type: ignore[arg-type]
-
-    def test_merge_without_target_fails(self) -> None:
-        with pytest.raises(StructureJudgeError):
-            StructureJudgeService._parse("MERGE")  # type: ignore[arg-type]
-
-
 class TestJudgeThinkFlag:
     """NAMESPACE_JUDGE_THINK: флаг think судьи структуры отделён от дедуп-судьи
     (E2E Шага 7: думающий вердикт ~40–60 с на вызов при 20 ток/с и «залипал»,
@@ -427,24 +389,6 @@ class TestJudgeThinkFlag:
         monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "true")
         get_settings.cache_clear()
         assert "think" not in self._payload(get_settings())
-
-
-class TestDescriptionTrim:
-    """Контракт описаний ≤2 предложений держится обрезкой (не надеждой)."""
-
-    def test_long_description_trimmed_to_two_sentences(self) -> None:
-        trimmed = DescriptionService._trim(
-            "Первое предложение о разделе. Второе тоже о нём. "
-            "Третье лишнее! А четвёртое тем более?"
-        )  # type: ignore[arg-type]
-        assert trimmed == "Первое предложение о разделе. Второе тоже о нём."
-
-    def test_short_description_untouched(self) -> None:
-        assert DescriptionService._trim("Одно предложение") == "Одно предложение."  # type: ignore[arg-type]
-
-    def test_empty_description_fails(self) -> None:
-        with pytest.raises(DescriberError):
-            DescriptionService._trim("   ")  # type: ignore[arg-type]
 
 
 class ScaleEmbedder:
