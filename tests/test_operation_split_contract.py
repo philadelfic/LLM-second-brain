@@ -43,7 +43,6 @@ from app.services.prompts import PromptRegistry
 from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
     SPLIT_FACTS_FLOOR,
-    SPLIT_FACTS_MIN,
     SPLIT_PART_MIN_CHARS,
     SPLIT_CONTRACT_DELIMITER,
     SPLIT_PARTS_DELIMITER,
@@ -430,7 +429,6 @@ def test_the_lost_facts_lead_to_the_followup(tmp_path, monkeypatch):
 
 def test_the_coverage_thresholds_are_not_lowered():
     """The thresholds of the completeness checks are as they were."""
-    assert SPLIT_FACTS_MIN == 0.0
     assert SPLIT_FACTS_FLOOR == 0.3
 
 

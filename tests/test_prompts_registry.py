@@ -95,16 +95,14 @@ class TestRegistryApi:
         with pytest.raises(KeyError):
             PromptRegistry().get("no_such_prompt")
 
-    def test_editable_are_exactly_six(self) -> None:
-        """6 редактируемых: + summary_split_system_delimiter (LSBN-S-11 —
-        промпт нарезки нового контракта `parts-by-delimiter`) и
-        + summary_merge_system_delimiter (LSBN-S-12 — промпт слияния того же
-        контракта)."""
+    def test_editable_are_exactly_four(self) -> None:
+        """4 редактируемых (LSBN-S-21, S-19d9: the legacy JSON-contract
+        prompts `summary_merge_system`/`summary_split_system` left the
+        registry - the contract of the operations of the parts is ONE,
+        `parts-by-delimiter`)."""
         assert EDITABLE_PROMPTS == (
             "summary_system",
-            "summary_merge_system",
             "summary_merge_system_delimiter",
-            "summary_split_system",
             "summary_split_system_delimiter",
             "judge_system",
         )
@@ -135,32 +133,22 @@ def _read(dirpath: pathlib.Path, name: str) -> str:
 
 
 class TestFileMechanics:
-    def test_seed_creates_six_editable_files(self, tmp_path: pathlib.Path) -> None:
-        """Первый старт с prompts_dir: ровно 6 редактируемых файла-дефолта."""
+    def test_seed_creates_four_editable_files(self, tmp_path: pathlib.Path) -> None:
+        """Первый старт с prompts_dir: ровно 4 редактируемых файла-дефолта."""
         registry = PromptRegistry(prompts_dir=tmp_path)
         files = sorted(p.name for p in tmp_path.iterdir())
         assert files == [
             "judge_system.txt",
             "seed_meta.json",
-            "summary_merge_system.txt",
             "summary_merge_system_delimiter.txt",
-            "summary_split_system.txt",
             "summary_split_system_delimiter.txt",
             "summary_system.txt",
         ]
         # Содержимое seed-файлов — встроенные тексты (стартовый дефолт).
         assert _read(tmp_path, "summary_system") == registry.summary_system
         assert (
-            _read(tmp_path, "summary_merge_system")
-            == registry.summary_merge_system
-        )
-        assert (
             _read(tmp_path, "summary_merge_system_delimiter")
             == registry.summary_merge_system_delimiter
-        )
-        assert (
-            _read(tmp_path, "summary_split_system")
-            == registry.summary_split_system
         )
         assert (
             _read(tmp_path, "summary_split_system_delimiter")
@@ -193,21 +181,21 @@ class TestFileMechanics:
         assert (tmp_path / "summary_system.txt").read_text(
             encoding="utf-8"
         ) == edited
-        assert _read(tmp_path, "summary_merge_system") == (
-            PromptRegistry().summary_merge_system
+        assert _read(tmp_path, "summary_merge_system_delimiter") == (
+            PromptRegistry().summary_merge_system_delimiter
         )
         assert _read(tmp_path, "judge_system") == PromptRegistry().judge_system
 
     def test_nonempty_file_wins_over_builtin(
         self, tmp_path: pathlib.Path
     ) -> None:
-        """Непустой файл побеждает встроенный (summary_merge_system)."""
+        """Непустой файл побеждает встроенный (summary_merge_system_delimiter)."""
         custom = "Объедини аккуратно, сохрани все детали."
-        (tmp_path / "summary_merge_system.txt").write_text(
+        (tmp_path / "summary_merge_system_delimiter.txt").write_text(
             custom, encoding="utf-8"
         )
         registry = PromptRegistry(prompts_dir=tmp_path)
-        assert registry.summary_merge_system == custom
+        assert registry.summary_merge_system_delimiter == custom
 
     def test_empty_file_falls_back_to_builtin(
         self, tmp_path: pathlib.Path
@@ -454,17 +442,19 @@ class TestSeedValueRewrite:
         """Нетронутый сид (хэш в seed_meta.json совпадает) при смене значения
         переписывается под новый канон — штамп версии тот же."""
         PromptRegistry(prompts_dir=tmp_path, max_note_chars=1700)  # seed
-        assert "1700" in _read(tmp_path, "summary_merge_system")
+        assert "1700" in _read(tmp_path, "summary_merge_system_delimiter")
         # «Рестарт» с другим env — встроенный текст изменился.
         registry = PromptRegistry(prompts_dir=tmp_path, max_note_chars=2300)
-        assert "2300" in _read(tmp_path, "summary_merge_system")
-        assert "1700" not in _read(tmp_path, "summary_merge_system")
-        assert "2300" in _read(tmp_path, "summary_split_system")
-        assert registry.summary_merge_system == _read(tmp_path, "summary_merge_system")
+        assert "2300" in _read(tmp_path, "summary_merge_system_delimiter")
+        assert "1700" not in _read(tmp_path, "summary_merge_system_delimiter")
+        assert "2300" in _read(tmp_path, "summary_split_system_delimiter")
+        assert registry.summary_merge_system_delimiter == _read(
+            tmp_path, "summary_merge_system_delimiter"
+        )
         meta = json.loads((tmp_path / "seed_meta.json").read_text(encoding="utf-8"))
         assert meta["seed_version"] == prompts_mod.SEED_VERSION
-        assert meta["files"]["summary_merge_system"] == PromptRegistry._hash(
-            summary_merge_system_prompt(2300)
+        assert meta["files"]["summary_merge_system_delimiter"] == PromptRegistry._hash(
+            PromptRegistry(max_note_chars=2300).summary_merge_system_delimiter
         )
 
     def test_value_change_keeps_operator_edited_seed(
@@ -477,7 +467,9 @@ class TestSeedValueRewrite:
             "Merge into parts of at most 9000 characters. "
             "DUPLICATE markers: NOT DUPLICATE / DUPLICATE."
         )
-        (tmp_path / "summary_merge_system.txt").write_text(custom, encoding="utf-8")
+        (tmp_path / "summary_merge_system_delimiter.txt").write_text(
+            custom, encoding="utf-8"
+        )
         registry = PromptRegistry(prompts_dir=tmp_path, max_note_chars=2300)
-        assert _read(tmp_path, "summary_merge_system") == custom
-        assert registry.summary_merge_system == custom
+        assert _read(tmp_path, "summary_merge_system_delimiter") == custom
+        assert registry.summary_merge_system_delimiter == custom
