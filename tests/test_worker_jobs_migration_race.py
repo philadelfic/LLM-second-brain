@@ -1,17 +1,17 @@
-"""Гонка ленивой миграции `worker_jobs` (lsbdef-0013, LSBN-D-6; arch §5.2/§6.8).
+"""The race of the lazy `worker_jobs` migration (lsbdef-0013, LSBN-D-6; arch §5.2/§6.8).
 
-`_ensure_job_table` зовут из синхронного SQL петель джоб (через
-`asyncio.to_thread`) и параллельно стартовое снятие внимания (`run`) —
-check-then-act на голом флаге `_jobs_table_ready` пропускал два потока
-в ALTER одновременно: второй падал на `duplicate column name` и ронял
-итерацию петли (`job loop iteration failed`) и стартовую сверку
-(`job_attention_reset_failed`). Прод-деплой 3.2.0, 2026-10-13.
+`_ensure_job_table` is called from the synchronous SQL loops of the jobs (through
+`asyncio.to_thread`) and in parallel the startup attention reset (`run`) —
+a check-then-act on the bare flag `_jobs_table_ready` let two threads
+run an ALTER at the same time: the second one failed with `duplicate column name` and brought down
+the loop iteration (`job loop iteration failed`) and the startup check
+(`job_attention_reset_failed`). The 3.2.0 prod deploy, 2026-10-13.
 
-Миграция под локом + терпимый ALTER: два потока на старой схеме (до 3.2.0,
-без колонок внимания) — ни один не бросает исключений, схема полная.
-Второй тест — стартовое снятие внимания (`_startup_attention_reset`) само
-соревнуется за миграцию с двумя миграторами: как на проде, где его симптомом
-было `job_attention_reset_failed`.
+Migration under a lock + a tolerant ALTER: two threads on the old schema (before 3.2.0,
+without the attention columns) — neither throws, the schema is complete.
+The second test — the startup attention reset (`_startup_attention_reset`) itself
+competes for the migration with two migrators: as on prod, where its symptom
+was `job_attention_reset_failed`.
 """
 
 from __future__ import annotations
@@ -24,9 +24,9 @@ from app.config import get_settings
 from app.services.worker import SLOT_CONFIG_META_KEY, BackgroundWorker
 from app.storage.db import init_db, session, transaction
 
-# Сколько попыток поймать гонку на одной и той же старой схеме: окно
-# «флаг проверен → ALTER исполнен» узкое (несколько sqlite-операций),
-# каждый раунд пересоздаёт старую схему и даёт паре потоков новый шанс.
+# How many attempts to catch the race on the same old schema: the window
+# "the flag is checked → the ALTER is executed" is narrow (a few sqlite operations),
+# each round recreates the old schema and gives the pair of threads a new chance.
 RACE_ROUNDS = 20
 
 
@@ -34,9 +34,9 @@ RACE_ROUNDS = 20
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", "8")
-    # Стартовый путь второго теста выключается целиком этой переменной
-    # (app/config.py, `slot_attention_reset_on_start`): фиксируем включённой,
-    # чтобы значение из окружения запуска не отсекло путь молча.
+    # The startup path of the second test is switched off entirely by this variable
+    # (app/config.py, `slot_attention_reset_on_start`): we fix it as enabled,
+    # so that the value from the run environment does not cut the path silently.
     monkeypatch.setenv("SLOT_ATTENTION_RESET_ON_START", "true")
     get_settings.cache_clear()
     resolved = get_settings()
@@ -45,7 +45,7 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _create_old_schema(settings) -> None:
-    """Старая схема (до 3.2.0): worker_jobs без колонок внимания."""
+    """The old schema (before 3.2.0): worker_jobs without the attention columns."""
     with session(settings) as conn, transaction(conn):
         conn.execute("DROP TABLE IF EXISTS worker_jobs")
         conn.execute(
@@ -77,13 +77,13 @@ def _indexes(settings) -> set[str]:
 
 
 def test_migration_race_two_threads(settings) -> None:
-    """Два потока мигрируют старую схему одновременно — ноль исключений."""
+    """Two threads migrate the old schema at the same time — zero exceptions."""
     worker = BackgroundWorker(settings, _NoopEmbedder())
     errors: list[BaseException] = []
 
     for _ in range(RACE_ROUNDS):
         _create_old_schema(settings)
-        worker._jobs_table_ready = False  # оба потока видят «миграции не было»
+        worker._jobs_table_ready = False  # both threads see "there was no migration"
 
         barrier = threading.Barrier(2)
 
@@ -91,7 +91,7 @@ def test_migration_race_two_threads(settings) -> None:
             try:
                 barrier.wait()
                 worker._ensure_job_table()
-            except BaseException as exc:  # noqa: BLE001 — гонку собираем, не роняем
+            except BaseException as exc:  # noqa: BLE001 — we collect the race, we do not crash
                 errors.append(exc)
 
         threads = [
@@ -104,8 +104,8 @@ def test_migration_race_two_threads(settings) -> None:
             thread.join()
 
     assert errors == []
-    # схема полная: 4 колонки внимания (№39) + индекс выборки «требует
-    # вмешательства»
+    # the schema is complete: 4 attention columns (№39) + the selection index
+    # "requires intervention"
     assert {
         "attempts",
         "last_outcome",
@@ -116,18 +116,18 @@ def test_migration_race_two_threads(settings) -> None:
 
 
 def test_startup_attention_reset_races_migration(settings) -> None:
-    """Стартовое снятие внимания соревнуется за миграцию с двумя миграторами.
+    """The startup attention reset competes for the migration with two migrators.
 
-    На проде (3.2.0, 2026-10-13) петли джоб (синхронный SQL через
-    `asyncio.to_thread`) и стартовое снятие внимания (петля `run`) одновременно
-    видели несмигрированную схему — отваливалась и стартовая сверка
-    (`job_attention_reset_failed`). Здесь то же соревнование: три потока на
-    `threading.Barrier(3)` — два мигратора (`_ensure_job_table`) и
-    `_startup_attention_reset`, чей `_reset_attention_for_slot("*", "startup")`
-    сам зовёт `_ensure_job_table` — третий участник гонки. Отпечаток
-    конфигурации удалён перед каждым раундом, чтобы снятие шло по рабочему
-    пути (сверка → снятие → запись отпечатка), а не выходило по совпадению
-    отпечатка.
+    On prod (3.2.0, 2026-10-13) the job loops (the synchronous SQL through
+    `asyncio.to_thread`) and the startup attention reset (the `run` loop) at the same time
+    saw the unmigrated schema — the startup check fell off
+    (`job_attention_reset_failed`). Here the same competition: three threads on
+    `threading.Barrier(3)` — two migrators (`_ensure_job_table`) and
+    `_startup_attention_reset`, whose `_reset_attention_for_slot("*", "startup")`
+    itself calls `_ensure_job_table` — the third participant of the race. The configuration
+    fingerprint is removed before each round, so that the reset goes by the working
+    path (check → reset → write the fingerprint), and not by a matching
+    fingerprint.
     """
     worker = BackgroundWorker(settings, _NoopEmbedder())
     errors: list[BaseException] = []
@@ -135,8 +135,8 @@ def test_startup_attention_reset_races_migration(settings) -> None:
 
     for _ in range(RACE_ROUNDS):
         _create_old_schema(settings)
-        worker._jobs_table_ready = False  # все три видят «миграции не было»
-        # без отпечатка сверка уходит в снятие внимания — рабочий путь
+        worker._jobs_table_ready = False  # all three see "there was no migration"
+        # without a fingerprint the check goes to the attention reset — the working path
         with session(settings) as conn, transaction(conn):
             conn.execute(
                 "DELETE FROM meta WHERE key = ?", (SLOT_CONFIG_META_KEY,)
@@ -148,14 +148,14 @@ def test_startup_attention_reset_races_migration(settings) -> None:
             try:
                 barrier.wait()
                 worker._ensure_job_table()
-            except BaseException as exc:  # noqa: BLE001 — гонку собираем, не роняем
+            except BaseException as exc:  # noqa: BLE001 — we collect the race, we do not crash
                 errors.append(exc)
 
         def _startup_reset() -> None:
             try:
                 barrier.wait()
                 released.append(worker._startup_attention_reset())
-            except BaseException as exc:  # noqa: BLE001 — гонку собираем, не роняем
+            except BaseException as exc:  # noqa: BLE001 — we collect the race, we do not crash
                 errors.append(exc)
 
         threads = [
@@ -172,14 +172,14 @@ def test_startup_attention_reset_races_migration(settings) -> None:
         for thread in threads:
             thread.join()
 
-    assert errors == []  # в т.ч. не случается `job_attention_reset_failed`
-    # рабочий путь исполнился в каждом раунде (не отсечён ни флагом,
-    # ни совпавшим отпечатком) и вернул int без исключения
+    assert errors == []  # in particular `job_attention_reset_failed` does not happen
+    # the working path was executed in every round (not cut off by the flag,
+    # nor by a matching fingerprint) and returned an int without an exception
     assert worker._attention_resets.get("startup") == RACE_ROUNDS
     assert all(isinstance(n, int) for n in released)
     assert len(released) == RACE_ROUNDS
-    # схема полная: 4 колонки внимания (№39) + индекс выборки «требует
-    # вмешательства»
+    # the schema is complete: 4 attention columns (№39) + the selection index
+    # "requires intervention"
     assert {
         "attempts",
         "last_outcome",
@@ -187,7 +187,7 @@ def test_startup_attention_reset_races_migration(settings) -> None:
         "attention_at",
     } <= _columns(settings)
     assert "idx_worker_jobs_attention" in _indexes(settings)
-    # отпечаток конфигурации записан стартовой сверкой
+    # the configuration fingerprint is written by the startup check
     with session(settings) as conn:
         row = conn.execute(
             "SELECT value FROM meta WHERE key = ?", (SLOT_CONFIG_META_KEY,)
@@ -196,7 +196,7 @@ def test_startup_attention_reset_races_migration(settings) -> None:
 
 
 class _NoopEmbedder:
-    """Заглушка эмбеддера: миграция схемы кодировщика не касается."""
+    """An embedder stub: the schema migration does not touch the encoder."""
 
     def embed(self, text: str) -> list[float]:
         return []

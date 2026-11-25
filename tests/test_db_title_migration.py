@@ -1,12 +1,12 @@
-"""Миграция title-индекса (lsb-0001-01, шаг 1): схема FTS + вектора.
+"""Migration of the title index (lsb-0001-01, step 1): the FTS schema + the vectors.
 
-Эмуляция живой БД v2.1.1 (notes_fts с одной колонкой text, полные вектора
-заметок и вектора чанков на месте) → повторный init_db: FTS пересобирается
-под (title, text) с переливом, notes_vec дропается (все заметки, включая
-trash, → pending), notes_chunks_vec остаётся валидным; идемпотентность —
-meta-ключ title_index_version (решение гейта R4 — миграция при старте,
-не джоба). Триггеры после миграции синхронизируют и название
-(NoteService.save/update), soft delete FTS не трогает (ARCH §4.6).
+Emulation of a live DB v2.1.1 (notes_fts with a single text column, the full vectors of
+the notes and the chunk vectors are in place) → a repeated init_db: the FTS is rebuilt
+under (title, text) with a pour, notes_vec is dropped (all the notes, including
+trash, → pending), notes_chunks_vec stays valid; the idempotence —
+the meta key title_index_version (the R4 gate decision — a migration at the startup,
+not a job). The triggers after the migration synchronize the title as well
+(NoteService.save/update), a soft delete does not touch FTS (ARCH §4.6).
 """
 
 from __future__ import annotations
@@ -23,9 +23,9 @@ from app.services.notes import NoteService
 from app.storage import chunks, vectors
 from app.storage.db import init_db, session, transaction
 
-# Уникальные подстроки (trigram ищет ≥3 симв.): одна живёт только в title,
-# другая — только в text. Совпадения по TITLE_NEEDLE до миграции обязаны
-# быть пустыми (индекс только по text) и появиться только после неё.
+# Unique substrings (the trigram search looks for ≥3 chars): one lives only in the title,
+# the other — only in the text. The matches by TITLE_NEEDLE before the migration must be
+# empty (the index is by text only) and appear only after it.
 TITLE_NEEDLE = "квантовариум"
 TEXT_NEEDLE = "паровозостроение"
 
@@ -36,7 +36,7 @@ NOTE_C_TEXT = "легаси-заметка эпохи миграции без н
 
 @pytest.fixture
 def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД с размерностью 8 (вектора — литеральные, без внешних сервисов)."""
+    """A DB with the dimension 8 (the vectors are literals, without external services)."""
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     get_settings.cache_clear()
     settings = get_settings()
@@ -45,7 +45,7 @@ def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _match(conn: sqlite3.Connection, needle: str) -> list[int]:
-    """rowid-ы заметок, содержащих подстроку needle (как в test_storage)."""
+    """The rowids of the notes containing the substring needle (as in test_storage)."""
     rows = conn.execute(
         "SELECT rowid FROM notes_fts WHERE notes_fts MATCH ?",
         (f'"{needle}"',),
@@ -54,14 +54,14 @@ def _match(conn: sqlite3.Connection, needle: str) -> list[int]:
 
 
 def _seed_v211_db(settings) -> None:
-    """Живая БД образца v2.1.1: 3 заметки ('ok' + полные вектора + чанки
-    с векторами), третья — trash и без названия; FTS откачен на старую
-    1-колоночную схему, штамп title-миграции стёрт (мета без ключа)."""
+    """A live DB of the v2.1.1 kind: 3 notes ('ok' + full vectors + chunks
+    with vectors), the third — trash and without a title; the FTS is rolled back to the old
+    1-column schema, the title-migration stamp is erased (the meta without the key)."""
     embedder = HashEmbedder(8)
     seeded: list[tuple[int, str, str | None]] = [
-        (1, NOTE_A_TEXT, f"Отчёт {TITLE_NEEDLE}"),  # подстрока только в title
-        (2, NOTE_B_TEXT, "Сводка по релизам"),  # подстрока только в text
-        (3, NOTE_C_TEXT, None),  # легаси: title NULL (миграционные заметки)
+        (1, NOTE_A_TEXT, f"Отчёт {TITLE_NEEDLE}"),  # the substring is only in the title
+        (2, NOTE_B_TEXT, "Сводка по релизам"),  # the substring is only in the text
+        (3, NOTE_C_TEXT, None),  # legacy: title NULL (the migration notes)
     ]
     with session(settings) as conn, transaction(conn):
         for note_id, text, title in seeded:
@@ -73,13 +73,13 @@ def _seed_v211_db(settings) -> None:
             vectors.upsert(conn, note_id, embedder.embed(text))
             chunk_ids = chunks.replace_note_chunks(conn, note_id, [(text, 7)])
             chunks.upsert_vector(conn, chunk_ids[0], embedder.embed(text))
-        # третья — trash: миграция обязана догнать и её (UPDATE без WHERE)
+        # the third — trash: the migration must catch it too (an UPDATE without WHERE)
         conn.execute(
             "UPDATE notes SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
             "WHERE id = 3"
         )
-        # Ручной откат FTS на схему v2.1.1: одна колонка text, триггеры
-        # text-only, перелив из notes без title.
+        # Manual rollback of the FTS to the v2.1.1 schema: a single text column, the triggers
+        # text-only, the pour from notes without a title.
         conn.execute("DROP TRIGGER IF EXISTS notes_fts_ai")
         conn.execute("DROP TRIGGER IF EXISTS notes_fts_au")
         conn.execute("DROP TABLE notes_fts")
@@ -100,15 +100,15 @@ def _seed_v211_db(settings) -> None:
         conn.execute(
             "INSERT INTO notes_fts(rowid, text) SELECT id, text FROM notes"
         )
-        # до миграции штампа нет: БД «не знает» о title-индексе
+        # before the migration there is no stamp: the DB "does not know" about the title index
         conn.execute("DELETE FROM meta WHERE key = 'title_index_version'")
 
 
 def test_v211_db_migrates_fts_and_vectors(dim8, caplog) -> None:
-    """Старая БД → init_db: FTS под (title, text), вектора сброшены в pending,
-    чанковые вектора живы, штамп установлен, события миграции в логе."""
+    """An old DB → init_db: the FTS under (title, text), the vectors are reset to pending,
+    the chunk vectors are alive, the stamp is set, the migration events are in the log."""
     _seed_v211_db(dim8)
-    # предусловие: старый индекс ищет по text и НЕ ищет по title
+    # a precondition: the old index searches by text and does NOT search by title
     with session(dim8) as conn:
         assert _match(conn, TITLE_NEEDLE) == []
         assert _match(conn, TEXT_NEEDLE) == [2]
@@ -118,17 +118,17 @@ def test_v211_db_migrates_fts_and_vectors(dim8, caplog) -> None:
         init_db(get_settings())
 
     with session(get_settings()) as conn:
-        # (a) DDL notes_fts теперь начинается с колонки title.
+        # (a) the DDL notes_fts now starts with the title column.
         ddl = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='notes_fts'"
         ).fetchone()[0]
         assert re.search(r"fts5\(\s*title", ddl)
-        # (b) подстрока из title находится (индекс названия заработал).
+        # (b) the substring from the title is found (the title index works).
         assert _match(conn, TITLE_NEEDLE) == [1]
-        # (c) подстрока из text по-прежнему находится.
+        # (c) the substring from the text is still found.
         assert _match(conn, TEXT_NEEDLE) == [2]
-        # (d) все заметки (включая trash id=3) — pending, notes_vec пуст,
-        # notes_chunks_vec не тронут (вектор чанка на месте).
+        # (d) all the notes (including trash id=3) — pending, notes_vec is empty,
+        # notes_chunks_vec is untouched (the chunk vector is in place).
         statuses = [
             row[0]
             for row in conn.execute(
@@ -142,12 +142,12 @@ def test_v211_db_migrates_fts_and_vectors(dim8, caplog) -> None:
         assert chunks.get_vector(conn, chunk_id) == pytest.approx(
             HashEmbedder(8).embed(NOTE_A_TEXT), abs=1e-6
         )
-        # (e) штамп миграции установлен и равен «2».
+        # (e) the migration stamp is set and equals "2".
         stamp = conn.execute(
             "SELECT value FROM meta WHERE key = 'title_index_version'"
         ).fetchone()[0]
         assert stamp == "2"
-        # триггеры пересозданы под новые колонки.
+        # the triggers are recreated for the new columns.
         triggers = {
             row[0]
             for row in conn.execute(
@@ -155,7 +155,7 @@ def test_v211_db_migrates_fts_and_vectors(dim8, caplog) -> None:
             )
         }
         assert {"notes_fts_ai", "notes_fts_au"} <= triggers
-    # (f) события миграции в логе с reason="title_index" (Часть A + Часть B).
+    # (f) the migration events in the log with reason="title_index" (Part A + Part B).
     started = [
         record
         for record in caplog.records
@@ -171,12 +171,12 @@ def test_v211_db_migrates_fts_and_vectors(dim8, caplog) -> None:
 
 
 def test_migration_is_idempotent(dim8, caplog) -> None:
-    """Повторный init_db: повторной перестройки нет, состояние не меняется."""
+    """A repeated init_db: no repeated rebuild, the state does not change."""
     _seed_v211_db(dim8)
-    init_db(get_settings())  # сама миграция
+    init_db(get_settings())  # the migration itself
 
     caplog.clear()
-    init_db(get_settings())  # идемпотентный рестарт
+    init_db(get_settings())  # an idempotent restart
     with session(get_settings()) as conn:
         statuses = [
             row[0]
@@ -186,7 +186,7 @@ def test_migration_is_idempotent(dim8, caplog) -> None:
         ]
         assert statuses == ["pending", "pending", "pending"]
         assert vectors.count(conn) == 0
-        assert chunks.count_vectors(conn) == 3  # чанковый вектор на месте
+        assert chunks.count_vectors(conn) == 3  # the chunk vector is in place
         stamp = conn.execute(
             "SELECT value FROM meta WHERE key = 'title_index_version'"
         ).fetchone()[0]
@@ -196,29 +196,29 @@ def test_migration_is_idempotent(dim8, caplog) -> None:
         for record in caplog.records
         if getattr(record, "event", None) == "reindex_started"
     ]
-    assert not started  # новых событий миграции нет
+    assert not started  # no new migration events
 
 
 def test_triggers_index_title_on_save_and_update(dim8) -> None:
-    """Триггеры синхронизируют и название: save с title сразу ищется по нему,
-    update с новым title переключает индекс (старое название уходит)."""
+    """The triggers synchronize the title too: a save with a title is searchable by it,
+    an update with a new title switches the index (the old title leaves)."""
     notes = NoteService(dim8, FailingEmbedder())
     nid = notes.save(
         "текст новой заметки про кеш", title=f"Заметка {TITLE_NEEDLE}"
     )["id"]
     with session(dim8) as conn:
-        assert _match(conn, TITLE_NEEDLE) == [nid]  # title попал в индекс
+        assert _match(conn, TITLE_NEEDLE) == [nid]  # the title got into the index
 
     notes.update(
         nid, "текст новой заметки про кеш", title=f"Переименование {TEXT_NEEDLE}"
     )
     with session(dim8) as conn:
-        assert _match(conn, TITLE_NEEDLE) == []  # старое название ушло
-        assert _match(conn, TEXT_NEEDLE) == [nid]  # новое — попало
+        assert _match(conn, TITLE_NEEDLE) == []  # the old title left
+        assert _match(conn, TEXT_NEEDLE) == [nid]  # the new one — got in
 
 
 def test_soft_delete_keeps_fts_row(dim8) -> None:
-    """Soft delete не трогает FTS (ARCH §4.6): строка индекса физически жива."""
+    """A soft delete does not touch FTS (ARCH §4.6): the index row is physically alive."""
     notes = NoteService(dim8, FailingEmbedder())
     nid = notes.save(
         "заметка про индексацию памяти", title="Индексация памяти"
@@ -229,4 +229,4 @@ def test_soft_delete_keeps_fts_row(dim8) -> None:
             "SELECT deleted_at FROM notes WHERE id = ?", (nid,)
         ).fetchone()
         assert row["deleted_at"] is not None
-        assert _match(conn, "Индексация") == [nid]  # строка FTS остаётся
+        assert _match(conn, "Индексация") == [nid]  # the FTS row stays

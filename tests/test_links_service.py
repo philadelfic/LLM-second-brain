@@ -1,25 +1,25 @@
-"""lsb-0010-01: связи заметок, уровень 0 («ленивый граф»), релиз 3.1.0.
+"""lsb-0010-01: note links, level 0 ("lazy graph"), release 3.1.0.
 
-Проверяется механика уровня 0 без транспорта (выдача в memory_get/REST —
-следующая постановка): KNN по ПОЛНОМУ вектору заметки (`SearchService.similar_notes`,
-без фильтра неймспейса) и отсечения/форма выдачи `LinksService.related`
+The level 0 mechanics is checked without transport (the delivery in memory_get/REST —
+the next statement): KNN over the FULL note vector (`SearchService.similar_notes`,
+without a namespace filter) and the cutoffs/output shape of `LinksService.related`
 (FR-1.1…FR-1.6):
 
-* связи приходят только из ДРУГИХ неймспейсов (свой узел исключён);
-* потолок LINK_TOP (3) и сортировка по убыванию близости;
-* порог LINK_LAZY_THRESHOLD — граница включительная; ниже порога кандидат не идёт
-  (там, где тест поднимает его выше дефолта, вместе с ним поднимается
-  LINK_COSINE_THRESHOLD — инвариант 3.1.0: ленивый порог не выше порога связи);
-* сама заметка и soft-deleted исключены; заметка удалённого узла исключена;
-* заметка без вектора (`vector_status='pending'`) даёт пустой список без ошибки
-  (отсутствие связей — не ошибка и не повод для hint);
-* заметка без связей → пустой список;
-* элемент — ровно {id, title, namespace, chars}, `chars` = len(полного текста);
-* KNN идёт БЕЗ фильтра неймспейса: далёкая по узлу, но близкая по вектору
-  заметка находится.
+* links come only from OTHER namespaces (the own node is excluded);
+* the LINK_TOP cap (3) and the sorting by descending closeness;
+* the LINK_LAZY_THRESHOLD threshold — the boundary is inclusive; below the threshold a candidate does not pass
+  (where the test raises it above the default, LINK_COSINE_THRESHOLD is raised
+  with it — the 3.1.0 invariant: the lazy threshold is not above the link threshold);
+* the note itself and the soft-deleted ones are excluded; a note of a deleted node is excluded;
+* a note without a vector (`vector_status='pending'`) gives an empty list without an error
+  (the absence of links is not an error and not a reason for a hint);
+* a note without links → an empty list;
+* an item is exactly {id, title, namespace, chars}, `chars` = len(full text);
+* the KNN goes WITHOUT a namespace filter: a note far by node but close by vector
+  is found.
 
-Векторы задаются явно (`app.storage.vectors`) — косинусы детерминированы, без
-сети и без LLM (в этом коде моделей нет вовсе).
+Vectors are set explicitly (`app.storage.vectors`) — the cosines are deterministic, without
+network and without LLM (this code has no models at all).
 """
 
 from __future__ import annotations
@@ -34,12 +34,12 @@ from app.services.search import SearchService
 from app.storage import vectors
 from app.storage.db import init_db, session
 
-DIM = 8  # маленькая размерность: косинусы задаются вектором явно
+DIM = 8  # a small dimension: the cosines are set explicitly by vector
 SOURCE = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
 def _vec(cosine: float) -> list[float]:
-    """Единичный вектор с заданным косинусом к SOURCE (второе измерение)."""
+    """A unit vector with the given cosine to SOURCE (the second dimension)."""
     return [cosine, (1.0 - cosine * cosine) ** 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
@@ -61,7 +61,7 @@ NOTES = [
 
 @pytest.fixture
 def seeded(monkeypatch: pytest.MonkeyPatch):
-    """БД с узлами work/projects (default — системный) и заметками с векторами."""
+    """A DB with the work/projects nodes (default — the system one) and notes with vectors."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     init_db(get_settings())
@@ -90,7 +90,7 @@ def seeded(monkeypatch: pytest.MonkeyPatch):
 
 
 def _links(monkeypatch: pytest.MonkeyPatch, **env: str) -> LinksService:
-    """LinksService на переопределённом окружении (порог/пул/потолок)."""
+    """LinksService on the overridden environment (threshold/pool/cap)."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -99,30 +99,30 @@ def _links(monkeypatch: pytest.MonkeyPatch, **env: str) -> LinksService:
 
 
 class TestRelatedLevel0:
-    """`LinksService.related` — уровень 0 (KNN + отсечения + форма выдачи)."""
+    """`LinksService.related` — level 0 (KNN + cutoffs + output shape)."""
 
     def test_other_namespaces_only_and_ceiling(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Свой узел исключён; потолок 3; порядок — по убыванию близости."""
+        """The own node is excluded; the cap is 3; the order is by descending closeness."""
         related = _links(monkeypatch).related(1)
-        # Кандидаты ≥ 0.50: 2/10/3/11/4; 6 (тот же узел), 7 (удалённый узел),
-        # 8 (корзина) отсечены; потолок оставляет три ближайших по порядку.
+        # Candidates ≥ 0.50: 2/10/3/11/4; 6 (the same node), 7 (a deleted node),
+        # 8 (trash) are cut off; the cap leaves the three closest in order.
         assert [item["id"] for item in related] == [2, 10, 3]
         assert all(item["namespace"] != "default" for item in related)
 
     def test_far_by_node_close_by_vector_is_found(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Исходная — в default, близкая — в projects: KNN без фильтра неймспейса
-        (фильтр по поддереву default не вернул бы ничего)."""
+        """The source is in default, the close one is in projects: the KNN without a namespace filter
+        (a filter by the default subtree would have returned nothing)."""
         ids = [item["id"] for item in _links(monkeypatch).related(1, limit=10)]
-        assert 3 in ids  # namespace=projects, косинус 0.8
+        assert 3 in ids  # namespace=projects, cosine 0.8
 
     def test_threshold_boundary_is_inclusive(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Кандидат ровно на пороге (косинус 1.0 при пороге 1.0) остаётся."""
+        """A candidate exactly at the threshold (cosine 1.0 at threshold 1.0) stays."""
         related = _links(
             monkeypatch, LINK_LAZY_THRESHOLD="1.0", LINK_COSINE_THRESHOLD="1.0"
         ).related(1)
@@ -131,7 +131,7 @@ class TestRelatedLevel0:
     def test_candidate_below_threshold_is_dropped(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Порог 0.85: 3 (0.8) и ниже не проходят, 10 (0.9) проходит."""
+        """Threshold 0.85: 3 (0.8) and below do not pass, 10 (0.9) passes."""
         related = _links(
             monkeypatch, LINK_LAZY_THRESHOLD="0.85", LINK_COSINE_THRESHOLD="0.85"
         ).related(1)
@@ -140,7 +140,7 @@ class TestRelatedLevel0:
     def test_item_shape_and_chars(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Элемент — ровно {id, title, namespace, chars}; chars = len(text)."""
+        """An item is exactly {id, title, namespace, chars}; chars = len(text)."""
         related = _links(monkeypatch).related(1)
         closest = related[0]
         assert set(closest) == {"id", "title", "namespace", "chars"}
@@ -152,13 +152,13 @@ class TestRelatedLevel0:
     def test_pending_source_gives_empty_without_error(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Заметка без готового вектора — пустой список, без ошибки."""
+        """A note without a ready vector — an empty list, without an error."""
         assert _links(monkeypatch).related(9) == []
 
     def test_no_links_gives_empty(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Нет кандидатов выше порога (порог 1.0, косинуса 1.0 ни у кого нет)."""
+        """No candidates above the threshold (threshold 1.0, nobody has a cosine of 1.0)."""
         assert _links(
             monkeypatch, LINK_LAZY_THRESHOLD="1.0", LINK_COSINE_THRESHOLD="1.0"
         ).related(5) == []
@@ -166,26 +166,26 @@ class TestRelatedLevel0:
     def test_limit_lowers_but_never_raises_ceiling(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """`limit` понижает потолок, но выше LINK_TOP не поднимает (FR-1.1)."""
+        """`limit` lowers the cap, but does not raise it above LINK_TOP (FR-1.1)."""
         assert len(_links(monkeypatch).related(1, limit=2)) == 2
         assert len(_links(monkeypatch).related(1, limit=10)) == 3
 
 
 class TestSimilarNotes:
-    """`SearchService.similar_notes` — KNN по полному вектору заметки."""
+    """`SearchService.similar_notes` — KNN over the full note vector."""
 
     def test_returns_close_active_candidates_without_namespace_filter(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Без фильтра неймспейса, по убыванию; сама заметка и trash отсечены."""
+        """Without a namespace filter, descending; the note itself and trash are cut off."""
         search = _links(monkeypatch)._search
         results = search.similar_notes(1, 20, 0.50)
         ids = [note_id for note_id, _ in results]
-        # 6/7 — из других узлов (фильтра неймспейса нет); 8 — trash, 5 — ниже порога.
+        # 6/7 — from other nodes (there is no namespace filter); 8 — trash, 5 — below the threshold.
         assert set(ids) == {2, 3, 4, 6, 7, 10, 11}
-        assert 1 not in ids  # сама заметка
+        assert 1 not in ids  # the note itself
         assert 8 not in ids  # soft-deleted
-        assert 5 not in ids  # ниже порога (косинус 0.0)
+        assert 5 not in ids  # below the threshold (cosine 0.0)
         cosines = [cosine for _, cosine in results]
         assert cosines == sorted(cosines, reverse=True)
         assert {note_id for note_id, cosine in results if cosine == 1.0} == {2, 6, 7}
@@ -193,7 +193,7 @@ class TestSimilarNotes:
     def test_threshold_is_inclusive(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Кандидат с косинусом ровно 1.0 при пороге 1.0 остаётся."""
+        """A candidate with a cosine of exactly 1.0 at threshold 1.0 stays."""
         results = _links(monkeypatch)._search.similar_notes(1, 20, 1.0)
         assert {note_id for note_id, _ in results} == {2, 6, 7}
 
@@ -204,7 +204,7 @@ class TestSimilarNotes:
     def test_pending_and_unknown_note_give_empty(
         self, seeded, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Нет вектора / нет заметки — пустой список, без ошибки (FR-1.5)."""
+        """No vector / no note — an empty list, without an error (FR-1.5)."""
         search = _links(monkeypatch)._search
         assert search.similar_notes(9, 20, 0.50) == []
         assert search.similar_notes(999, 20, 0.50) == []
@@ -213,7 +213,7 @@ class TestSimilarNotes:
 def test_build_services_wires_shared_search(
     test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`build_services` кладёт LinksService поверх общего экземпляра search."""
+    """`build_services` puts LinksService on top of the shared search instance."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     services = build_services(get_settings())

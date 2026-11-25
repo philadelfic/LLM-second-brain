@@ -1,15 +1,15 @@
-"""Разметка узла на decision-слоте (LSBN-F-12, релиз 3.2.0; arch §6.4/§7.3/§13.6).
+"""Labelling of a node on the decision slot (LSBN-F-12, release 3.2.0; arch §6.4/§7.3/§13.6).
 
-Классификатор отдаёт ТОТ ЖЕ внешний контракт (`hint_path` 1..3 слага или
-`null`, `confidence` 0..1), но решение может прийти от decision-слота: состояние
-— заметка + известные узлы (как сегодня), один `choice`-вопрос реестра с метками
-= пути узлов + резервная `generic`, метка → `hint_path`, вероятность метки →
-`confidence`, путь по-прежнему валидируется `NamespaceService.validate_path`.
-Переключение на генеративный путь — при недоступности/неподдержке слота, при
-потолке меток (`DECISION_MAX_LABELS`) и при невалидной метке; вероятности живут
-только в журнале `DecisionService`.
+The classifier returns the SAME external contract (`hint_path` of 1..3 slugs or
+`null`, `confidence` 0..1), but the decision may come from the decision slot: the state
+— the note + the known nodes (as today), one `choice` question of the registry with the labels
+= the node paths + a fallback `generic`, label → `hint_path`, the probability of the label →
+`confidence`, the path is still validated by `NamespaceService.validate_path`.
+The switch to the generative path — on the unavailability/unsupported slot, on the
+label cap (`DECISION_MAX_LABELS`) and on an invalid label; the probabilities live
+only in the log of `DecisionService`.
 
-Юнит без сети: decision-клиент и генеративный слот — на httpx.MockTransport.
+Unit without network: the decision client and the generative slot — on httpx.MockTransport.
 """
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def decision_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
 
 
 class Recorder:
-    """Транспорт-лог: считает запросы, раздаёт scripted-ответы по очереди."""
+    """Transport log: counts the requests, hands out the scripted answers in order."""
 
     def __init__(self, actions: list) -> None:
         self.actions = actions
@@ -105,7 +105,7 @@ def make_classifier(
     generative_actions: list,
     registry: PromptRegistry | None = None,
 ):
-    """Сервис разметки на decision-слоте; `registry` — чтобы подсунуть свой файл вопросов."""
+    """The labelling service on the decision slot; `registry` — to substitute your own question file."""
     registry = registry or PromptRegistry(None)
     decision_recorder = Recorder(decision_actions)
     decider = DecisionService(
@@ -133,11 +133,11 @@ def events(caplog, name: str) -> list:
     return [record for record in caplog.records if getattr(record, "event", None) == name]
 
 
-# --- разметка из решения ------------------------------------------------------
+# --- the labelling from the decision ------------------------------------------------------
 
 
 def test_hint_path_from_choice(monkeypatch, caplog) -> None:
-    """Метка `work/sbos2020` → `hint_path`; вероятность метки → `confidence`."""
+    """The label `work/sbos2020` → `hint_path`; the probability of the label → `confidence`."""
     settings = decision_settings(monkeypatch)
     classifier, decider, decision, generative = make_classifier(
         settings,
@@ -153,22 +153,22 @@ def test_hint_path_from_choice(monkeypatch, caplog) -> None:
     assert list(body["questions"]) == [CLASSIFY_QUESTION]
     question = body["questions"][CLASSIFY_QUESTION]
     assert question["type"] == "choice"
-    # Варианты choice — ключи `criteria`: путь узла -> его описание (LSBN-F-37),
-    # плюс резервная метка `generic` со своей формулировкой.
+    # The choice options are the `criteria` keys: a node path -> its description (LSBN-F-37),
+    # plus the fallback label `generic` with its own wording.
     assert list(question["criteria"]) == ["work/sbos2020", "life", GENERIC_LABEL]
     assert question["criteria"]["work/sbos2020"] == "рабочий проект"
     assert question["criteria"]["life"] == "быт"
     assert question["criteria"][GENERIC_LABEL] == "the note is generic and not bound to a known section"
-    # state — только заметка (обрезанная по DECISION_NOTE_CHARS): карта узлов
-    # ушла в criteria, поэтому state не содержит списка известных узлов.
+    # state — only the note (cut by DECISION_NOTE_CHARS): the node map
+    # went into criteria, so the state does not contain the list of the known nodes.
     assert body["state"] == TEXT
 
 
 def test_state_is_note_only_and_cut(monkeypatch, caplog) -> None:
-    """LSBN-F-37: state — заметка без списка узлов, обрезанная по DECISION_NOTE_CHARS.
+    """LSBN-F-37: the state is the note without the list of the nodes, cut by DECISION_NOTE_CHARS.
 
-    Пустое описание узла уезжает в criteria как `null` (голая метка): сервер
-    такой вариант принимает, а карта узлов не раздувает state.
+    An empty node description goes into criteria as `null` (a bare label): the server
+    accepts such a variant, and the node map does not inflate the state.
     """
     settings = decision_settings(monkeypatch, DECISION_NOTE_CHARS="100")
     long_text = "я" * 250
@@ -192,7 +192,7 @@ def test_state_is_note_only_and_cut(monkeypatch, caplog) -> None:
 
 
 def test_generic_label_maps_to_null(monkeypatch, caplog) -> None:
-    """Резервная метка `generic` → `hint_path is None`."""
+    """The fallback label `generic` → `hint_path is None`."""
     settings = decision_settings(monkeypatch)
     classifier, decider, decision, generative = make_classifier(
         settings,
@@ -206,11 +206,11 @@ def test_generic_label_maps_to_null(monkeypatch, caplog) -> None:
 
 
 def test_registry_wordings_survive_the_node_map(monkeypatch, tmp_path) -> None:
-    """Формулировки decision_questions.json не теряются в criteria (ревью LSBN-F-37).
+    """The wordings of decision_questions.json do not get lost in criteria (the LSBN-F-37 review).
 
-    Слияние: сначала реестр, потом живая карта узлов. Описание узла перекрывает
-    критерий своего пути, а формулировки файла для остальных меток остаются —
-    иначе тюнинг вопроса в файле умирал бы молча.
+    The merge: first the registry, then the live node map. A node description overrides
+    the criterion of its path, and the wordings of the file for the other labels remain —
+    otherwise a tuning of the question in the file would die silently.
     """
     path = tmp_path / "decision_questions.json"
     path.write_text(
@@ -241,24 +241,24 @@ def test_registry_wordings_survive_the_node_map(monkeypatch, tmp_path) -> None:
     )
     assert classifier.classify(TEXT, KNOWN).hint_path == "work/sbos2020"
     criteria = payloads(decision)[0]["questions"][CLASSIFY_QUESTION]["criteria"]
-    # Формулировка файла для `generic` жива: её не перетирает GENERIC_CRITERION.
+    # The wording of the file for `generic` is alive: GENERIC_CRITERION does not override it.
     assert criteria[GENERIC_LABEL] == "формулировка из файла реестра"
-    # Живая карта сильнее файла по тому же пути.
+    # The live map is stronger than the file for the same path.
     assert criteria["life"] == "быт"
-    # Узел, которого в файле нет, тоже на месте.
+    # A node that is not in the file is there too.
     assert criteria["work/sbos2020"] == "рабочий проект"
 
 
-# --- decision не применим: выбирать не из чего --------------------------------
+# --- the decision is not applicable: there is nothing to choose from --------------------------------
 
 
 def test_single_candidate_skips_decision(monkeypatch, caplog) -> None:
-    """Один кандидат (пустая карта узлов) → вызова решения НЕТ, идём генеративно.
+    """A single candidate (an empty node map) → NO decision call, we go generative.
 
-    `choice`-вопрос с единственной меткой сервер отвергает (400 «criteria must
-    contain 2–26 candidates»), поэтому при кандидатах меньше двух решение не
-    спрашивается вовсе: событие `decision_skipped`, счётчики переключений не
-    растут, разрыв decision-слота не двигается.
+    The server rejects a `choice` question with a single label (400 "criteria must
+    contain 2–26 candidates"), therefore with fewer than two candidates the decision is
+    not asked at all: the `decision_skipped` event, the switch counters do not
+    grow, the decision-slot gap does not move.
     """
     settings = decision_settings(monkeypatch)
     with caplog.at_level(logging.INFO, logger="app"):
@@ -285,13 +285,13 @@ def test_single_candidate_skips_decision(monkeypatch, caplog) -> None:
     assert records[0].candidates == 1
     assert records[0].slot == "decision"
     assert records[0].operation == "classify"
-    # Отказа не было — штатных переключений (и их событий) тоже нет.
+    # There was no refusal — no standard switches (and their events) either.
     assert not events(caplog, "decision_fallback")
     assert not events(caplog, "slot_paused")
 
 
 def test_single_candidate_is_not_a_fallback_switch(monkeypatch) -> None:
-    """«Не применим» — не переключение: и при `DECISION_FALLBACK=false` идём генеративно."""
+    """Not applicable" is not a switch: even with `DECISION_FALLBACK=false` we go generative."""
     settings = decision_settings(monkeypatch, DECISION_FALLBACK="false")
     classifier, decider, decision, generative = make_classifier(
         settings, [choice(GENERIC_LABEL, {GENERIC_LABEL: 0.9})], [chat_body("life", 0.5)]
@@ -304,7 +304,7 @@ def test_single_candidate_is_not_a_fallback_switch(monkeypatch) -> None:
 
 
 def test_two_candidates_call_decision(monkeypatch, caplog) -> None:
-    """Два кандидата (узел + `generic`) — решение по-прежнему вызывается (регресс)."""
+    """Two candidates (a node + `generic`) — the decision is still called (a regression)."""
     settings = decision_settings(monkeypatch)
     one_node = [{"path": "work/sbos2020", "description": "рабочий проект"}]
     with caplog.at_level(logging.INFO, logger="app"):
@@ -324,11 +324,11 @@ def test_two_candidates_call_decision(monkeypatch, caplog) -> None:
     assert not events(caplog, "decision_skipped")
 
 
-# --- переключение на генеративный слот ----------------------------------------
+# --- the switch to the generative slot ----------------------------------------
 
 
 def test_invalid_label_falls_back(monkeypatch, caplog) -> None:
-    """Метка не проходит `validate_path` → переключение, генеративный разбор."""
+    """The label does not pass `validate_path` → a switch, a generative parse."""
     settings = decision_settings(monkeypatch)
     with caplog.at_level(logging.INFO, logger="app"):
         classifier, decider, decision, generative = make_classifier(
@@ -344,7 +344,7 @@ def test_invalid_label_falls_back(monkeypatch, caplog) -> None:
 
 
 def test_too_many_labels_falls_back(monkeypatch, caplog) -> None:
-    """Узлов больше `DECISION_MAX_LABELS` → переключение, decision-вызова нет."""
+    """More nodes than `DECISION_MAX_LABELS` → a switch, no decision call."""
     settings = decision_settings(monkeypatch, DECISION_MAX_LABELS="3")
     many = KNOWN + [
         {"path": "work/x", "description": "x"},
@@ -363,11 +363,11 @@ def test_too_many_labels_falls_back(monkeypatch, caplog) -> None:
     assert records and records[0].reason == "unsupported"
 
 
-# --- регресс ------------------------------------------------------------------
+# --- regression ------------------------------------------------------------------
 
 
 def test_classification_contract_unchanged(monkeypatch) -> None:
-    """`Classification` несёт `hint_path` + `confidence` 0..1; разбор прежний."""
+    """`Classification` carries `hint_path` + `confidence` 0..1; the parse is the old one."""
     settings = decision_settings(monkeypatch)
     service = ClassificationService(
         settings, httpx.MockTransport(lambda request: chat_body())
@@ -384,7 +384,7 @@ def test_classification_contract_unchanged(monkeypatch) -> None:
 
 
 def test_warnings_and_nodes_share_decision(monkeypatch, caplog) -> None:
-    """И `nodes`, и `warnings` ходят через один `classify` — вопрос разметки один."""
+    """Both `nodes` and `warnings` go through a single `classify` — one labelling question."""
     settings = decision_settings(monkeypatch)
     classifier, decider, decision, generative = make_classifier(
         settings,
@@ -427,9 +427,9 @@ def test_warnings_and_nodes_share_decision(monkeypatch, caplog) -> None:
         namespaces=FakeNamespaces(),
         conn_factory=lambda _settings: FakeConn(row),
     )
-    # Джоба `warnings` («заметка не на своём месте»).
+    # The `warnings` job ("the note is not in its place").
     assert warnings.check_note(1) is None
-    # Джоба `nodes` (обход default) — тот же сервис и тот же вопрос разметки.
+    # The `nodes` job (a walk of default) — the same service and the same labelling question.
     assert classifier.classify(TEXT, KNOWN).hint_path is None
     assert decision.calls == 2
     assert [list(body["questions"]) for body in payloads(decision)] == [
