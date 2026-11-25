@@ -44,6 +44,7 @@ from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
     SPLIT_FACTS_FLOOR,
     SPLIT_PART_MIN_CHARS,
+    SPLIT_PARTS_SLACK,
     SPLIT_CONTRACT_DELIMITER,
     SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
@@ -430,6 +431,7 @@ def test_the_lost_facts_lead_to_the_followup(tmp_path, monkeypatch):
 def test_the_coverage_thresholds_are_not_lowered():
     """The thresholds of the completeness checks are as they were."""
     assert SPLIT_FACTS_FLOOR == 0.3
+    assert SPLIT_PARTS_SLACK == 2
 
 
 # --- criterion 7: the `migration` job works the `split` operation -------------

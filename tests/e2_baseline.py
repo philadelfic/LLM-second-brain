@@ -179,9 +179,9 @@ def _measure(
             result = service.merge(sources[0], sources[1])
         else:
             result = service.split(sources[0])
-    except MergeIncompleteError:
+    except MergeIncompleteError as exc:
         outcome = "incomplete"
-        rounds = 2
+        rounds = exc.rounds
     else:
         outcome = "ok"
         rounds = result.rounds
