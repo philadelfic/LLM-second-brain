@@ -167,18 +167,8 @@ def test_operations_block(client: TestClient) -> None:
     """/health.operations (LSBN-F-34): the model/provider/source per operation."""
     body = client.get("/health").json()
     assert set(body["operations"]) == set(OPERATIONS)
-    for snapshot in body["operations"].values():
-        assert set(snapshot) == {
-            "model",
-            "provider",
-            "source",
-            # LSBN-T-33: the operation's separate budgets.
-            "answer_budget",
-            "reasoning_budget",
-            "sent_budget",
-            "answer_source",
-            "reasoning_source",
-        }
+    for name, snapshot in body["operations"].items():
+        assert set(snapshot) == _expected_fields(name)
         assert snapshot["source"] in ("op", "slot", "default")
     # LSBN-S-21: the `judge` operation has its own env (`JUDGE_*` — the name of the operation's env).
     assert body["operations"]["judge"]["model"] == "test-judge-model"
@@ -231,3 +221,40 @@ def test_operations_block_has_no_addresses(
     assert "merge-private" not in raw
     assert "sk-merge-test" not in raw
     assert "base_url" not in raw
+
+
+def _expected_fields(name: str) -> set[str]:
+    """The fields of the entry of the operation (spec 6.9, design 4.7).
+
+    The repair part belongs to the eight generative operations; `embed` has no
+    repair cycle (design 4.7); the defects belong to the summary alone.
+    """
+    from app.services.operations import GENERATIVE_OPERATIONS
+
+    fields = {
+        "model",
+        "provider",
+        "source",
+        "answer_budget",
+        "reasoning_budget",
+        "sent_budget",
+        "answer_source",
+        "reasoning_source",
+        "budget_mode",
+        "budget_mode_reason",
+        "context_tokens",
+        "context_source",
+    }
+    if name in GENERATIVE_OPERATIONS:
+        fields |= {
+            "max_rounds",
+            "watchdog_sec",
+            "rounds_last",
+            "rounds_avg",
+            "last_repair_reason",
+            "last_repair_detail",
+            "counters",
+        }
+    if name == "summarize":
+        fields |= {"defects"}
+    return fields
