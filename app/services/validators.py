@@ -536,6 +536,146 @@ VALIDATORS: dict[str, AnswerValidator] = {
 }
 
 
+# --- P-09: classify and describe ------------------------------------------------
+
+
+def _strip_reasoning_wrapper(text: str) -> str:
+    """Cut the thinking/response wrapper - the same walk as
+            `classifier._extract_json`. Mirrored here because the validators
+            must not import the services that move onto the shared repair loop
+            in wave 3 (an import cycle); the algorithm stays the same.
+    """
+    lines = text.splitlines()
+    response_markers = {"response", "<response>", "</response>"}
+    all_markers = response_markers | {"thinking", "<thinking>", "</thinking>"}
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip().lower() in response_markers:
+            return "\n".join(lines[index + 1 :]).strip()
+    stripped = [line for line in lines if line.strip().lower() not in all_markers]
+    result = "\n".join(stripped).strip()
+    return result if result != text.strip() else text
+
+
+def _extract_json(text: str) -> Any:
+    """The label-contract JSON extraction - the same algorithm as
+            `classifier._extract_json`: the fences, the reasoning wrapper, a
+            direct parse, then the {...} span. None - no JSON object found.
+    """
+    import json
+
+    if text.startswith("```"):
+        text = _strip_fence(text)
+    text = _strip_reasoning_wrapper(text)
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(text[start : end + 1])
+        except ValueError:
+            pass
+    return None
+
+
+def _normalize_path(path: str) -> str:
+    """The known-node comparison normalization (P-09): the edge spaces, the
+            case, the edge slashes."""
+    return path.strip().casefold().strip("/")
+
+
+def validate_classify(answer: str, ctx: ValidationContext) -> Verdict:
+    """The classify validator (spec 6.2): one JSON object with `hint_path` (a
+            string or null) and `confidence` (a number 0..1); a non-null path
+            must be one of the known nodes (`ctx.known_paths`, compared after
+            the normalization); the extra keys are allowed, as today.
+    """
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        return _empty_verdict(normalized)
+    data = _extract_json(normalized)
+    if not isinstance(data, dict):
+        violation = Violation("not_json", detail="no JSON object in the answer")
+        return Verdict((violation,), None, normalized)
+    hint = data.get("hint_path")
+    confidence = data.get("confidence")
+    missing: list[str] = []
+    if "hint_path" not in data or (hint is not None and not isinstance(hint, str)):
+        missing.append("hint_path")
+    if (
+        "confidence" not in data
+        or isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+    ):
+        missing.append("confidence")
+    if missing:
+        violation = Violation("bad_schema", detail=", ".join(missing))
+        return Verdict((violation,), None, normalized)
+    violations: list[Violation] = []
+    conf = float(confidence)
+    if conf < 0.0 or conf > 1.0:
+        bound = 0.0 if conf < 0.0 else 1.0
+        violations.append(Violation("bad_confidence", need=bound, got=conf))
+    if hint is not None:
+        known = {_normalize_path(path) for path in ctx.known_paths}
+        if _normalize_path(hint) not in known:
+            violations.append(Violation("bad_path", detail=hint))
+    value = None if violations else {"hint_path": hint, "confidence": conf}
+    return Verdict(tuple(violations), value, normalized)
+
+
+#: The sentence split - the same measure as `promotion._trim`.
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?]+(?:\s|$)")
+#: A list marker or a heading at a line start (the describe format check).
+_LIST_OR_HEADING_RE = re.compile(r"^\s*(?:[-+*]\s+|[#>])")
+
+
+def _sentence_count(text: str) -> int:
+    """The sentence count - the same measure as `promotion._trim`: the
+            whitespace collapsed, the split on the sentence-ending punctuation,
+            the empty pieces dropped."""
+    collapsed = " ".join(text.split())
+    pieces = [piece.strip() for piece in _SENTENCE_SPLIT_RE.split(collapsed)]
+    return len([piece for piece in pieces if piece])
+
+
+def _describe_format_count(text: str) -> int:
+    """The list/heading lines of the ORIGINAL answer (spec 6.2: searched line
+            by line in the source text)."""
+    return sum(1 for line in text.splitlines() if _LIST_OR_HEADING_RE.match(line))
+
+
+def validate_describe(answer: str, ctx: ValidationContext) -> Verdict:
+    """The describe validator (spec 6.2): 1-2 sentences (the `_trim`
+            measure), no lists or headings; no length limit. The value - the
+            normalized text (the silent sentence trim is gone with 3.10.0).
+    """
+    normalized = normalize_answer(answer, ctx.contract)
+    if _is_empty(normalized):
+        return _empty_verdict(normalized)
+    violations: list[Violation] = []
+    sentences = _sentence_count(normalized)
+    if sentences > 2:
+        violations.append(Violation("too_many_sentences", need=2, got=sentences))
+    elements = _describe_format_count(answer)
+    if elements:
+        violations.append(Violation("format", need=0, got=elements, detail="lists"))
+    value = None if violations else normalized
+    return Verdict(tuple(violations), value, normalized)
+
+
+VALIDATORS: dict[str, AnswerValidator] = {
+    "summarize": validate_summarize,
+    "title": validate_title,
+    "structure_judge": validate_structure_judge,
+    "judge": validate_judge,
+    "classify": validate_classify,
+    "describe": validate_describe,
+}
+
+
 # --- the entry points ----------------------------------------------------------
 
 
