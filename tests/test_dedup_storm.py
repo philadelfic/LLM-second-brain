@@ -1,17 +1,17 @@
-"""Регресс «шторм» на нарезанном источнике (LSBN-T-35, G1; LSBN-D-14).
+"""Storm regression on a sliced source (LSBN-T-35, G1; LSBN-D-14).
 
-Производство 3.6.1: одна длинная заметка нарезана на N частей с общим
-`origin_note_id`. Части близки по вектору ПО ПОСТРОЕНИЮ, поэтому фоновый дедуп
-считал их дублями друг друга: судья подтверждал «дубль», merge-путь шёл в
-модель, ответы модели не ложились в JSON-контракт (`off_contract`), слот summary
-уходил в паузу, пары возвращались в очередь — шторм merge-попыток.
+Production 3.6.1: one long note sliced into N parts sharing an
+`origin_note_id`. The parts are vector-close BY CONSTRUCTION, so the background dedup
+considered them duplicates of each other: the judge confirmed "duplicate", the merge path went to
+the model, the model's answers did not fit the JSON contract (`off_contract`), the summary slot
+went into a pause, the pairs returned to the queue — a storm of merge attempts.
 
-Здесь проверяется весь конвейер фона ТРИ цикла подряд («пачка → пауза →
-следующая пачка») на 12 частях одного исходника при худшем судье (отвечает
-«ДУБЛЬ» на любой вопрос): ни одного вопроса судье, ни одного вызова merge, ни
-одной merge-работы, ни одной паузы слота, attention = 0, все части живы и их
-текст не изменён. Без правила own-origin (3.6.1) тест красный: части становятся
-кандидатами, судья говорит «дубль», merge-путь переписывает части.
+Here the whole background pipeline is checked THREE cycles in a row ("batch → pause →
+next batch") on 12 parts of one source with the worst judge (answers
+"DUPLICATE" to any question): no question to the judge, no merge call, no
+merge job, no slot pause, attention = 0, all parts alive and their
+text unchanged. Without the own-origin rule (3.6.1) the test is red: the parts become
+candidates, the judge says "duplicate", the merge path rewrites the parts.
 """
 
 from __future__ import annotations
@@ -32,12 +32,12 @@ from app.services.notes import NoteService
 from app.services.worker import BackgroundWorker, _embed_input
 from app.storage.db import init_db, session
 
-ORIGIN_ID = 999  # исходник нарезки: у всех частей один и тот же
-PARTS = 12  # размер группы: в бою встречались до 181 части
-CYCLES = 3  # «пачка → пауза → следующая пачка»
+ORIGIN_ID = 999  # source of the slicing: all parts share the same one
+PARTS = 12  # group size: up to 181 parts occurred in the field
+CYCLES = 3  # "batch → pause → next batch"
 
-#: Общее тело частей: чем длиннее общий текст, тем ближе векторы частей
-#: (именно так и возникает шторм на боевом объёме).
+#: Common body of the parts: the longer the shared text, the closer the part vectors
+#: (this is exactly how the storm arises on production volume).
 BODY = (
     "Ежедневный бэкап кластера: проверяем снимок и журнал репликации, сверяем "
     "размеры с предыдущим днём, чиним расхождения, заносим результат в журнал "
@@ -47,7 +47,7 @@ BODY = (
 
 
 def _part(index: int) -> tuple[str, str]:
-    """Часть нарезки: самодостаточный текст с общим контекстом источника."""
+    """A part of the slice: self-contained text with the shared source context."""
     return (
         f"Бэкап кластера, часть {index + 1}",
         f"Часть {index + 1}. Порядок действий для этой части: {BODY}",
@@ -74,7 +74,7 @@ def _events(caplog, event: str) -> list:
 
 
 def _off_contract_rows(settings) -> int:
-    """Работы, последний исход которых — off_contract (счётчик шторма)."""
+    """Jobs whose last outcome is off_contract (storm counter)."""
     with session(settings) as conn:
         return int(
             conn.execute(
@@ -103,11 +103,11 @@ def _notes_state(settings) -> list[dict]:
 
 
 def test_storm_on_a_split_source_is_not_reproduced(dim8, caplog) -> None:
-    """12 частей одного исходника, три цикла фона, судья всегда «ДУБЛЬ»."""
+    """12 parts of one source, three background cycles, the judge always says "DUPLICATE"."""
     embedder = HashEmbedder(8)
     parts = [_part(index) for index in range(PARTS)]
-    # Предпосылка шторма: части близки настолько, что без правила own-origin
-    # каждая была бы кандидатом каждой (иначе тест зелёный по неверной причине).
+    # Storm premise: the parts are close enough that without the own-origin rule
+    # each would be a candidate for each (otherwise the test is green for the wrong reason).
     vectors = [embedder.embed(_embed_input(title, text)) for title, text in parts]
     worst = min(
         cosine(first, second)
@@ -121,40 +121,40 @@ def test_storm_on_a_split_source_is_not_reproduced(dim8, caplog) -> None:
     part_ids = [int(part["id"]) for part in saved["parts"]]
     assert len(part_ids) == PARTS
 
-    judge = ScriptedJudge(default=True)  # любой вопрос — «ДУБЛЬ» (худший случай)
+    judge = ScriptedJudge(default=True)  # any question — "DUPLICATE" (worst case)
     summarizer = FixedSummarizer("Фикс-суммари.", merged="слитый текст")
     worker = BackgroundWorker(dim8, embedder, summarizer, judge=judge)
 
     with caplog.at_level(logging.INFO, logger="app"):
         for cycle in range(CYCLES):
-            # «пачка»: векторы → судья → merge-путь; следующая итерация — новая
-            # пачка (так фон и живёт: одна пачка на итерацию, между ними пауза).
+            # "batch": vectors → judge → merge path; the next iteration is a new
+            # batch (this is how the background lives: one batch per iteration, a pause between).
             worker.process_pending()
             worker.process_judge_pending()
             worker.process_merge_pending()
             assert worker.attention_count() == 0, f"attention после цикла {cycle}"
 
-    # Модель не спрошена ни разу: ни судья, ни merge.
+    # The model was not asked even once: neither the judge nor merge.
     assert judge.judge_calls == []
     assert summarizer.merge_calls == []
-    # Merge-работ не создано — очередь summary не растёт из этой группы.
+    # No merge jobs created — the summary queue does not grow from this group.
     assert _merge_jobs(dim8) == 0
-    # Счётчик «не по контракту» и паузы слота summary не растут.
+    # The "off contract" counter and summary slot pauses do not grow.
     assert _off_contract_rows(dim8) == 0
     assert _events(caplog, "slot_paused") == []
     assert _events(caplog, "dedup_judge_failed") == []
     assert _events(caplog, "dedup_merge_failed") == []
-    # LSBN-S-21: запись операции слияния — под её именем (`merge`).
+    # LSBN-S-21: the merge operation record — under its name (`merge`).
     health = worker.slots_health()["merge"]
     assert health["paused_until"] is None
     assert health["attention"] == 0
-    assert health["ok"] is None  # merge-путь ни разу не трогал слот
+    assert health["ok"] is None  # the merge path never touched the slot
     queues = worker.queues_health()
-    assert queues["judge"]["pending"] == 0  # judge-очередь разобрана
+    assert queues["judge"]["pending"] == 0  # judge queue drained
     assert queues["judge"]["attention"] == 0
     assert queues["summary"]["attention"] == 0
 
-    # Все части живы, текст не изменён, группа сохранена, векторы готовы.
+    # All parts alive, text unchanged, group preserved, vectors ready.
     state = _notes_state(dim8)
     assert [row["id"] for row in state] == part_ids
     assert [row["text"] for row in state] == [text for _, text in parts]

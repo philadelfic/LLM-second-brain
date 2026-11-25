@@ -1,15 +1,15 @@
-"""Тесты замера вшитого текста (LSBN-F-11, постановка f11-01).
+"""Injected-text measurement tests (LSBN-F-11, spec f11-01).
 
-Методика — единственная на релиз: `scripts/measure_injected_text.py` меряет
-три места (A — статика подключения, B — описания инструментов со схемами,
-C — вес вызова по образцам ответов) в символах и токенах `tiktoken
-cl100k_base`; счётчик токенов один на проект — `app.services.injection_budget`.
+The methodology is the only one for the release: `scripts/measure_injected_text.py` measures
+three places (A — connection static, B — tool descriptions with schemas,
+C — call weight over answer samples) in characters and `tiktoken
+cl100k_base` tokens; the token counter is project-wide — `app.services.injection_budget`.
 
-Тесты проверяют СТРУКТУРУ и воспроизводимость замера, а не конкретные числа:
-числа зависят от состояния текстов (`f11-02` их сокращает) и живут в
-`release/3.2.0/acceptance/injected-text-before.*`. Тестовое окружение —
-общее (`tests/conftest.py`): обязательные env выставлены, БД — во временной
-папке, боевая БД не открывается.
+The tests check the STRUCTURE and reproducibility of the measurement, not concrete numbers:
+the numbers depend on the state of the texts (`f11-02` shortens them) and live in
+`release/3.2.0/acceptance/injected-text-before.*`. The test environment is
+shared (`tests/conftest.py`): the required env is set, the DB is in a temporary
+folder, the production DB is never opened.
 """
 
 from __future__ import annotations
@@ -25,21 +25,21 @@ from app.services.injection_budget import count_tokens
 from app.transport.mcp import build_mcp
 from scripts.measure_injected_text import collect_measurement, render_markdown
 
-# Поверхность блоков 1–5 (arch §7.1): 31 инструмент; блок 6 новых ручек не
-# добавляет, поэтому число ниже — нижняя граница замера, а не догма: тест
-# требует, чтобы замер не терял ни одного зарегистрированного инструмента.
+# Surface of blocks 1–5 (arch §7.1): 31 tools; block 6 adds no new handles,
+# so the number below is the lower bound of the measurement, not a dogma: the test
+# requires that no registered tool be lost from the measurement.
 EXPECTED_TOOL_FLOOR = 31
 
 
 def _registered_tool_names() -> list[str]:
-    """Инструменты, реально зарегистрированные в MCP-сборке на этих настройках."""
+    """Tools actually registered in the MCP build under these settings."""
     settings = get_settings()
     mcp = build_mcp(settings, build_services(settings))
     return sorted(tool.name for tool in asyncio.run(mcp.list_tools()))
 
 
 def test_count_tokens_matches_tiktoken() -> None:
-    """`count_tokens` — ровно `len(cl100k_base.encode(text))`, пустая строка → 0."""
+    """`count_tokens` — exactly `len(cl100k_base.encode(text))`, empty string → 0."""
     encoding = tiktoken.get_encoding("cl100k_base")
     for text in (
         "",
@@ -53,7 +53,7 @@ def test_count_tokens_matches_tiktoken() -> None:
 
 
 def test_measure_covers_three_places() -> None:
-    """Замер содержит непустые места A/B/C с символами и токенами."""
+    """The measurement contains non-empty A/B/C places with characters and tokens."""
     data = collect_measurement(phase="before")
 
     assert data["phase"] == "before"
@@ -62,8 +62,8 @@ def test_measure_covers_three_places() -> None:
     place_a = data["place_a"]
     assert place_a["total"]["chars"] > 0
     assert place_a["total"]["tokens"] > 0
-    # Разбивка по слагаемым инструкций: база, правила неймспейсов, карта,
-    # анонс навыков, раздел логов, строка про lifetime.
+    # Breakdown of instruction terms: base, namespace rules, map,
+    # skill announce, logs section, lifetime line.
     assert len(place_a["components"]) >= 5
     assert place_a["components"][0]["block"] == "SERVER_INSTRUCTIONS"
 
@@ -79,7 +79,7 @@ def test_measure_covers_three_places() -> None:
 
 
 def test_measure_deterministic() -> None:
-    """Два прогона на одном входе дают одинаковый JSON (в метриках нет времени)."""
+    """Two runs on the same input give identical JSON (no time in the metrics)."""
     first = collect_measurement(phase="before")
     second = collect_measurement(phase="before")
     def dump(data: dict) -> str:
@@ -89,7 +89,7 @@ def test_measure_deterministic() -> None:
 
 
 def test_measure_reports_all_tools() -> None:
-    """Место B покрывает все зарегистрированные инструменты поверхности."""
+    """Place B covers all registered tools of the surface."""
     registered = _registered_tool_names()
     assert len(registered) >= EXPECTED_TOOL_FLOOR
 
@@ -98,7 +98,7 @@ def test_measure_reports_all_tools() -> None:
 
 
 def test_markdown_table_has_required_columns() -> None:
-    """Markdown-отчёт — таблица «место, блок, символы, токены, комментарий»."""
+    """Markdown report — a table "place, block, chars, tokens, comment"."""
     markdown = render_markdown(collect_measurement(phase="before"))
     assert "| Место | Блок | Символы | Токены | Комментарий |" in markdown
     assert "A" in markdown and "B" in markdown and "C" in markdown

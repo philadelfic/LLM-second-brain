@@ -1,11 +1,11 @@
-"""Операторская механика реестра (Фаза 10, Шаг 6): груминг, rename, merge, delete.
+"""Operator registry mechanics (Phase 10, Step 6): grooming, rename, merge, delete.
 
-Груминг (§5.7): пустой provisional-лист чистится автоматом, пустые
-confirmed-узлы и листья < NAMESPACE_GROOM_MIN_NOTES — только сигнал
-(merge_candidates/empty_confirmed). Структурные ручки оператора —
-rename/merge_node/delete_node: все с перекладкой заметок, разметки
-default-заметок (hint_path) и вердиктов promotions — ничего не теряется
-(US-11). Работают с листьями глубины 1..3 (lsb-0005-04).
+Grooming (§5.7): an empty provisional list is cleaned automatically, empty
+confirmed nodes and leaves with < NAMESPACE_GROOM_MIN_NOTES — signal only
+(merge_candidates/empty_confirmed). Operator structural handles —
+rename/merge_node/delete_node: all of them remap notes, default-note markup
+(hint_path) and promotion verdicts — nothing is lost
+(US-11). They work with leaves of depth 1..3 (lsb-0005-04).
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def _verdict(settings, path: str):
 
 class TestGroom:
     def test_empty_provisional_leaf_deleted(self, settings) -> None:
-        """Пустой provisional-лист чистится автоматом (система его создала)."""
+        """An empty provisional list is cleaned automatically (the system created it)."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/empty", "Никто не пришёл.", status="provisional")
@@ -65,10 +65,10 @@ class TestGroom:
         assert namespaces.get("work/empty") is None
 
     def test_empty_confirmed_leaf_not_deleted(self, settings) -> None:
-        """Пустой confirmed-лист — сигнал, не удаление (создан оператором).
+        """An empty confirmed leaf is a signal, not a deletion (created by the operator).
 
-        Пустой корень work тоже попадает в сигнал: он операторский, а не
-        provisional — автоматом не сносится (сигнал empty_confirmed).
+        An empty work root also falls into the signal: it is the operator's, not
+        provisional — it is not removed automatically (empty_confirmed signal).
         """
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
@@ -79,17 +79,17 @@ class TestGroom:
         assert namespaces.get("work/reserved") is not None
 
     def test_leaf_below_minimum_is_merge_candidate(self, settings) -> None:
-        """Лист с < NAMESPACE_GROOM_MIN_NOTES (2) заметками — кандидат на слияние."""
+        """A leaf with < NAMESPACE_GROOM_MIN_NOTES (2) notes is a merge candidate."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/thin", "Маленький лист.")
         _seed_note(settings, "work/thin")
         report = namespaces.groom()
         assert report["merge_candidates"] == ["work/thin"]
-        assert namespaces.get("work/thin") is not None  # не тронут
+        assert namespaces.get("work/thin") is not None  # untouched
 
     def test_provisional_with_minimum_stays(self, settings) -> None:
-        """Provisional-лист с ровно 2 заметками — в пределах нормы, не тронут."""
+        """A provisional leaf with exactly 2 notes — within the norm, untouched."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/ok", "Норма.")
@@ -99,7 +99,7 @@ class TestGroom:
         assert report == {"deleted": [], "merge_candidates": [], "empty_confirmed": []}
 
     def test_empty_root_signaled_not_deleted(self, settings) -> None:
-        """Пустой корень — сигнал оператору; корни автоматом не сносятся."""
+        """An empty root is a signal to the operator; roots are not removed automatically."""
         namespaces = NamespaceService(settings)
         namespaces.create("ghost", "Пустой корень.")
         report = namespaces.groom()
@@ -107,14 +107,14 @@ class TestGroom:
         assert namespaces.get("ghost") is not None
 
     def test_default_never_reported(self, settings) -> None:
-        """default — системный своп: груминг его не трогает и не сигнализирует."""
+        """default is a system swap: grooming neither touches nor signals it."""
         report = NamespaceService(settings).groom()
         assert report == {"deleted": [], "merge_candidates": [], "empty_confirmed": []}
 
 
 class TestRename:
     def test_rename_root_relocates_everything(self, settings) -> None:
-        """Rename корня: узел + дети + заметки + hint_path + promotions."""
+        """Rename of a root: node + children + notes + hint_path + promotions."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/subo", "СУБО 2020: сервисы HR.")
@@ -139,7 +139,7 @@ class TestRename:
                     (note_id,),
                 ).fetchone()
             assert row["namespace"] == expected
-            assert row["vector_status"] == "pending"  # пере-кодировка партиции
+            assert row["vector_status"] == "pending"  # re-encoding of the partition
         with session(settings) as conn:
             hint = conn.execute(
                 "SELECT hint_path FROM notes WHERE id = ?", (note_hint,)
@@ -149,11 +149,11 @@ class TestRename:
             ).fetchone()
             verdict = _verdict(settings, "biz/subo")
         assert hint["hint_path"] == "biz"
-        assert deep["hint_path"] == "biz/subo/deep"  # потомки глубины 3 тоже
-        assert verdict is not None  # domain и canonical переехали, не потерялись
+        assert deep["hint_path"] == "biz/subo/deep"  # depth-3 descendants too
+        assert verdict is not None  # domain and canonical moved, not lost
 
     def test_rename_leaf_relocates_hint_path(self, settings) -> None:
-        """Rename листа (глубина 2): namespace заметок + hint_path default-заметок."""
+        """Rename of a leaf (depth 2): notes' namespace + hint_path of default notes."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/subo", "СУБО 2020: сервисы HR.")
@@ -171,7 +171,7 @@ class TestRename:
         assert hint["hint_path"] == "work/sbos2020"
 
     def test_rename_depth3_leaf_canonicalizes_hint_path(self, settings) -> None:
-        """Rename листа глубины 3: hint_path default-заметок канонизируется."""
+        """Rename of a depth-3 leaf: hint_path of default notes is canonicalized."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/proj", "Проект.")
@@ -192,8 +192,8 @@ class TestRename:
             verdict = _verdict(settings, "work/proj/renamed")
         assert leaf["namespace"] == "work/proj/renamed"
         assert leaf["vector_status"] == "pending"
-        assert hint["hint_path"] == "work/proj/renamed"  # канонизирован
-        assert verdict is not None  # promotions следуют за перекладкой
+        assert hint["hint_path"] == "work/proj/renamed"  # canonicalized
+        assert verdict is not None  # promotions follow the remap
 
     def test_rename_default_forbidden(self, settings) -> None:
         with pytest.raises(NamespaceError):
@@ -211,7 +211,7 @@ class TestRename:
 
 class TestMergeNode:
     def test_merge_leaf_into_leaf_canonicalizes_hint(self, settings) -> None:
-        """Слияние листа (глубина 2): hint_path канонизируется к полному пути цели."""
+        """Merging a leaf (depth 2): hint_path is canonicalized to the target's full path."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/subo", "СУБО 2020: сервисы HR.")
@@ -230,9 +230,9 @@ class TestMergeNode:
             verdict = _verdict(settings, "work/other")
             gone = _verdict(settings, "work/subo")
         assert row["namespace"] == "work/other"
-        assert row["hint_path"] == "work/other"  # hint канонизирован к цели
+        assert row["hint_path"] == "work/other"  # hint canonicalized to the target
         assert row["vector_status"] == "pending"
-        # Вердикт источника мигрировал на ключ цели (canonical_path тоже).
+        # The source verdict migrated to the target's key (canonical_path too).
         assert verdict is not None and verdict["canonical_path"] == "work/other"
         assert gone is None
 
@@ -244,10 +244,10 @@ class TestMergeNode:
         namespaces.merge_node("work/subo", "work")
         row = _row(settings, note_id)
         assert row["namespace"] == "work"
-        assert row["hint_path"] is None  # «общая для домена»
+        assert row["hint_path"] is None  # "shared for the domain"
 
     def test_merge_depth3_canonicalizes_hint_path(self, settings) -> None:
-        """Слияние листа глубины 3: hint_path канонизируется к полному пути цели."""
+        """Merging a depth-3 leaf: hint_path is canonicalized to the target's full path."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/proj", "Проект.")
@@ -270,10 +270,10 @@ class TestMergeNode:
         assert row["hint_path"] == "work/proj/other"
         assert row["vector_status"] == "pending"
         assert verdict is not None and verdict["canonical_path"] is None
-        assert gone is None  # ключ источника мигрировал в цель
+        assert gone is None  # the source key migrated into the target
 
     def test_no_note_loss_on_depth3_merge(self, settings) -> None:
-        """Слияние глубины 3 не теряет заметок (вектор-status pending сохранён)."""
+        """Merging at depth 3 does not lose notes (vector-status pending preserved)."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/proj", "Проект.")
@@ -287,7 +287,7 @@ class TestMergeNode:
                 "WHERE id IN (?, ?, ?)",
                 (*ids,),
             ).fetchall()
-        assert len(rows) == 3  # ничего не потеряно
+        assert len(rows) == 3  # nothing lost
         assert all(r["namespace"] == "work/proj/other" for r in rows)
         assert all(r["hint_path"] == "work/proj/other" for r in rows)
         assert all(r["vector_status"] == "pending" for r in rows)
@@ -298,9 +298,9 @@ class TestMergeNode:
         namespaces.create("work/subo", "СУБО 2020.")
         namespaces.create("projects", "Личные проекты.")
         with pytest.raises(NamespaceError):
-            namespaces.merge_node("work/subo", "work/subo")  # в себя
+            namespaces.merge_node("work/subo", "work/subo")  # into itself
         with pytest.raises(NamespaceError):
-            namespaces.merge_node("work", "projects")  # корень — только листья
+            namespaces.merge_node("work", "projects")  # a root — leaves only
         with pytest.raises(NamespaceError):
             namespaces.merge_node("ghost", "work")
         with pytest.raises(NamespaceError):
@@ -309,7 +309,7 @@ class TestMergeNode:
 
 class TestDeleteNode:
     def test_delete_leaf_moves_notes_to_root(self, settings) -> None:
-        """Удаление листа (глубина 2): заметки/вердикты → родительский корень."""
+        """Deleting a leaf (depth 2): notes/verdicts → the parent root."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/subo", "СУБО 2020.")
@@ -327,13 +327,13 @@ class TestDeleteNode:
             verdict = _verdict(settings, "work")
             gone = _verdict(settings, "work/subo")
         assert row["namespace"] == "work"
-        assert row["hint_path"] is None  # общая для домена
+        assert row["hint_path"] is None  # shared for the domain
         assert row["vector_status"] == "pending"
         assert verdict is not None and verdict["canonical_path"] == "work"
-        assert gone is None  # вердикт листа мигрировал в родителя
+        assert gone is None  # the leaf verdict migrated to the parent
 
     def test_delete_depth3_leaf_moves_to_root(self, settings) -> None:
-        """Удаление листа глубины 3: заметки/вердикты → домен-корень, hint NULL."""
+        """Deleting a depth-3 leaf: notes/verdicts → the domain root, hint NULL."""
         namespaces = NamespaceService(settings)
         namespaces.create("work", "Рабочие заметки.")
         namespaces.create("work/proj", "Проект.")
@@ -351,8 +351,8 @@ class TestDeleteNode:
         with session(settings) as conn:
             verdict = _verdict(settings, "work")
             gone = _verdict(settings, "work/proj/task")
-        assert row["namespace"] == "work"  # домен-корень
-        assert row["hint_path"] is None  # общая для домена
+        assert row["namespace"] == "work"  # domain root
+        assert row["hint_path"] is None  # shared for the domain
         assert row["vector_status"] == "pending"
         assert verdict is not None and verdict["canonical_path"] == "work"
         assert gone is None
@@ -364,9 +364,9 @@ class TestDeleteNode:
         namespaces.create("ghost", "Пустой корень.")
         assert namespaces.delete_node("ghost") == {"path": "ghost", "moved": 0}
         with pytest.raises(NamespaceError):
-            namespaces.delete_node("work")  # корень с детьми
+            namespaces.delete_node("work")  # a root with children
         with pytest.raises(NamespaceError):
             namespaces.delete_node("default")
         with pytest.raises(NamespaceError):
-            namespaces.delete_node("ghost")  # уже удалён
-        assert namespaces.get("work/subo") is not None  # поддерево не тронуто
+            namespaces.delete_node("ghost")  # already deleted
+        assert namespaces.get("work/subo") is not None  # subtree untouched

@@ -1,9 +1,9 @@
-"""Гибридный поиск (Фаза 3, шаг 3.3): RRF-слияние, порог, деградация, trash.
+"""Hybrid search (Phase 3, step 3.3): RRF fusion, threshold, degradation, trash.
 
-ARCH §4.2: vec0 топ-50 (косинус по полным текстам) + FTS5 топ-50 (BM25) →
-RRF → отсечение векторных кандидатов порогом → топ top_k. Отказ кодирования
-запроса — деградация FTS-only + warning. Вектора в тестах — сценарные
-(ортогональные оси): точное управление косинусом вместо грубого HashEmbedder.
+ARCH §4.2: vec0 top-50 (cosine over full texts) + FTS5 top-50 (BM25) →
+RRF → cutting vector candidates by threshold → top top_k. Query encoding
+refusal — FTS-only degradation + warning. Vectors in tests are scenario
+(orthogonal axes): precise cosine control instead of a crude HashEmbedder.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ E2 = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
 class ScriptedEmbedder:
-    """Сценарный эмбеддер: очередь векторов или режим отказа (деградация)."""
+    """Scenario embedder: a queue of vectors or a refusal mode (degradation)."""
 
     def __init__(
         self, dim: int, vectors: list[list[float]] | None = None, fail: bool = False
@@ -61,7 +61,7 @@ class ScriptedEmbedder:
 
 @pytest.fixture
 def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """БД с vec0 8-мерной; settings с этим окружением."""
+    """DB with an 8-dimensional vec0; settings with this environment."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
@@ -77,7 +77,7 @@ def save_with_vector(
     vector: list[float],
     author: str | None = None,
 ) -> int:
-    """Заметка + вектор вручную: управляемый сценарий близости."""
+    """A note + a vector by hand: a controllable proximity scenario."""
     note_id = notes.save(text, author)["id"]
     with session(settings) as conn, transaction(conn):
         vectors.upsert(conn, note_id, vector)
@@ -88,12 +88,12 @@ def make_searcher(settings: Settings, embedder: Any) -> SearchService:
     return SearchService(settings, embedder)
 
 
-# --- векторный источник -----------------------------------------------------
+# --- vector source -----------------------------------------------------
 
 
 def test_vector_finds_semantics_without_shared_terms(dim8) -> None:
-    """Ключевое отличие от FTS: запрос не содержит слов заметки, но найден
-    вектором (query закодирован тем же вектором, что и заметка)."""
+    """The key difference from FTS: the query contains none of the note's words, yet is found
+    by the vector (the query is encoded by the same vector as the note)."""
     notes = NoteService(dim8)
     note_id = save_with_vector(
         dim8, notes, "оранжевый кот дремлет на подоконнике", E1
@@ -108,16 +108,16 @@ def test_vector_finds_semantics_without_shared_terms(dim8) -> None:
 
 
 def test_vector_hit_below_threshold_dropped(dim8) -> None:
-    """Косинус < SCORE_THRESHOLD — кандидат не проходит (FR-1).
+    """Cosine < SCORE_THRESHOLD — the candidate does not pass (FR-1).
 
-    Заметка найдена FTS (слово совпадает) — выдача есть, но `cosine` null:
-    векторный hit валиден только ≥ порога.
+    The note is found by FTS (the word matches) — there is output, but `cosine` is null:
+    a vector hit is valid only at ≥ the threshold.
     """
     notes = NoteService(dim8)
     note_id = notes.save("nginx конфигурация реверс-прокси")["id"]
     with session(dim8) as conn, transaction(conn):
         vectors.upsert(conn, note_id, E1)
-    # запрос ортогонален вектору заметки (cosine = 0 < порог)
+    # the query is orthogonal to the note vector (cosine = 0 < threshold)
     searcher = SearchService(dim8, ScriptedEmbedder(DIM, [E2]))
     hit = searcher.search("nginx")["results"][0]
     assert hit["id"] == note_id
@@ -125,16 +125,16 @@ def test_vector_hit_below_threshold_dropped(dim8) -> None:
     assert hit["rrf_score"] == pytest.approx(1 / (dim8.rrf_k + 1))
 
 
-# --- слияние RRF ------------------------------------------------------------
+# --- RRF fusion ------------------------------------------------------------
 
 
 def test_both_sources_sum_ranks(dim8) -> None:
-    """Двойной хит: score = 1/(K+1) + 1/(K+1) — больше любого одиночного."""
+    """Double hit: score = 1/(K+1) + 1/(K+1) — greater than any single one."""
     notes = NoteService(dim8)
     note_id = save_with_vector(
         dim8, notes, "кластер kubernetes обновлён до 1.29", E1
     )
-    # запрос: слова совпадают (FTS rank 1) + тот же вектор (vec rank 1)
+    # query: words match (FTS rank 1) + the same vector (vec rank 1)
     searcher = SearchService(dim8, ScriptedEmbedder(DIM, [E1]))
     hit = searcher.search("кластер kubernetes")["results"][0]
     assert hit["id"] == note_id
@@ -143,21 +143,21 @@ def test_both_sources_sum_ranks(dim8) -> None:
 
 
 def test_double_hit_beats_fts_only(dim8) -> None:
-    """Заметка с двумя источниками выше заметки только со словом в запросе."""
+    """A note from two sources ranks above a note with only a word in the query."""
     notes = NoteService(dim8)
     save_with_vector(dim8, notes, "кластер kubernetes обновлён до 1.29", E1)
-    notes.save("кластер kubernetes на голом металле")  # только FTS-хит
+    notes.save("кластер kubernetes на голом металле")  # FTS hit only
     searcher = SearchService(dim8, ScriptedEmbedder(DIM, [E1]))
     hits = searcher.search("кластер kubernetes")["results"]
     assert [hit["id"] for hit in hits] == [1, 2]
     assert hits[0]["rrf_score"] > hits[1]["rrf_score"]
 
 
-# --- деградация -------------------------------------------------------
+# --- degradation -------------------------------------------------------
 
 
 def test_degraded_fts_only_with_warning(dim8) -> None:
-    """Отказ кодирования запроса → FTS-only + обучающий warning (§5.3)."""
+    """Query encoding refusal → FTS-only + a teaching warning (§5.3)."""
     notes = NoteService(dim8)
     notes.save("Задача: внедрить ежедневный backup кластера")
     searcher = SearchService(dim8, ScriptedEmbedder(DIM, fail=True))
@@ -177,7 +177,7 @@ def test_degraded_empty_results_hint(dim8) -> None:
 
 
 def test_degraded_short_query_only_hint(dim8) -> None:
-    """Слов <3 символов и векторизация упала — отдельный hint"""
+    """Fewer than 3-character words and vectorization failed — a separate hint"""
     searcher = SearchService(dim8, ScriptedEmbedder(DIM, fail=True))
     result = searcher.search("и а б")
     assert result["results"] == []
@@ -188,7 +188,7 @@ def test_semantic_success_has_no_warning(dim8) -> None:
     notes = NoteService(dim8)
     save_with_vector(dim8, notes, "Привет, это заметка с вектором", E1)
     searcher = SearchService(dim8, ScriptedEmbedder(DIM, [E1]))
-    result = searcher.search("любой запрос")  # scripted вернёт E1
+    result = searcher.search("любой запрос")  # scripted returns E1
     assert result["results"]
     assert result["warning"] is None
 
@@ -197,7 +197,7 @@ def test_semantic_success_has_no_warning(dim8) -> None:
 
 
 def test_soft_deleted_hidden_but_vector_kept(dim8) -> None:
-    """Soft delete прячет из выдачи; вектор физически жив (ARCH §3.3)."""
+    """Soft delete hides from output; the vector is physically alive (ARCH §3.3)."""
     notes = NoteService(dim8)
     note_id = save_with_vector(dim8, notes, "Секретная заметка про котов", E1)
     notes.delete(note_id)
@@ -208,11 +208,11 @@ def test_soft_deleted_hidden_but_vector_kept(dim8) -> None:
         assert vectors.get_vector(conn, note_id) is not None
 
 
-# --- HashEmbedder: детерминизм между вызовами --------------------------------
+# --- HashEmbedder: determinism between calls --------------------------------
 
 
 def test_hash_embedder_deterministic_between_calls(dim8) -> None:
-    """Два независимых поисковика с HashEmbedder дают тот же порядок."""
+    """Two independent searchers with HashEmbedder give the same order."""
     notes = NoteService(dim8)
     text = "приборка в серверной по пятницам"
     save_with_vector(dim8, notes, text, HashEmbedder(DIM).embed(text))

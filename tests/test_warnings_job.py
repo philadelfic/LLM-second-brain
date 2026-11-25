@@ -1,14 +1,14 @@
-"""№12 (3.2.0): джоба `warnings` — подсветка заметок «вероятно не на своём месте».
+"""#12 (3.2.0): the `warnings` job — highlighting notes "probably out of place".
 
-Джоба обходит РАЗМЕЩЁННЫЕ заметки (не `default` либо уже разобранные `nodes`),
-сверяет фактический узел с разметкой классификатора и **подсвечивает**
-расхождение — без автоматического переноса (§13.5, FR-2.2). Различает «не на
-месте» и «узла нет» (кандидат в структуру), не подсвечивает мелкий шум
-«родитель/ребёнок» (дефолт) и низкую уверенность, укладывается в бюджет вызовов
-классификатора и остаётся надёжной при отказе слота. Авто-правило `default`
-(джоба `nodes`, порог 0.80) не меняется.
+The job walks the PLACED notes (not `default` or already handled `nodes`),
+compares the actual node with the classifier markup and **highlights**
+the discrepancy — without automatic transfer (§13.5, FR-2.2). It distinguishes "not in
+place" from "no node" (a candidate for the structure), does not highlight minor noise
+"parent/child" (default) and low confidence, fits into the classifier call budget
+and stays reliable when the slot fails. The auto rule `default`
+(the `nodes` job, threshold 0.80) does not change.
 
-Юниты на хосте: заметки и разметка задаются прямым SQL, классификатор — фейк.
+Unit tests on the host: notes and markup are set by direct SQL, the classifier is a fake.
 """
 
 from __future__ import annotations
@@ -124,11 +124,11 @@ def _events(caplog, event: str) -> list:
     return [r for r in caplog.records if getattr(r, "event", None) == event]
 
 
-# --- регистрация и расписание -------------------------------------------------
+# --- registration and schedule ------------------------------------------------
 
 
 def test_warnings_job_is_registered(settings: Settings) -> None:
-    """Джоба зарегистрирована описанием: очередь, интервал, батч, форма, слот."""
+    """The job is registered by a descriptor: queue, interval, batch, shape, slot."""
     spec = warnings_spec(
         _worker(settings, FixedClassifier(Classification("work", 0.9))), settings
     )
@@ -137,15 +137,15 @@ def test_warnings_job_is_registered(settings: Settings) -> None:
     assert spec.interval_sec == 3600 == settings.job_warnings_interval_sec
     assert spec.batch == 20 == settings.job_warnings_batch
     assert spec.enabled is True
-    assert spec.wait_event is None  # форма «по интервалу»
+    assert spec.wait_event is None  # shape "by interval"
     assert spec.queue_empty is not None and spec.queue_stat is not None
-    # LSBN-S-21: джоба работает операцией `classify` (та же модель, что у
-    # джобы `nodes` — классификатор).
+    # LSBN-S-21: the job works through the `classify` operation (the same model as
+    # the `nodes` job — the classifier).
     assert spec.slot == "classify"
 
 
 def test_warnings_job_absent_without_classifier(settings: Settings) -> None:
-    """Без классификатора (тестовый режим) джоба неприменима — её нет в реестре."""
+    """Without a classifier (test mode) the job is inapplicable — it is not in the registry."""
     worker = BackgroundWorker(
         settings, HashEmbedder(DIM), FixedSummarizer("Фикс."), classifier=None
     )
@@ -153,11 +153,11 @@ def test_warnings_job_absent_without_classifier(settings: Settings) -> None:
     assert WARNINGS_JOB not in names
 
 
-# --- подсветка «не на месте» и «нет узла» -------------------------------------
+# --- highlighting "not in place" and "no node" -------------------------------------
 
 
 def test_misplaced_detected(settings: Settings) -> None:
-    """Заметка в `work`, разметка `home` с высоким confidence → `note_misplaced`."""
+    """A note in `work`, markup `home` with high confidence → `note_misplaced`."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     namespaces.create("home", "Домашние заметки.")
@@ -177,7 +177,7 @@ def test_misplaced_detected(settings: Settings) -> None:
 
 
 def test_no_node_kind(settings: Settings) -> None:
-    """`hint_path` узла нет в реестре → `note_no_node`, а не «не на месте»."""
+    """`hint_path` of a node not in the registry → `note_no_node`, not "not in place"."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_note(settings, 1, namespace="work")
     classifier = FixedClassifier(Classification("work/newleaf", 0.9))
@@ -191,7 +191,7 @@ def test_no_node_kind(settings: Settings) -> None:
 
 
 def test_root_child_not_warned_by_default(settings: Settings) -> None:
-    """`work` против `work/sbos2020` (общий корень) → предупреждения нет."""
+    """`work` versus `work/sbos2020` (shared root) — no warning."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     namespaces.create("work/sbos2020", "Проект СБОС-2020.")
@@ -199,12 +199,12 @@ def test_root_child_not_warned_by_default(settings: Settings) -> None:
     classifier = FixedClassifier(Classification("work/sbos2020", 0.9))
     spec = warnings_spec(_worker(settings, classifier), settings)
 
-    assert _run(spec) == 1  # заметка разобрана, но это мелкий шум
+    assert _run(spec) == 1  # the note is handled, but it is minor noise
     assert _warnings(settings, 1) == []
 
 
 def test_root_child_strict_warns(test_env, monkeypatch) -> None:
-    """`WARNINGS_LEVEL_STRICT=true` → «родитель/ребёнок» подсвечивается."""
+    """`WARNINGS_LEVEL_STRICT=true` → "parent/child" is highlighted."""
     settings = _settings(test_env, monkeypatch, WARNINGS_LEVEL_STRICT="true")
     assert settings.warnings_level_strict is True
     namespaces = NamespaceService(settings)
@@ -220,7 +220,7 @@ def test_root_child_strict_warns(test_env, monkeypatch) -> None:
 
 
 def test_low_confidence_skipped(settings: Settings) -> None:
-    """`confidence` ниже порога → предупреждения нет (заметка разобрана)."""
+    """`confidence` below the threshold → no warning (the note is handled)."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     namespaces.create("home", "Домашние заметки.")
@@ -234,7 +234,7 @@ def test_low_confidence_skipped(settings: Settings) -> None:
 
 
 def test_default_notes_left_to_nodes(settings: Settings) -> None:
-    """Свежая `default`-заметка не берётся (её обрабатывает джоба `nodes`)."""
+    """A fresh `default` note is not taken (it is handled by the `nodes` job)."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_note(settings, 1, namespace="default")
     classifier = FixedClassifier(Classification("work", 0.9))
@@ -243,14 +243,14 @@ def test_default_notes_left_to_nodes(settings: Settings) -> None:
     assert _run(spec) == 0
     assert _warnings(settings, 1) == []
     assert _note(settings, 1)["warnings_at"] is None
-    assert classifier.calls == []  # модель не звали вовсе
+    assert classifier.calls == []  # the model was not called at all
 
 
-# --- снятие, отсутствие переноса, бюджет, отказ слота -------------------------
+# --- resolution, no transfer, budget, slot refusal -------------------------
 
 
 def test_equal_node_resolves(settings: Settings, caplog) -> None:
-    """Разметка совпала с узлом → открытое предупреждение снято (`warning_resolved`)."""
+    """Markup matched the node → the open warning is resolved (`warning_resolved`)."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     namespaces.create("home", "Домашние заметки.")
@@ -273,7 +273,7 @@ def test_equal_node_resolves(settings: Settings, caplog) -> None:
 
 
 def test_no_auto_move(settings: Settings) -> None:
-    """После прогона `namespace` заметки и реестр узлов не изменились (FR-2.2)."""
+    """After the run, the note's `namespace` and the node registry did not change (FR-2.2)."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     namespaces.create("home", "Домашние заметки.")
@@ -285,15 +285,15 @@ def test_no_auto_move(settings: Settings) -> None:
     spec = warnings_spec(_worker(settings, classifier), settings)
 
     assert _run(spec) == 1
-    assert _note(settings, 1)["namespace"] == "work"  # не переносим
+    assert _note(settings, 1)["namespace"] == "work"  # we do not transfer
     after = {
         node["path"] for node in NamespaceService(settings).list_all()["namespaces"]
     }
-    assert after == before  # узлов не создаём/не двигаем
+    assert after == before  # we do not create/move nodes
 
 
 def test_classifier_budget_respected(test_env, monkeypatch) -> None:
-    """`JOB_WARNINGS_CLASSIFIER_BUDGET=2` при 5 кандидатах → ровно 2 вызова."""
+    """`JOB_WARNINGS_CLASSIFIER_BUDGET=2` with 5 candidates → exactly 2 calls."""
     settings = _settings(
         test_env,
         monkeypatch,
@@ -309,13 +309,13 @@ def test_classifier_budget_respected(test_env, monkeypatch) -> None:
     spec = warnings_spec(_worker(settings, classifier), settings)
 
     assert _run(spec) == 2
-    assert len(classifier.calls) == 2  # бюджет не превышен
+    assert len(classifier.calls) == 2  # budget not exceeded
     unmarked = [i for i in range(1, 6) if _note(settings, i)["warnings_at"] is None]
-    assert len(unmarked) == 3  # остальные ждут следующего прогона
+    assert len(unmarked) == 3  # the rest wait for the next run
 
 
 def test_classifier_failure_logged_pending(settings: Settings, caplog) -> None:
-    """`ClassificationError` → событие с `outcome`, маркер не ставится (№39)."""
+    """`ClassificationError` → an event with `outcome`, no marker is set (#39)."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_note(settings, 1, namespace="work")
     classifier = FixedClassifier(fail=True)
@@ -328,15 +328,15 @@ def test_classifier_failure_logged_pending(settings: Settings, caplog) -> None:
     assert records[0].job == WARNINGS_JOB
     assert records[0].outcome == "off_contract"
     assert records[0].note_id == 1
-    assert _note(settings, 1)["warnings_at"] is None  # повтор следующим прогоном
+    assert _note(settings, 1)["warnings_at"] is None  # retry on the next run
 
 
 def test_marker_set_after_check(settings: Settings) -> None:
-    """Успешный разбор ставит `warnings_at >= updated_at` (анти-зацикливание)."""
+    """A successful pass sets `warnings_at >= updated_at` (anti-loop)."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     _seed_note(settings, 1, namespace="work")
-    classifier = FixedClassifier(Classification("work", 0.9))  # разметка совпала
+    classifier = FixedClassifier(Classification("work", 0.9))  # markup matched
     spec = warnings_spec(_worker(settings, classifier), settings)
 
     assert _run(spec) == 1
