@@ -38,14 +38,12 @@ import pytest
 from app.config import get_settings
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
-from app.services.prompts import PromptRegistry
+from app.services.parts_contract import MERGE_COVERAGE_MIN, merge_coverage
+from app.services.prompts import SPLIT_PARTS_DELIMITER, PromptRegistry
 from app.services.summary import (
     CONTRACT_DELIMITER,
-    MERGE_COVERAGE_MIN,
-    SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
     SummaryService,
-    merge_coverage,
     operation_contract,
 )
 from app.services.worker import BackgroundWorker
@@ -287,7 +285,10 @@ def test_the_lost_fact_leads_to_the_followup(tmp_path, monkeypatch):
 
 
 def test_the_followup_asks_for_the_same_format(tmp_path, monkeypatch):
-    """The follow-up call names the SAME format as the main prompt."""
+    """The follow-up round keeps the SAME format instruction (3.10.0,
+    FR-40.1: the loop appends no format instruction of its own — the claim
+    goes as a user message of the SAME thread, whose system prompt names
+    the delimiter)."""
     settings = _settings(tmp_path, monkeypatch)
     thin = (
         "Ретроспектива продукта назначена на 12 сентября 2026, обсуждали релизы "
@@ -296,9 +297,15 @@ def test_the_followup_asks_for_the_same_format(tmp_path, monkeypatch):
     service, script = _service(settings, [thin, thin])
     with pytest.raises(MergeIncompleteError):
         service.merge(TEXT_A, TEXT_B)
-    followup = _user(script.requests[1])
-    assert SPLIT_PARTS_DELIMITER in followup
-    assert "one JSON object" not in followup
+    # The follow-up is the same thread: the system prompt names the delimiter
+    # again; the claim names the lost coverage, not a new format.
+    assert _system(script.requests[1]) == _system(script.requests[0])
+    assert SPLIT_PARTS_DELIMITER in _system(script.requests[1])
+    messages = _payload(script.requests[1])["messages"]
+    assert len(messages) == 4
+    claim = str(messages[-1]["content"])
+    assert "Покрытие" in claim
+    assert "one JSON object" not in claim
 
 
 def test_the_coverage_threshold_is_not_lowered():

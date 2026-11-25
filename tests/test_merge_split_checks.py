@@ -30,7 +30,7 @@ def test_size_hint_counts_parts():
 # --- LSBN-D-13, the author's decision 11.11.2026: one note = one fact --------
 
 def _facts(text, parts):
-    from app.services.summary import facts_coverage
+    from app.services.parts_contract import facts_coverage
 
     return facts_coverage(text, parts)
 

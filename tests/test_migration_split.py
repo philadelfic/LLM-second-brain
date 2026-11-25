@@ -180,10 +180,12 @@ class TestSplitJob:
         assert len(summarizer.split_calls) == 2  # 2 и 4; 3 — expired молча
         assert _statuses()[3][0] == "expired"
 
-    def test_incomplete_quarantine_then_retry_by_backoff(
+    def test_incomplete_attention_immediately(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """MergeIncompleteError → 'карантин' + warnings; повтор берёт карантин."""
+        """MergeIncompleteError (3.10.0, OQ-5): attention СРАЗУ — 'карантин'
+        + warnings; замороженная заметка повторно НЕ берётся (решает
+        человек), сколько бы цикл ни пытался."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         summarizer.split_mode = "incomplete"
@@ -195,20 +197,27 @@ class TestSplitJob:
         assert statuses[4][0] == "карантин"
         assert statuses[2][2]  # причина записана
         events = [
-            r for r in caplog.records if r.event == "migration_split_deferred"
+            r for r in caplog.records if r.event == "migration_split_attention"
         ]
-        assert len(events) == 2
+        assert len(events) == 2  # attention в первый же проход (FR-40.15)
+        with session(get_settings()) as conn:
+            flags = {
+                int(r["old_id"]): int(r["attention"])
+                for r in conn.execute(
+                    f"SELECT old_id, attention FROM {MIGRATION_NOTES_TABLE}"
+                )
+            }
+        assert flags[2] == 1 and flags[4] == 1
         quarantined = {2, 4}
         for old_id in quarantined:
             rows = warnings.list(subject_type="note", subject_id=old_id)["warnings"]
             assert any(row["kind"] == "split_deferred" for row in rows)
-        # Рестарт (новый сервис): модель исправилась — карантин донарезан
-        # (повтор по back-off: карантин берётся вместе с 'ожидает').
-        summarizer.split_mode = "ok"
-        assert _service(summarizer, warnings).process_batch() == 2
-        assert _statuses()[2][0] == "нарезана"
-        assert _statuses()[4][0] == "нарезана"
-        assert len(summarizer.split_calls) == 4  # 2 (снова), 4 — и 2+4 до этого
+        # Повтор: замороженные не берутся (attention = 0 в выборке) —
+        # донарезка только по решению оператора.
+        assert _service(summarizer, warnings).process_batch() == 0
+        assert len(summarizer.split_calls) == 2  # новая нарезки не было
+        assert _statuses()[2][0] == "карантин"
+        assert _statuses()[4][0] == "карантин"
 
     def test_transient_keeps_pending_without_eating_attempts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -272,6 +281,65 @@ class TestSplitJob:
         assert stat["pending"] == 0
         assert stat["attention"] == 2
         assert _service(summarizer).queue_empty() is False
+
+    def test_nested_title_quarantine_attends_immediately(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """I-2 (ревью 3.10.0; OQ-5, FR-40.15): карантин ВЛОЖЕННОГО title
+        (SummaryError от split с stop_reason из QUARANTINE_STOPS) — неудача
+        всей нарезки: attention СРАЗУ, на первом проходе, а не лестница из
+        8 попыток; запись несёт числа нарушения и ФАКТИЧЕСКОЕ число попыток
+        (M-3). Настоящий SummaryService: части валидны с первого раунда,
+        заголовок части дважды невалиден (TITLE_MAX_ROUNDS=2)."""
+        _split_settings(monkeypatch, TITLE_MAX_ROUNDS="2")
+        # Свой источник: части обязаны НАКРЫВАТЬ исход (порог фактов), иначе
+        # нарезка уйдёт в карантин по low_coverage, не дойдя до заголовков.
+        settings = get_settings()
+        sentence = (
+            "Заметка про миграцию: бэкап кластера завершён в 03:00, "
+            "хост db.internal:5432, релиз 3.6.3 проверен. "
+        )
+        source = sentence * 20  # ~2000 знаков > 1500 — кандидат нарезки
+        init_db(settings, note_chars=20000)
+        with session(settings) as conn, transaction(conn):
+            conn.execute("INSERT INTO notes(id, text) VALUES (2, ?)", (source,))
+        _env(monkeypatch, 1500)
+        run_startup_migration(get_settings(), startup_plan(get_settings()))
+        half = sentence * 10  # ~1000 знаков — обе части в лимите, накрытие 1.0
+        bad_title = _title_body("Слишком длинный заголовок части из шести слов")
+        recorder = _Recorder(
+            [
+                _parts_body([{"text": half}, {"text": half}]),
+                bad_title,
+                bad_title,
+            ]
+        )
+        service = SummaryService(
+            get_settings(), transport=httpx.MockTransport(recorder.handler)
+        )
+        with caplog.at_level(logging.INFO, logger="app"):
+            assert _service(service).process_batch() == 1  # только заметка 2
+
+        assert recorder.calls == 3  # нарезка + 2 раунда заголовка части
+        assert _statuses()[2][0] == "карантин"
+        events = [
+            r
+            for r in caplog.records
+            if getattr(r, "event", None) == "migration_split_attention"
+        ]
+        assert len(events) == 1  # attention на ПЕРВОМ проходе (FR-40.15)
+        assert getattr(events[0], "attempts") == 1  # фактическое число (M-3)
+        assert getattr(events[0], "violation_kind") == "too_many_words"
+        assert getattr(events[0], "need") is not None
+        assert getattr(events[0], "got") is not None
+        with session(get_settings()) as conn:
+            row = conn.execute(
+                f"SELECT attention FROM {MIGRATION_NOTES_TABLE} WHERE old_id = 2"
+            ).fetchone()
+        assert int(row["attention"]) == 1
+        # Повторный проход не берёт ничего и НЕ зовёт модель.
+        assert _service(service).process_batch() == 0
+        assert recorder.calls == 3
 
     def test_judge_transient_reuses_cached_parts(
         self, monkeypatch: pytest.MonkeyPatch
@@ -436,13 +504,30 @@ def _split_service(settings, actions: list) -> tuple[SummaryService, _Recorder]:
     return service, recorder
 
 
+def _title_body(content: str = "Сводка") -> httpx.Response:
+    """A valid answer of the nested `title` operation (release 3.10.0, P-18:
+    заголовок части идёт тем же ремонтным циклом и должен быть валидным —
+    ≤ 5 слов, без markdown/кавычек)."""
+    return httpx.Response(
+        200,
+        json={
+            "model": "m",
+            "created_at": "2026-10-26T12:00:00Z",
+            "message": {"role": "assistant", "content": content},
+            "done": True,
+        },
+    )
+
+
 def _parts_body(parts: list[dict]) -> httpx.Response:
     """The answer of the model: the free text with the delimiter.
 
     LSBN-S-21 (3.10.0): контракт операции `split` — разделитель (свободный
     текст); заголовки частей приходят отдельным вызовом операции `title`.
     """
-    content = SPLIT_PARTS_DELIMITER.join(part["text"] for part in parts)
+    content = f"\n{SPLIT_PARTS_DELIMITER}\n".join(
+        part["text"] for part in parts
+    )
     return httpx.Response(
         200,
         json={
@@ -466,7 +551,11 @@ class TestSummarySplit:
     ) -> None:
         """Полнота 1.0 с первого ответа — rounds=1, дозапроса нет."""
         settings = _split_settings(monkeypatch)
-        service, recorder = _split_service(settings, [_parts_body([{"text": SOURCE}])])
+        service, recorder = _split_service(
+            settings,
+            # нарезка + валидный заголовок части (тем же циклом, P-18)
+            [_parts_body([{"text": SOURCE}]), _title_body()],
+        )
         result = service.split(SOURCE)
         assert result.rounds == 1
         assert [part.text for part in result.parts] == [SOURCE]
@@ -488,18 +577,19 @@ class TestSummarySplit:
             [
                 _parts_body([{"text": long_part}]),
                 _parts_body([{"text": SOURCE}]),
+                _title_body(),
             ],
         )
         result = service.split(SOURCE)
         assert result.rounds == 2
         # Вызовы: нарезка, дозапрос и заголовок части.
         assert recorder.calls == 3
-        # Дозапрос в том же контексте: причина «часть длиннее лимита».
+        # Дозапрос — тот же тред (FR-40.1): 4 сообщения, претензия валидатора
+        # называет часть и её лимит.
         followup = json.loads(recorder.requests[1].read().decode())
-        assert (
-            f"exceeds the {settings.max_note_chars}-character"
-            in str(followup["messages"][-1]["content"])
-        )
+        assert len(followup["messages"]) == 4
+        claim = str(followup["messages"][-1]["content"])
+        assert f"лимит {settings.max_note_chars}, раздели" in claim
         service.close()
 
     def test_split_fragment_ceiling_triggers_followup(
@@ -542,6 +632,7 @@ class TestSummarySplit:
             [
                 _parts_body([{"text": "совсем другой текст без фактов"}]),
                 _parts_body([{"text": SOURCE}]),
+                _title_body(),
             ],
         )
         result = service.split(SOURCE)

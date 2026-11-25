@@ -23,12 +23,8 @@ from dataclasses import dataclass, field
 import httpx
 
 from app.config import Settings, get_settings
-from app.services.summary import (
-    MergeIncompleteError,
-    SummaryService,
-    facts_coverage,
-    merge_coverage,
-)
+from app.services.parts_contract import facts_coverage, merge_coverage
+from app.services.summary import MergeIncompleteError, SummaryService
 
 #: The delimiter line of the answer contract `parts-by-delimiter`.
 DELIMITER = "=== PART ==="

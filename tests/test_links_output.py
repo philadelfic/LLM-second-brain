@@ -1,25 +1,29 @@
-"""lsb-0010-05: выдача связей заметок в MCP и REST (релиз 3.1.0).
+"""lsb-0010-05: the issuance of the note links in MCP and REST (the release 3.1.0).
 
-Проверяется полная форма `LinksService.related` (уровень 1 с фолбэком на
-уровень 0, arch §3.5) и её выдача транспортами: `memory_get` при одиночном
-чтении (в том числе в chunk-режиме) и REST `GET /notes/{id}` (FR-3.1…FR-3.5):
+The full form of `LinksService.related` is checked (level 1 with a fallback to
+level 0, arch §3.5) and its issuance by the transports: `memory_get` on a
+single read (including the chunk mode) and REST `GET /notes/{id}`
+(FR-3.1…FR-3.5):
 
-* уровень 1 имеет приоритет над уровнем 0; фолбэк — ТОЛЬКО если после
-  отсечений уровня 1 не осталось ни одной связи;
-* отсечения при выдаче: свой неймспейс, soft-deleted, заметки удалённых узлов;
-* порядок: приоритет вида (mention → entities → cosine) → `score` DESC →
-  свежесть (`updated_at`) → id DESC; потолок `LINK_TOP` (3);
-* элемент связи — ровно `{id, title, namespace, chars}`, `chars` = len(полного
-  текста связанной заметки);
-* `memory_get`: `links` есть при одиночном `id` и при `ids` из одного элемента,
-  при `ids` длиной > 1 поля `links` нет вовсе; в chunk-режиме верхнеуровневый
-  `chars` (сумма отданных чанков) не переопределяется;
-* пустые связи — нормальный ответ: без ошибки и без `hint`;
-* бюджет: overhead связей в `memory_get` (3 связи, названия ≤ 60 символов) ≤
-  0.5 КБ; поверхность MCP — те же 21 инструмент, новых REST-ручек нет.
+* level 1 has the priority over level 0; the fallback happens ONLY if after
+  the exclusions of level 1 not a single link is left;
+* the exclusions at the issuance: its own namespace, soft-deleted, the notes
+  of the deleted nodes;
+* the order: the kind priority (mention → entities → cosine) → `score` DESC →
+  the freshness (`updated_at`) → id DESC; the cap `LINK_TOP` (3);
+* a link element is exactly `{id, title, namespace, chars}`, `chars` = len(the
+  full text of the linked note);
+* `memory_get`: `links` is present with a single `id` and with `ids` of one
+  element, with `ids` longer than 1 the `links` field is not there at all; in
+  the chunk mode the top-level `chars` (the sum of the given chunks) is not
+  overridden;
+* empty links — a normal answer: no error and no `hint`;
+* the budget: the overhead of the links in `memory_get` (3 links, titles ≤ 60
+  chars) ≤ 0.5 KB; the MCP surface — the same 21 tools, no new REST routes.
 
-Моделей никто не зовёт: векторы задаются явно (`app.storage.vectors`), строки
-`links` в юнитах кладутся прямым SQL — вид/score/порядок детерминированы.
+Nobody calls the models: the vectors are set explicitly
+(`app.storage.vectors`), the `links` rows in the units are put by direct SQL —
+the kind/score/order are deterministic.
 """
 
 from __future__ import annotations
@@ -38,15 +42,15 @@ from app.storage import vectors
 from app.storage.db import init_db, session, transaction
 from app.transport.mcp import TOOL_NAMES, build_mcp
 
-DIM = 8  # маленькая размерность: косинусы задаются вектором явно
+DIM = 8  # a small dimension: the cosines are set by the vector explicitly
 SOURCE = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-# Бюджет §3.7: overhead связей в memory_get (3 связи, названия ≤ 60 символов).
+# The budget §3.7: the overhead of the links in memory_get (3 links, titles ≤ 60 chars).
 LINK_OVERHEAD_BUDGET_BYTES = 500
 
 
 def _vec(cosine: float) -> list[float]:
-    """Единичный вектор с заданным косинусом к SOURCE (второе измерение)."""
+    """A unit vector with a given cosine to SOURCE (the second dimension)."""
     return [cosine, (1.0 - cosine * cosine) ** 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
@@ -64,9 +68,9 @@ NOTES = [
     (10, "Fifth", "projects", "пятая заметка", _vec(0.4), None),
 ]
 
-# Уровень 0 для заметки 1 (KNN ≥ LINK_LAZY_THRESHOLD=0.5, без фильтра узла):
-# 2 (1.0) → 3 (0.8) → 4 (0.6) → 9 (0.5, за потолком); 5 — свой узел, 6 —
-# удалённый узел, 7 — корзина, 8 — без вектора, 10 — ниже порога.
+# Level 0 for note 1 (the KNN ≥ LINK_LAZY_THRESHOLD=0.5, without the node filter):
+# 2 (1.0) → 3 (0.8) → 4 (0.6) → 9 (0.5, over the cap); 5 — its own node, 6 —
+# a deleted node, 7 — the trash, 8 — without a vector, 10 — below the threshold.
 LEVEL0_IDS = [2, 3, 4]
 
 TITLE_MAX_CHARS = 60
@@ -74,17 +78,18 @@ TITLE_MAX_CHARS = 60
 
 @pytest.fixture
 def _long_notes_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Многочанковый текст — механика `links`/чанков, не лимита записи:
-    боевой MAX_NOTE_CHARS (CHECK у новой БД берётся из настроек при init_db)
-    и мягкий NOTE_TEXT_LIMIT подняты до прежнего потолка; границу 1500/1501
-    тестируют TestSave и tests/test_note_soft_limit.py (LSBN-S-1 + M1)."""
+    """A multi-chunk text — the `links`/chunks mechanics, not the write limit:
+    the production MAX_NOTE_CHARS (the CHECK of a new DB is taken from the
+    settings at init_db) and the soft NOTE_TEXT_LIMIT are raised to the
+    former cap; the boundary of 1500/1501 is tested by TestSave and
+    tests/test_note_soft_limit.py (LSBN-S-1 + M1)."""
     monkeypatch.setenv("MAX_NOTE_CHARS", "20000")
     get_settings.cache_clear()
 
 
 @pytest.fixture
 def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """БД с узлами work/projects и заметками с явными векторами."""
+    """A DB with the work/projects nodes and the notes with explicit vectors."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -113,19 +118,20 @@ def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Setti
 
 
 def _links_service(settings: Settings) -> LinksService:
-    """LinksService поверх явных векторов (KNN детерминирован)."""
+    """LinksService over the explicit vectors (the KNN is deterministic)."""
     return LinksService(settings, search=SearchService(settings))
 
 
 def _add_link(
     settings: Settings, note_a: int, note_b: int, kind: str, score: float | None = None
 ) -> None:
-    """Строка `links` прямым SQL: вид/score задаются тестом (моделей нет).
+    """A `links` row by direct SQL: the kind/score are set by the test (no models).
 
-    Пара — результат пересчёта, поэтому обоим участникам проставляется маркер
-    `links_at`: без него заметка не отдаёт уровень 1 (решение гейта 4A).
+    A pair is the result of a recalculation, so both participants get the
+    `links_at` marker: without it the note does not give level 1 (the decision
+    of the 4A gate).
     """
-    first, second = sorted((note_a, note_b))  # канонический порядок пары
+    first, second = sorted((note_a, note_b))  # the canonical order of the pair
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "INSERT INTO links (note_a, note_b, kind, score) VALUES (?, ?, ?, ?)",
@@ -139,13 +145,13 @@ def _add_link(
 
 
 def _reset_links_at(settings: Settings, note_id: int) -> None:
-    """Сбросить маркер заметки — как правка `text`/`title` (заметка ждёт расчёта)."""
+    """Reset the marker of the note — like an edit of `text`/`title` (the note waits for the calculation)."""
     with session(settings) as conn, transaction(conn):
         conn.execute("UPDATE notes SET links_at = NULL WHERE id = ?", (note_id,))
 
 
 def _touch(settings: Settings, note_id: int, updated_at: str) -> None:
-    """Свежесть заметки — tie-break порядка связей (`n.updated_at` в SQL)."""
+    """The freshness of the note — the tie-break of the links order (`n.updated_at` in SQL)."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "UPDATE notes SET updated_at = ? WHERE id = ?", (updated_at, note_id)
@@ -153,27 +159,27 @@ def _touch(settings: Settings, note_id: int, updated_at: str) -> None:
 
 
 def _ids(settings: Settings, note_id: int, limit: int | None = None) -> list[int]:
-    """Id связей заметки в порядке выдачи."""
+    """The ids of the links of the note in the order of the issuance."""
     return [item["id"] for item in _links_service(settings).related(note_id, limit)]
 
 
 class TestRelatedLevel1:
-    """`LinksService.related` — уровень 1 с фолбэком на уровень 0 (arch §3.5)."""
+    """`LinksService.related` — level 1 with a fallback to level 0 (arch §3.5)."""
 
     def test_kind_priority_orders_mention_entities_cosine(self, settings: Settings) -> None:
-        """Порядок: приоритет вида — mention → entities → cosine (score ниже)."""
-        _add_link(settings, 1, 2, "cosine", 0.99)  # самый близкий, но низший вид
+        """The order: the kind priority — mention → entities → cosine (a lower score)."""
+        _add_link(settings, 1, 2, "cosine", 0.99)  # the closest one, but the lowest kind
         _add_link(settings, 1, 3, "entities", 0.5)
         _add_link(settings, 1, 4, "mention", None)
         assert _ids(settings, 1) == [4, 3, 2]
 
     def test_level1_wins_over_closer_level0(self, settings: Settings) -> None:
-        """Уровень 1 имеет приоритет: связи уровня 0 не примешиваются."""
-        _add_link(settings, 1, 4, "mention")  # 4 — далёкая по вектору
-        assert _ids(settings, 1, limit=10) == [4]  # 2 (косинус 1.0) не появилась
+        """Level 1 has the priority: the links of level 0 are not mixed in."""
+        _add_link(settings, 1, 4, "mention")  # 4 — far by the vector
+        assert _ids(settings, 1, limit=10) == [4]  # 2 (a cosine of 1.0) did not appear
 
     def test_ceiling_is_three(self, settings: Settings) -> None:
-        """Потолок LINK_TOP (3) режет обе ветки; лишние связи не отдаются."""
+        """The cap LINK_TOP (3) cuts both branches; the extra links are not given."""
         _add_link(settings, 1, 2, "cosine", 0.9)
         _add_link(settings, 1, 3, "entities", 0.5)
         _add_link(settings, 1, 9, "entities", 0.2)
@@ -181,45 +187,45 @@ class TestRelatedLevel1:
         assert _ids(settings, 1, limit=10) == [4, 3, 9]
 
     def test_score_desc_within_one_kind(self, settings: Settings) -> None:
-        """Внутри вида — `score` DESC (свежесть/ id у всех равны)."""
+        """Inside a kind — `score` DESC (the freshness/the id are equal for all)."""
         _add_link(settings, 1, 2, "cosine", 0.4)
         _add_link(settings, 1, 3, "cosine", 0.8)
         _add_link(settings, 1, 4, "cosine", 0.6)
         assert _ids(settings, 1) == [3, 4, 2]
 
     def test_freshness_then_id_desc(self, settings: Settings) -> None:
-        """Равный вид и score: свежесть (`updated_at` DESC), затем id DESC."""
+        """The equal kind and score: the freshness (`updated_at` DESC), then id DESC."""
         _add_link(settings, 1, 2, "entities", 0.5)
         _add_link(settings, 1, 3, "entities", 0.5)
         _touch(settings, 2, "2026-03-01T00:00:00Z")
         _touch(settings, 3, "2026-01-01T00:00:00Z")
-        assert _ids(settings, 1) == [2, 3]  # свежее — выше
-        _touch(settings, 2, "2026-01-01T00:00:00Z")  # свежесть уравняли
+        assert _ids(settings, 1) == [2, 3]  # the fresher one — higher
+        _touch(settings, 2, "2026-01-01T00:00:00Z")  # the freshness is equalized
         assert _ids(settings, 1) == [3, 2]  # tie-break — id DESC
 
     def test_own_namespace_trash_and_deleted_node_are_cut(
         self, settings: Settings
     ) -> None:
-        """Отсечения при выдаче: свой неймспейс, soft-deleted, удалённый узел."""
-        _add_link(settings, 1, 5, "cosine", 0.99)  # тот же узел default
+        """The exclusions at the issuance: its own namespace, soft-deleted, a deleted node."""
+        _add_link(settings, 1, 5, "cosine", 0.99)  # the same default node
         _add_link(settings, 1, 7, "mention")  # soft-deleted (trash)
-        _add_link(settings, 1, 6, "mention")  # узел ghost не в реестре
-        _add_link(settings, 1, 2, "cosine", 0.5)  # единственная валидная
+        _add_link(settings, 1, 6, "mention")  # the ghost node is not in the registry
+        _add_link(settings, 1, 2, "cosine", 0.5)  # the only valid one
         assert _ids(settings, 1, limit=10) == [2]
 
     def test_fallback_only_when_level1_fully_cut(self, settings: Settings) -> None:
-        """Все строки уровня 1 отсечены → приходит уровень 0."""
+        """All the rows of level 1 are excluded → level 0 comes."""
         _add_link(settings, 1, 5, "cosine", 0.99)
         _add_link(settings, 1, 7, "mention")
         _add_link(settings, 1, 6, "mention")
         assert _ids(settings, 1) == LEVEL0_IDS
 
     def test_empty_table_falls_back_to_level0(self, settings: Settings) -> None:
-        """Пустая таблица связей — уровень 0 (прежнее поведение, FR-1)."""
+        """An empty links table — level 0 (the previous behaviour, FR-1)."""
         assert _ids(settings, 1) == LEVEL0_IDS
 
     def test_level1_item_shape_and_chars(self, settings: Settings) -> None:
-        """Элемент уровня 1 — ровно {id, title, namespace, chars} (FR-3.1)."""
+        """A level 1 element — exactly {id, title, namespace, chars} (FR-3.1)."""
         _add_link(settings, 1, 2, "mention")
         related = _links_service(settings).related(1)
         assert related == [
@@ -232,13 +238,13 @@ class TestRelatedLevel1:
         ]
 
     def test_missing_or_trashed_note_gives_empty(self, settings: Settings) -> None:
-        """Нет активной заметки (неизвестный id / trash) — `[]` без ошибки."""
+        """No active note (an unknown id / trash) — `[]` without an error."""
         _add_link(settings, 1, 2, "mention")
         assert _ids(settings, 999) == []
         assert _ids(settings, 7) == []
 
     def test_limit_lowers_but_never_raises_ceiling(self, settings: Settings) -> None:
-        """`limit` понижает потолок обеих веток, выше LINK_TOP не поднимает."""
+        """The `limit` lowers the cap of both branches, it does not raise it above LINK_TOP."""
         _add_link(settings, 1, 2, "mention")
         _add_link(settings, 1, 3, "entities", 0.5)
         _add_link(settings, 1, 4, "cosine", 0.5)
@@ -247,60 +253,61 @@ class TestRelatedLevel1:
 
 
 class TestRelatedWaitsForRecompute:
-    """Решение гейта 4A: заметка без маркера `links_at` уровень 1 не отдаёт.
+    """The decision of the 4A gate: a note without the `links_at` marker does not give level 1.
 
-    Маркер сбрасывается правкой `text`/`title` (вектор pending, джоба её ещё не
-    взяла): хранимые строки `links` описывают старый текст — отдавать их модели
-    нельзя, даже если они есть. Фолбэк на уровень 0 — обычный путь.
+    The marker is reset by an edit of `text`/`title` (the vector is pending, the
+    job has not taken it yet): the stored `links` rows describe the old text —
+    they cannot be given to the model even if they are there. The fallback to
+    level 0 is the usual path.
     """
 
     def test_note_without_marker_skips_level1_to_fallback(
         self, settings: Settings
     ) -> None:
-        """Маркер есть — уровень 1; маркер сброшен — уровень 1 не отдаётся."""
-        # 9 в уровень 0 не входит (косинус 0.5 за потолком) — результат однозначен.
+        """The marker is there — level 1; the marker is reset — level 1 is not given."""
+        # 9 does not belong to level 0 (a cosine of 0.5 is over the cap) — the result is unambiguous.
         _add_link(settings, 1, 9, "mention")
-        assert _ids(settings, 1, limit=10) == [9]  # уровень 1 как раньше
+        assert _ids(settings, 1, limit=10) == [9]  # level 1 as before
 
-        _reset_links_at(settings, 1)  # правка text/title сбросила маркер
-        assert _ids(settings, 1, limit=10) == LEVEL0_IDS  # фолбэк, без строки 9
+        _reset_links_at(settings, 1)  # an edit of text/title reset the marker
+        assert _ids(settings, 1, limit=10) == LEVEL0_IDS  # the fallback, without the row 9
 
     def test_pending_note_without_marker_gives_empty(
         self, settings: Settings
     ) -> None:
-        """Вектор pending и маркер сброшен: фолбэк пуст — `[]`, без ошибки/hint."""
+        """A pending vector and a reset marker: the fallback is empty — `[]`, without an error/hint."""
         _add_link(settings, 8, 2, "mention")
-        assert _ids(settings, 8, limit=10) == [2]  # маркер есть — связь видна
+        assert _ids(settings, 8, limit=10) == [2]  # the marker is there — the link is visible
 
         _reset_links_at(settings, 8)
-        assert _ids(settings, 8, limit=10) == []  # pending-вектор — фолбэк пуст
+        assert _ids(settings, 8, limit=10) == []  # a pending vector — the fallback is empty
 
 
 @pytest.fixture
 def services(settings: Settings) -> Services:
-    """Полная сборка сервисов поверх тестовой БД."""
+    """The full assembly of the services over the test DB."""
     return build_services(settings)
 
 
 @pytest.fixture
 def mcp_server(settings: Settings, services: Services):
-    """In-process MCP поверх тех же сервисов (один код с REST)."""
+    """The in-process MCP over the same services (one code with REST)."""
     return build_mcp(settings, services)
 
 
 def payload_size(out: dict) -> int:
-    """Размер выдачи в байтах — как она уходит по проводу (UTF-8, «КБ» = 1000)."""
+    """The size of the issuance in bytes — as it goes over the wire (UTF-8, "KB" = 1000)."""
     return len(
         json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     )
 
 
 class TestMCPLinks:
-    """`links` в компактной MCP-выдаче `memory_get` (FR-3.1…FR-3.5)."""
+    """`links` in the compact MCP issuance of `memory_get` (FR-3.1…FR-3.5)."""
 
     @pytest.fixture
     def linked(self, settings: Settings) -> Settings:
-        """Три связи уровня 1 у заметки 1 — по одному виду на связь."""
+        """Three links of level 1 of note 1 — one kind per link."""
         _add_link(settings, 1, 2, "mention")
         _add_link(settings, 1, 3, "entities", 0.5)
         _add_link(settings, 1, 4, "cosine", 0.9)
@@ -308,7 +315,7 @@ class TestMCPLinks:
 
     @staticmethod
     def _expected() -> list[dict]:
-        """Ожидаемый компактный перечень: порядок по приоритету вида."""
+        """The expected compact list: the order by the kind priority."""
         return [
             {
                 "id": 2,
@@ -334,7 +341,7 @@ class TestMCPLinks:
     async def test_single_id_and_one_item_list_carry_links(
         self, linked: Settings, mcp_server
     ) -> None:
-        """Одиночный `id` и `ids` из одного элемента — `links` есть (FR-3.1)."""
+        """A single `id` and `ids` of one element — `links` is present (FR-3.1)."""
         by_alias = (
             await mcp_server.call_tool("memory_get", {"id": 1})
         ).structured_content
@@ -343,14 +350,14 @@ class TestMCPLinks:
         ).structured_content
         assert by_alias["links"] == self._expected()
         assert by_list["links"] == self._expected()
-        # Верхний уровень выдачи не подменился: заметка — по-прежнему одна.
+        # The top level of the issuance is not substituted: the note is still one.
         assert len(by_alias["notes"]) == 1 and by_alias["notes"][0]["id"] == 1
 
     @pytest.mark.asyncio
     async def test_batch_read_has_no_links_field(
         self, linked: Settings, mcp_server
     ) -> None:
-        """`ids` длиной > 1 — поля `links` нет ВООБЩЕ (экономия контекста)."""
+        """`ids` longer than 1 — the `links` field is NOT there AT ALL (a saving of the context)."""
         got = (
             await mcp_server.call_tool("memory_get", {"ids": [1, 2]})
         ).structured_content
@@ -362,7 +369,7 @@ class TestMCPLinks:
         self, _long_notes_allowed: None, settings: Settings, services: Services,
         mcp_server,
     ) -> None:
-        """Chunk-режим: `links` рядом с чанками, верхний `chars` не подменён."""
+        """The chunk mode: `links` next to the chunks, the top `chars` is not substituted."""
         text = "\n".join(
             f"строка {i} длинной заметки про чанки и вектора" for i in range(400)
         )
@@ -375,9 +382,9 @@ class TestMCPLinks:
             )
         ).structured_content
         assert got["total_chunks"] >= 2
-        # lsb-0003 не переопределён: верхний `chars` — сумма ОТДАННЫХ чанков.
+        # lsb-0003 is not overridden: the top `chars` — the sum of the GIVEN chunks.
         assert got["chars"] == sum(len(chunk["text"]) for chunk in got["chunks"])
-        assert got["chars"] < len(text)  # отдана лишь часть заметки
+        assert got["chars"] < len(text)  # only a part of the note is given
         assert got["links"] == [
             {
                 "id": 2,
@@ -391,7 +398,7 @@ class TestMCPLinks:
     async def test_empty_links_is_normal_answer(
         self, settings: Settings, mcp_server
     ) -> None:
-        """Пустые связи (в т.ч. заметка без вектора) — пустое поле, без `hint`."""
+        """Empty links (including a note without a vector) — an empty field, without `hint`."""
         got = (
             await mcp_server.call_tool("memory_get", {"ids": [8]})
         ).structured_content
@@ -403,25 +410,25 @@ class TestMCPLinks:
     async def test_note_awaiting_recompute_has_no_stale_links(
         self, settings: Settings, mcp_server
     ) -> None:
-        """4A: у заметки без маркера устаревшие связи не отдаются модели."""
+        """4A: for a note without the marker the stale links are not given to the model."""
         _add_link(settings, 8, 2, "mention")
         got = (
             await mcp_server.call_tool("memory_get", {"id": 8})
         ).structured_content
         assert [item["id"] for item in got["links"]] == [2]
 
-        _reset_links_at(settings, 8)  # правка заметки — связи ждут пересчёта
+        _reset_links_at(settings, 8)  # an edit of the note — the links wait for the recalculation
         got = (
             await mcp_server.call_tool("memory_get", {"id": 8})
         ).structured_content
-        assert got["links"] == []  # старые строки не утекли в выдачу
+        assert got["links"] == []  # the old rows did not leak into the issuance
         assert "hint" not in got
 
     @pytest.mark.asyncio
     async def test_links_overhead_within_budget(
         self, settings: Settings, services: Services, mcp_server
     ) -> None:
-        """Бюджет §3.7: overhead 3 связей с названиями ≤ 60 символов ≤ 0.5 КБ."""
+        """The budget §3.7: the overhead of 3 links with titles ≤ 60 chars ≤ 0.5 KB."""
         titles = [
             "Регламент ретроспективного анализа инцидентов биллинга",
             "Порядок пересборки поисковых индексов памяти",
@@ -443,13 +450,13 @@ class TestMCPLinks:
         assert overhead <= LINK_OVERHEAD_BUDGET_BYTES, f"overhead связей: {overhead} B"
 
     def test_mcp_surface_is_31_tools(self) -> None:
-        """Поверхность = 23 + 1 предупреждения (№12) + 1 пометок (no24-02) + 6 логов
+        """The surface = 23 + 1 warning (№12) + 1 mark (no24-02) + 6 logs
         (LSBN-F-10, f10-02/03): 31."""
         assert len(TOOL_NAMES) == 34
 
 
 class TestRESTLinks:
-    """REST `GET /notes/{id}`: полный контракт + связи (FR-3.2, arch §3.5)."""
+    """REST `GET /notes/{id}`: the full contract + the links (FR-3.2, arch §3.5)."""
 
     @staticmethod
     def _headers(token: str) -> dict[str, str]:
@@ -458,13 +465,13 @@ class TestRESTLinks:
     def test_note_read_carries_links_and_chars(
         self, client: TestClient, token: str
     ) -> None:
-        """`GET /notes/{id}` несёт `chars` и `links` (элемент того же вида)."""
+        """`GET /notes/{id}` carries `chars` and `links` (an element of the same kind)."""
         services = client.app.state.services
         services.namespaces.create("work", "Рабочие заметки.")
         text_default = "релиз 3.1.0: деплой billing прошёл 2026-08-29"
         text_work = "инцидент billing разобран 2026-09-01"
-        # POST /notes узла не принимает (NoteCreate без namespace) — вторую
-        # заметку кладём через сервисный слой (как и записи MCP в узел).
+        # POST /notes of a node is not accepted (a NoteCreate without a namespace) — the
+        # second note is put through the service layer (as the MCP writes into a node).
         first = services.notes.save(text_default, title="Деплой billing")["id"]
         second = services.notes.save(
             text_work, title="Инцидент billing", namespace="work"
@@ -474,7 +481,7 @@ class TestRESTLinks:
         got = client.get(
             f"/notes/{first}", headers=self._headers(token)
         ).json()
-        assert got["chars"] == len(text_default)  # полный контракт чтения
+        assert got["chars"] == len(text_default)  # the full contract of the read
         assert got["links"] == [
             {
                 "id": second,
@@ -485,6 +492,6 @@ class TestRESTLinks:
         ]
 
     def test_no_links_endpoint_appeared(self, client: TestClient) -> None:
-        """Отдельной ручки просмотра связей НЕТ (решение О. 2026-09-17)."""
+        """There is NO separate route for viewing the links (the decision of 2026-09-17)."""
         paths = {getattr(route, "path", "") for route in client.app.routes}
         assert not any("link" in path for path in paths)

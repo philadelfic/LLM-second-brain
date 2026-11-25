@@ -39,18 +39,22 @@ from app.config import get_settings
 from app.services.migration import MIGRATION_JOB, build_migration_job
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
-from app.services.prompts import PromptRegistry
+from app.services.parts_contract import (
+    SPLIT_FACTS_FLOOR,
+    SPLIT_PARTS_SLACK,
+    facts_coverage,
+)
+from app.services.prompts import (
+    SPLIT_PART_MIN_CHARS,
+    SPLIT_PARTS_DELIMITER,
+    PromptRegistry,
+)
 from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
-    SPLIT_FACTS_FLOOR,
-    SPLIT_PART_MIN_CHARS,
-    SPLIT_PARTS_SLACK,
     SPLIT_CONTRACT_DELIMITER,
-    SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
     SummaryError,
     SummaryService,
-    facts_coverage,
     split_contract,
 )
 from app.services.worker import BackgroundWorker
@@ -229,7 +233,9 @@ def test_the_operation_mode_split_accepts_the_free_text(tmp_path, monkeypatch):
 def test_the_operation_mode_prompt_names_the_delimiter(tmp_path, monkeypatch):
     """The prompt of the new contract: the delimiter verbatim, no JSON."""
     settings = _settings(tmp_path, monkeypatch)
-    service, script = _service(settings, [FREE_TEXT_ANSWER])
+    # The nested title calls go through the same repair loop (P-18) —
+    # the script must feed a VALID title answer (<= 5 words) after the split.
+    service, script = _service(settings, [FREE_TEXT_ANSWER, "Сводка"])
     service.split(SOURCE)
     system = _system(script.requests[0])
     assert SPLIT_PARTS_DELIMITER in system
@@ -243,7 +249,7 @@ def test_the_operation_mode_prompt_names_the_delimiter(tmp_path, monkeypatch):
 def test_the_json_answer_is_not_required_in_the_operation_mode(tmp_path, monkeypatch):
     """The factual behaviour of the parser: the JSON answer is plain text."""
     settings = _settings(tmp_path, monkeypatch)
-    service, _script = _service(settings, [JSON_ANSWER_SHORT])
+    service, _script = _service(settings, [JSON_ANSWER_SHORT, "Сводка"])
     result = service.split(SOURCE)
     # The JSON is not parsed as JSON any more: it is one part of free text.
     assert len(result.parts) == 1
@@ -265,7 +271,7 @@ def test_the_builtin_prompt_of_the_new_contract_is_used_without_a_file(
 ):
     """No prompts_dir — the built-in text of the new contract."""
     settings = _settings(tmp_path, monkeypatch)
-    service, script = _service(settings, [FREE_TEXT_ANSWER])
+    service, script = _service(settings, [FREE_TEXT_ANSWER, "Сводка"])
     service.split(SOURCE)
     system = _system(script.requests[0])
     assert SPLIT_PARTS_DELIMITER in system
@@ -282,7 +288,9 @@ def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
         custom, encoding="utf-8"
     )
     registry = PromptRegistry(prompts_dir=prompts, max_note_chars=LIMIT)
-    service, script = _service(settings, [FREE_TEXT_ANSWER], registry=registry)
+    service, script = _service(
+        settings, [FREE_TEXT_ANSWER, "Сводка"], registry=registry
+    )
     service.split(SOURCE)
     assert _system(script.requests[0]) == custom
 
@@ -296,7 +304,7 @@ def test_the_delimiter_inside_a_line_is_not_a_separator(tmp_path, monkeypatch):
         "миграция 40 минут",
         f"миграция 40 минут {SPLIT_PARTS_DELIMITER} внутри строки",
     )
-    service, _script = _service(settings, [text])
+    service, _script = _service(settings, [text, "Сводка"])
     result = service.split(SOURCE)
     assert len(result.parts) == 1
     assert result.parts[0].text == text
@@ -309,7 +317,7 @@ def test_the_empty_segments_are_ignored(tmp_path, monkeypatch):
         f"{SPLIT_PARTS_DELIMITER}\n{PART_ONE}\n{SPLIT_PARTS_DELIMITER}\n"
         f"{SPLIT_PARTS_DELIMITER}\n{PART_TWO}\n{SPLIT_PARTS_DELIMITER}"
     )
-    service, _script = _service(settings, [answer])
+    service, _script = _service(settings, [answer, "Сводка"])
     result = service.split(SOURCE)
     assert [part.text for part in result.parts] == [PART_ONE, PART_TWO]
 
@@ -335,13 +343,15 @@ def test_the_title_of_every_part_comes_from_the_title_operation(tmp_path, monkey
         settings,
         [
             FREE_TEXT_ANSWER,
-            "Ретроспектива продукта назначена на 12 сентября",
+            "Ретроспектива продукта",
             "Интервью и риски",
         ],
     )
     result = service.split(SOURCE)
     assert [part.title for part in result.parts] == [
-        "Ретроспектива продукта назначена на 12",  # trimmed to TITLE_MAX_WORDS
+        # 3.10.0 (P-16/P-18): a VALID title verbatim — the shape (<= 5 words)
+        # is the validator's business, there is no mechanical trimming.
+        "Ретроспектива продукта",
         "Интервью и риски",
     ]
     assert script.calls == 3  # the split + two titles

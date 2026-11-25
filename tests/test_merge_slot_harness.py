@@ -9,8 +9,8 @@ Here the substitute provider says exactly these three answers at the WIRE level
 (`httpx.MockTransport`): the real `LLMClient`, the real `SummaryService`,
 the real merge loop of the worker — only the answer of the model is substituted. The failure
 contract is checked on a pair of ORDINARY notes (`origin_note_id IS NULL`, that is
-the barrier "one origin" is not involved): the data is not lost, the pair gets into
-the retry/attention by the existing contract, the repeats are limited and freeze.
+the barrier "one origin" is not involved): the data is not lost: the shared repair loop repairs in the thread or
+quarantines — the pair is DEFERRED (OQ-4), the repeats are finite.
 """
 
 from __future__ import annotations
@@ -172,9 +172,26 @@ def _events(caplog, event: str) -> list:
     ]
 
 
+
+class _EventCapture(logging.Handler):
+    """The records of the "app" logger, whatever the level and the propagation."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def events(self, name: str) -> list[logging.LogRecord]:
+        return [
+            r for r in self.records if getattr(r, "event", None) == name
+        ]
+
+
 @pytest.mark.parametrize("mode", sorted(EXPECTED_OUTCOME))
-def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) -> None:
-    """A broken answer of the model: both notes are alive, the pair is in the attention, the repeats are finite."""
+def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode) -> None:
+    """A broken answer of the model: both notes are alive, the pair is deferred, the repeats are finite."""
     provider = BrokenMergeProvider(mode)
     notes = NoteService(slot_env, FailingEmbedder())
     older_id = int(notes.save(TEXTS[0])["id"])
@@ -183,32 +200,36 @@ def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) ->
     worker = BackgroundWorker(slot_env, HashEmbedder(8), summarizer)
     job_id = _merge_job(worker, slot_env, note_id, older_id)
 
-    with caplog.at_level(logging.WARNING, logger="app"):
-        for _ in range(SLOT_MAX_ATTEMPTS):
-            # 0 — not a single job is CLOSED: the pair stayed pending for a repeat.
-            assert worker.process_merge_pending() == 0
-            # NFR-3: a broken answer does not spoil the data — both notes are alive.
-            assert _alive_texts(slot_env) == TEXTS
-        calls_at_attention = len(provider.requests)
+    capture = _EventCapture()
+    logging.getLogger("app").addHandler(capture)
+    try:
+        # The shared repair loop (3.10.0): a broken answer is repaired in the
+        # thread (an empty content — a claim round) or quarantined (the eaten
+        # budget — one call); without convergence the pair is DEFERRED (OQ-4)
+        # and the job is closed on the FIRST pass — no retry ladder.
+        assert worker.process_merge_pending() == 1
+        # NFR-3: a broken answer does not spoil the data — both notes are alive.
+        assert _alive_texts(slot_env) == TEXTS
 
         state = _job_state(slot_env, job_id)
-        assert state["status"] == "pending"  # the job stayed in the queue
-        assert state["attention_at"] is not None  # but it waits for a human
-        assert state["attempts"] == SLOT_MAX_ATTEMPTS
-        assert state["last_outcome"] == EXPECTED_OUTCOME[mode]
+        assert state["status"] == "done"  # the job is closed by the deferral
+        assert state["attention_at"] is None  # a quarantine, not the ladder
 
-        # The pair is frozen: the next cycles do not take it and do not call the model.
+        # The pair is released: the next cycles take nothing and do not call the model.
+        calls_at_defer = len(provider.requests)
         for _ in range(3):
             assert worker.process_merge_pending() == 0
-        assert len(provider.requests) == calls_at_attention
+        assert len(provider.requests) == calls_at_defer
+    finally:
+        logging.getLogger("app").removeHandler(capture)
 
-    # The repeat is finite: one attempt per cycle (the auto-repeat of the budget — not more than two).
-    assert SLOT_MAX_ATTEMPTS <= calls_at_attention <= 2 * SLOT_MAX_ATTEMPTS
-    failures = _events(caplog, "dedup_merge_failed")
-    assert len(failures) == SLOT_MAX_ATTEMPTS
-    assert {record.outcome for record in failures} == {EXPECTED_OUTCOME[mode]}
-    assert {record.older_id for record in failures} == {older_id}
-    assert {record.note_id for record in failures} == {note_id}
+    # The repeat is finite: the loop's rounds only (an empty answer — a claim
+    # round; the eaten budget — a single call).
+    assert 1 <= calls_at_defer <= 4
+    deferrals = capture.events("dedup_merge_deferred")
+    assert len(deferrals) == 1
+    assert deferrals[0].older_id == older_id
+    assert deferrals[0].note_id == note_id
 
     # The data is intact: two notes, the texts are not changed, the merge parts did not appear.
     assert _alive_texts(slot_env) == TEXTS
@@ -219,20 +240,17 @@ def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) ->
         ).fetchall()
     assert [row[0] for row in origins] == [None]  # an ordinary pair, not the parts of a slicing
 
-    # The attention is visible both to the operator and to /health — with the reason of the slot failure.
-    attention = worker.attention_jobs()
-    assert len(attention) == 1
-    assert attention[0]["job_id"] == job_id
-    assert attention[0]["outcome"] == EXPECTED_OUTCOME[mode]
-    assert attention[0]["attempts"] == SLOT_MAX_ATTEMPTS
+    # No attention row: the quarantine resolved as a deferral (OQ-4) — the
+    # ladder (SLOT_MAX_ATTEMPTS, attention_at) is the pre-loop contract.
+    assert worker.attention_jobs() == []
     # LSBN-S-21: the record of the merge operation — under its name (`merge`).
     health = worker.slots_health()["merge"]
-    assert health["attention"] == 1
-    # LSBN-S-21: the queue of the merge operation — its own (`merge`); the pair is in the attention
-    # (waits for a human), and not in pending.
+    assert health["attention"] == 0
+    # LSBN-S-21: the queue of the merge operation — its own (`merge`); the job
+    # is done: neither pending nor attended.
     merge_queue = worker.queues_health()["merge"]
     assert merge_queue["pending"] == 0
-    assert merge_queue["attention"] == 1
+    assert merge_queue["attention"] == 0
     if mode == "cut":
         # The reason is visible without the log: the answer of the model is cut by the output limit.
         assert health["last_finish_reason"] == "length"

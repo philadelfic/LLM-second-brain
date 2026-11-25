@@ -250,9 +250,11 @@ fatal configuration error listing every violation.
    timeout.
 3. A suspect repair loop → `<OP>_MAX_ROUNDS=1` (one call, no repair).
 
-**The transitional two rounds.** Until the polygon (T-45) produces the
-three-round numbers for the parts operations, the contour keeps the 3.9.0
-behaviour of merge and split:
+**The transitional two rounds.** There is no separate transitional env: merge
+and split are driven by their own `<OP>_MAX_ROUNDS` knobs like every other
+operation (default `3`). Until the polygon (T-45) produces the three-round
+numbers for the parts operations, the contour keeps the 3.9.0 behaviour by
+setting the per-operation values through the operational env:
 
 ```yaml
 MERGE_MAX_ROUNDS: "2"

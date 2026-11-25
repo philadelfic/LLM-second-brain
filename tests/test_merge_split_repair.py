@@ -1,0 +1,268 @@
+"""merge and split on the shared repair loop (P-18, AC-40.12; also 39.13, 40.10, 40.11).
+
+The private `MERGE_MAX_ROUNDS` cycle is gone (FR-40.12): both parts
+operations run `repair()` with the P-10b validators — a violation comes back
+as a claim in the SAME thread (four messages, FR-40.1), the answer of every
+round is validated WHOLE (FR-40.11), the claim names the violated parts with
+their sizes (FR-40.10). The rounds come from the operation env — the
+transition contour value 2 gives exactly two calls. `MergeIncompleteError`
+carries `rounds`/`stop_reason`/`violation`; the split's nested titles go
+through the same loop (design §4.5).
+
+The baseline of the transition (tests/test_merge_split_baseline.py) stays the
+frozen reference of the pair 2000 + 2000. The provider here is scripted
+(httpx.MockTransport, one host per operation); no network.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+import pytest
+from e2_baseline import DELIMITER, drop_numbers, note_text
+
+from app.config import Settings, get_settings
+from app.services.summary import MergeIncompleteError, SummaryService
+
+MERGE_HOST = "merge.e2.local"
+SPLIT_HOST = "split.e2.local"
+TITLE_HOST = "title.e2.local"
+
+
+@dataclass
+class _ScriptedProvider:
+    """A scripted ollama-compatible provider: canned answers per operation."""
+
+    answers: dict[str, list[str]] = field(default_factory=dict)
+    calls: dict[str, int] = field(default_factory=dict)
+    bodies: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        operation = request.url.host.split(".")[0]
+        self.calls[operation] = self.calls.get(operation, 0) + 1
+        self.bodies.append(json.loads(request.content.decode("utf-8")))
+        scripted = self.answers.get(operation) or [""]
+        content = scripted[min(self.calls[operation] - 1, len(scripted) - 1)]
+        return httpx.Response(
+            200,
+            json={
+                "model": "scripted-e2",
+                "message": {"role": "assistant", "content": content},
+                "done": True,
+                "done_reason": "stop",
+                "prompt_eval_count": 120,
+                "eval_count": 40,
+            },
+        )
+
+
+def _settings(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, **env: str
+) -> Settings:
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
+    monkeypatch.setenv("EMBEDDING_DIM", "8")
+    monkeypatch.setenv("MERGE_BASE_URL", f"http://{MERGE_HOST}:1")
+    monkeypatch.setenv("SPLIT_BASE_URL", f"http://{SPLIT_HOST}:1")
+    monkeypatch.setenv("TITLE_BASE_URL", f"http://{TITLE_HOST}:1")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    get_settings.cache_clear()
+    resolved = get_settings()
+    # Оставить кэш ПУСТЫМ (как make_settings в test_summary_service): тесты
+    # без своего env должны переразрешить настройки, а не получить мок-хосты
+    # и MAX_ROUNDS этого файла.
+    get_settings.cache_clear()
+    return resolved
+
+
+TEXT_A = note_text("1743", start=1000)
+TEXT_B = note_text("2907", start=5000)
+
+
+def test_transition_value_two_calls_and_rounds(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transition contour (`MERGE_MAX_ROUNDS=2`): two invalid answers WITH
+    progress — exactly 2 calls, `rounds = 2`; the exception carries the
+    loop's numbers (FR-40.12)."""
+    settings = _settings(tmp_path, monkeypatch, MERGE_MAX_ROUNDS="2")
+    round1 = f"{drop_numbers(TEXT_A, keep=1)}\n{DELIMITER}\n{TEXT_B}"
+    round2 = f"{TEXT_A}\n{DELIMITER}\n{drop_numbers(TEXT_B, keep=1)}"
+    provider = _ScriptedProvider({"merge": [round1, round2]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    with pytest.raises(MergeIncompleteError) as exc_info:
+        service.merge(TEXT_A, TEXT_B)
+
+    assert provider.calls["merge"] == 2
+    exc = exc_info.value
+    assert exc.rounds == 2
+    assert exc.stop_reason == "rounds_exhausted"
+    assert exc.violation is not None
+    assert exc.violation.kind == "low_coverage"
+    assert exc.meta is not None and exc.meta.rounds == 2
+
+
+def test_followup_call_is_four_messages(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR-40.1 for the parts operations: the follow-up call continues the
+    SAME thread — exactly four messages, the claim names the coverage
+    numbers."""
+    settings = _settings(tmp_path, monkeypatch, MERGE_MAX_ROUNDS="2")
+    round1 = f"{drop_numbers(TEXT_A, keep=1)}\n{DELIMITER}\n{TEXT_B}"
+    provider = _ScriptedProvider({"merge": [round1]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    with pytest.raises(MergeIncompleteError):
+        service.merge(TEXT_A, TEXT_B)
+
+    messages = provider.bodies[1]["messages"]
+    assert len(messages) == 4
+    assert messages[0]["role"] == "system"
+    assert messages[1]["role"] == "user"
+    assert messages[2]["role"] == "assistant"
+    assert messages[2]["content"] == round1
+    assert messages[3]["role"] == "user"
+    assert "Покрытие" in messages[3]["content"]
+    assert "нужно не ниже 1" in messages[3]["content"]
+
+
+def test_claim_names_part_number_and_sizes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR-40.10: a part over the limit — the claim names the part's NUMBER
+    and BOTH sizes (the part's length and the limit)."""
+    settings = _settings(
+        tmp_path, monkeypatch, MERGE_MAX_ROUNDS="2", MAX_NOTE_CHARS="5000"
+    )
+    small = note_text("1111", length=4000, start=1000)
+    oversized = note_text("2222", length=5312, start=9000)
+    round1 = f"{small}\n{DELIMITER}\n{oversized}"
+    provider = _ScriptedProvider({"merge": [round1]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    with pytest.raises(MergeIncompleteError) as exc_info:
+        service.merge(small, oversized)
+
+    assert provider.calls["merge"] == 2
+    assert exc_info.value.violation.kind == "part_too_long"
+    assert exc_info.value.violation.part == 2
+    assert exc_info.value.violation.need == 5000
+    # The claim measures the part as the validator parsed it (the edge
+    # whitespace stripped).
+    oversized_len = len(oversized.strip())
+    claim = provider.bodies[1]["messages"][3]["content"]
+    # M-2 (review): the claim must DISTINGUISH the part it names — a bare "2"
+    # substring is true for a claim to any part (it also matches "5312").
+    assert "Часть 2" in claim
+    assert "Часть 1" not in claim
+    assert str(oversized_len) in claim
+    assert "5000" in claim
+
+
+def test_empty_answer_gets_the_no_parts_claim_round(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR-40.13 for merge: empty content (done_reason=stop) is the `no_parts`
+    violation — the cycle continues with a claim (4 messages on round 2),
+    not a SummaryError back-off retry."""
+    settings = _settings(tmp_path, monkeypatch, MERGE_MAX_ROUNDS="2")
+    round2 = f"{TEXT_A}\n{DELIMITER}\n{TEXT_B}"
+    provider = _ScriptedProvider({"merge": ["", round2]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    result = service.merge(TEXT_A, TEXT_B)
+
+    assert provider.calls["merge"] == 2
+    assert result.rounds == 2
+    messages = provider.bodies[1]["messages"]
+    assert len(messages) == 4
+    assert messages[2]["content"] == "(пустой ответ)"  # the empty answer, quoted by its marker
+    assert messages[3]["role"] == "user"
+    assert messages[3]["content"]  # the no_parts claim is there
+
+
+def test_split_twice_invalid_is_merge_incomplete_with_numbers(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-5 (review): the split quarantine through the SHARED loop, on the REAL
+    service: two invalid answers — `MergeIncompleteError` with the loop's
+    numbers (`rounds`, `stop_reason`, `violation`)."""
+    settings = _settings(tmp_path, monkeypatch, SPLIT_MAX_ROUNDS="2")
+    provider = _ScriptedProvider(
+        {"split": ["ответ без разделителя", "совсем другой ответ без разделителя"]}
+    )
+    service = SummaryService(settings, transport=provider.transport)
+
+    with pytest.raises(MergeIncompleteError) as exc_info:
+        service.split(TEXT_A)
+
+    assert provider.calls["split"] == 2
+    assert exc_info.value.rounds == 2
+    assert exc_info.value.stop_reason == "rounds_exhausted"
+    assert exc_info.value.violation is not None
+    # A delimiter-less answer parses as ONE scrap part (below the floor):
+    # the validator's first violation is `short_part` (+ low_coverage).
+    assert exc_info.value.violation.kind == "short_part"
+
+
+def test_part1_violated_after_part2_claim(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR-40.11: the answer of the next round is validated WHOLE — after the
+    claim on part 2, a broken part 1 gives a new `part_too_long` with
+    `part = 1`."""
+    settings = _settings(
+        tmp_path, monkeypatch, MERGE_MAX_ROUNDS="2", MAX_NOTE_CHARS="5000"
+    )
+    small = note_text("1111", length=4000, start=1000)
+    oversized = note_text("2222", length=5312, start=9000)
+    round1 = f"{small}\n{DELIMITER}\n{oversized}"
+    # The second round: part 1 is over the limit now, part 2 is within it —
+    # the whole answer is checked again.
+    round2 = (
+        f"{note_text('3333', length=6000, start=9000)}\n{DELIMITER}\n"
+        f"{note_text('4444', length=4000, start=9000)}"
+    )
+    provider = _ScriptedProvider({"merge": [round1, round2]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    with pytest.raises(MergeIncompleteError) as exc_info:
+        service.merge(small, oversized)
+
+    assert provider.calls["merge"] == 2
+    violation = exc_info.value.violation
+    assert violation.kind == "part_too_long"
+    assert violation.part == 1
+
+
+def test_split_valid_with_nested_titles(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The split on the shared loop: one split call (valid round 1), the
+    nested titles through the same loop — one call per part, the parts keep
+    their texts and get the titles."""
+    settings = _settings(tmp_path, monkeypatch, SPLIT_MAX_ROUNDS="2")
+    source = f"{TEXT_A}{TEXT_B}"
+    provider = _ScriptedProvider(
+        {"split": [f"{TEXT_A}\n{DELIMITER}\n{TEXT_B}"], "title": ["Сводка"]}
+    )
+    service = SummaryService(settings, transport=provider.transport)
+
+    result = service.split(source)
+
+    assert provider.calls["split"] == 1
+    assert provider.calls["title"] == 2  # one title call per part
+    assert result.rounds == 1
+    assert [part.text for part in result.parts] == [TEXT_A, TEXT_B]
+    assert [part.title for part in result.parts] == ["Сводка", "Сводка"]
+    assert result.meta.rounds == 1
+    assert len(result.metas) == 1

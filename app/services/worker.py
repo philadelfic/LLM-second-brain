@@ -91,10 +91,12 @@
 
     Title generation (decision #9): notes with `title IS NULL` (only migration
     ones — new notes always have a title) → a thinking call of the summary slot
-    (think per the flag, like summarization); the result is trimmed to
-    TITLE_MAX_WORDS words mechanically; the title is written; the queue is filled
-    only by migration and empties after processing. The generation prompt is baked
-    into the worker (TITLE_PROMPT), never created by a file.
+    (think per the flag, like summarization); release 3.10.0: the answer is
+    validated (≤ TITLE_MAX_WORDS words, no markdown, no quotes) and repaired in
+    the same thread — the title is written only when it is VALID; a cycle
+    quarantine freezes the note-carrier row (attention). The queue is filled
+    only by migration and empties after processing. The generation prompt is
+    baked into SummaryService.title (TITLE_PROMPT), never created by a file.
 
     Guarantees:
     - a failure of any external server does not spoil the data: the status stays
@@ -155,7 +157,7 @@ from typing import TYPE_CHECKING
 import threading
 import time
 
-from app.config import TITLE_MAX_WORDS, Settings
+from app.config import Settings
 from app.observability import (
     OPERATION_API_KEY_FIELDS,
     mask_secrets,
@@ -200,8 +202,8 @@ from app.services.validators import Violation
 
 if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
+from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
-    MERGE_MAX_ROUNDS,
     MergeIncompleteError,
     Summarizer,
     SummaryError,
@@ -1003,7 +1005,8 @@ def _nodes_queue_stat_sql(slot_values: tuple[str, ...] = (NODES_JOB,)) -> str:
 # The title-generation prompt (decision #9): BAKED INTO SummaryService.title
 # (follow-up 6b — the Summarizer protocol gained the title method; there used to be a
 # dead duplicate of the constant here; generation ran with the summarization prompt).
-# A thinking call of the summary slot; trimming to TITLE_MAX_WORDS — the worker's mechanics.
+# A thinking call of the summary slot; release 3.10.0: the shape of the answer
+# is the title validator's business (repair in the same thread).
 
 
 def _embed_input(title: str | None, text: str) -> str:
@@ -4254,11 +4257,12 @@ class BackgroundWorker:
                     done += 1
                     continue
             except MergeIncompleteError as exc:
-                # F-23 p. 6: the merge did not converge within MERGE_MAX_ROUNDS (the model
-                # loses content). A retry would give the same two rounds — the pair is
+                # F-23 p. 6 (release 3.10.0, P-18/OQ-4): the merge never produced
+                # a valid answer on the shared repair loop (rounds exhausted or
+                # no progress). A retry would give the same rounds — the pair is
                 # DEFERRED: the job is released, BOTH notes are alive, an event
-                # into the jobs journal and a warnings record (the subject — the pair's earlier note,
-                # the payload carries the later one and the reason).
+                # into the jobs journal and a warnings record with the numbers
+                # (the rounds, the stop reason, the last violation).
                 self._mark_job_done(job["id"])
                 done += 1
                 self._log_slot_failure(
@@ -4268,7 +4272,8 @@ class BackgroundWorker:
                     event="dedup_merge_deferred",
                     message=(
                         "dedup: merge incomplete after "
-                        f"{getattr(exc, 'rounds', MERGE_MAX_ROUNDS)} rounds — "
+                        f"{getattr(exc, 'rounds', 0)} round(s) "
+                        f"({getattr(exc, 'stop_reason', None)}) — "
                         "pair deferred, both notes kept"
                     ),
                     older_id=older_id,
@@ -4280,10 +4285,45 @@ class BackgroundWorker:
                     older_id,
                     note_id,
                     reason=str(exc),
-                    rounds=int(getattr(exc, "rounds", MERGE_MAX_ROUNDS)),
+                    rounds=int(getattr(exc, "rounds", 0) or 0),
+                    stop_reason=getattr(exc, "stop_reason", None),
+                    violation=getattr(exc, "violation", None),
                 )
                 continue
             except SummaryError as exc:
+                if getattr(exc, "stop_reason", None) in QUARANTINE_STOPS:
+                    # I-1 (release 3.10.0 review; FR-40.14): the cycle
+                    # quarantine of merge (a timeout / eaten budget — one
+                    # round) carries `deferred` (OQ-4) in repair_result: the
+                    # pair is DEFERRED with the numbers, not retried as
+                    # dedup_merge_failed.
+                    self._mark_job_done(job["id"])
+                    done += 1
+                    self._log_slot_failure(
+                        self._job_name("merge"),
+                        self._operation_slot("merge"),
+                        outcome_of(exc),
+                        event="dedup_merge_deferred",
+                        message=(
+                            "dedup: merge quarantined by the repair cycle "
+                            f"after {getattr(exc, 'rounds', 0)} round(s) "
+                            f"({getattr(exc, 'stop_reason', None)}) — "
+                            "pair deferred, both notes kept"
+                        ),
+                        older_id=older_id,
+                        note_id=note_id,
+                        detail=str(exc),
+                        meta=getattr(exc, "meta", None),
+                    )
+                    self._defer_merge_pair(
+                        older_id,
+                        note_id,
+                        reason=str(exc),
+                        rounds=int(getattr(exc, "rounds", 0) or 0),
+                        stop_reason=getattr(exc, "stop_reason", None),
+                        violation=getattr(exc, "violation", None),
+                    )
+                    continue
                 self._log_slot_failure(
                     self._job_name("merge"),
                     self._operation_slot("merge"),
@@ -4333,29 +4373,48 @@ class BackgroundWorker:
         return done
 
     def _defer_merge_pair(
-        self, older_id: int, note_id: int, *, reason: str, rounds: int
+        self,
+        older_id: int,
+        note_id: int,
+        *,
+        reason: str,
+        rounds: int,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
-        """Defer a merge pair (F-23 p. 6): a warnings record.
+        """Defer a merge pair (F-23 p. 6; OQ-4): a warnings record.
 
                     An open kind=`merge_deferred` warning on the pair's earlier note
                     (upsert: re-deferring the same pair moves updated_at, does not
-                    multiply rows); the payload carries the later note, the rounds count
-                    and the reason. With the warnings service unavailable (test DI builds)
-                    the deferring remains a journal event only — it does not spoil the
-                    data.
+                    multiply rows); the payload carries the later note, the rounds
+                    count, the reason and the loop's numbers (the stop reason and
+                    the last violation — OQ-4 "отложение с числами"). With the
+                    warnings service unavailable (test DI builds) the deferring
+                    remains a journal event only — it does not spoil the data.
         """
         if self._warnings is None:
             return
+        payload: dict = {
+            "newer_id": note_id,
+            "rounds": rounds,
+            "reason": reason[:500],
+        }
+        if stop_reason:
+            payload["stop_reason"] = stop_reason
+        if violation is not None:
+            payload["violation_kind"] = violation.kind
+            payload["need"] = violation.need
+            payload["got"] = violation.got
         try:
             self._warnings.open(
                 MERGE_DEFERRED_WARNING,
                 "note",
                 older_id,
                 (
-                    f"merge deferred after {rounds} rounds: parts do not fully "
+                    f"merge deferred after {rounds} round(s): parts do not fully "
                     "cover the sources — both notes kept"
                 ),
-                {"newer_id": note_id, "rounds": rounds, "reason": reason[:500]},
+                payload,
             )
         except Exception:  # noqa: BLE001 — a warning does not break the loop
             logging.getLogger("app").warning(
@@ -4478,11 +4537,14 @@ class BackgroundWorker:
                     Only migration notes (new ones always have a title — the decision-#9
                     contract); the queue is filled only by migration and empties after
                     processing. A thinking call of the summary slot (SummaryService.title
-                    — the prompt baked in as TITLE_PROMPT, Phase 11); the result is
-                    trimmed to TITLE_MAX_WORDS words mechanically; the title is written.
-                    A generation failure (SummaryError) — the note stays titleless, a
-                    retry on back-off (NFR-3); a wait-class outcome
-                    (unavailable/timeout/auth, `_BATCH_ABORT_OUTCOMES`, LSBN-T-28) also
+                    — the prompt baked in as TITLE_PROMPT, Phase 11); release 3.10.0:
+                    the answer is validated and repaired in the same thread — the
+                    title is written only when it is VALID (the mechanical trimming
+                    `_truncate_title` is deleted). A generation failure (SummaryError)
+                    — the note stays titleless, a retry on back-off (NFR-3); a cycle
+                    quarantine freezes the note-carrier row (`_quarantine_note`,
+                    attention immediately — FR-40.15, per-item — FR-40.8); a wait-class
+                    outcome (unavailable/timeout/auth, `_BATCH_ABORT_OUTCOMES`, LSBN-T-28) also
                     releases the batch — the other positions stay titleless and are picked
                     up on back-off after the slot returns (the migration retry-later
                     precedent). Returns the number of written titles (up to the failure,
@@ -4518,16 +4580,36 @@ class BackgroundWorker:
             try:
                 generated = self._summarizer.title(row["text"])
             except SummaryError as exc:
+                # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
+                # the acting `title_failed` first; a QUARANTINE_STOPS stop freezes
+                # the note-carrier row — attention immediately, the title stays
+                # NULL; the quarantine is per-item (FR-40.8) and a wait-class
+                # outcome releases the batch, as before.
+                quarantined = getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
                 self._log_slot_failure(
                     self._job_name("title"),
                     self._operation_slot("title"),
                     outcome_of(exc),
                     event="title_failed",
-                    message="title: generation failed — kept null, retry by back-off",
+                    message=(
+                        "title: repair quarantined — note frozen for attention, "
+                        "title kept null"
+                        if quarantined
+                        else "title: generation failed — kept null, retry by back-off"
+                    ),
                     note_id=row["id"],
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
                 )
+                if quarantined:
+                    self._quarantine_note(
+                        TITLE_JOB,
+                        int(row["id"]),
+                        str(getattr(exc, "stop_reason", None)),
+                        violation=getattr(exc, "violation", None),
+                        rounds=int(getattr(exc, "rounds", 0) or 0),
+                        text=row["text"],
+                    )
                 if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                     # transient/auth: release the batch; the rest — a retry on
                     # back-off (the migration retry-later precedent).
@@ -4539,9 +4621,11 @@ class BackgroundWorker:
                 generated.meta,
                 note_id=row["id"],
             )
-            title = self._truncate_title(generated.text)
-            if not title:
-                continue
+            # The VALIDATED answer verbatim (release 3.10.0, P-16): the title
+            # validator holds the shape (≤ title_max_words words, no markdown,
+            # no quotes) and the repair loop brings the answer to it — there is
+            # nothing left to trim mechanically (`_truncate_title` is deleted).
+            title = generated.text
             with session(self._settings) as conn, transaction(conn):
                 cursor = conn.execute(
                     "UPDATE notes SET title = ? "
@@ -4578,16 +4662,6 @@ class BackgroundWorker:
                     },
                 )
         return done
-
-    @staticmethod
-    def _truncate_title(text: str) -> str:
-        """Trim a generated title to TITLE_MAX_WORDS words (decision #9).
-
-                    Words = len(title.split()) — as in the validation contract
-                    (notes.py).
-        """
-        words = text.split()
-        return " ".join(words[:TITLE_MAX_WORDS])
 
     def process_summary_pending(self, limit: int | None = None) -> int:
         """Summarize one pending batch; the count brought to 'ok'.
@@ -4680,19 +4754,41 @@ class BackgroundWorker:
                 try:
                     summary_result = self._summarizer.summarize(text)
                 except SummaryError as exc:
+                    # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
+                    # write the acting `summary_failed` (the event and the breaker)
+                    # first; then — if the cycle stopped on a QUARANTINE_STOPS
+                    # reason — freeze the note-carrier row: attention IMMEDIATELY,
+                    # not after slot_max_attempts (FR-40.15). Nothing was saved or
+                    # trimmed. The quarantine is per-item (FR-40.8): the batch goes
+                    # on; a wait-class outcome (timeout/runaway) still releases it.
+                    quarantined = getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
                     self._log_slot_failure(
                         self._job_name("summarize"),
                         self._operation_slot("summarize"),
                         outcome_of(exc),
                         event="summary_failed",
                         message=(
-                            "summary: generation failed — kept pending, "
-                            "retry by back-off"
+                            "summary: repair quarantined — note frozen for "
+                            "attention, nothing saved"
+                            if quarantined
+                            else (
+                                "summary: generation failed — kept pending, "
+                                "retry by back-off"
+                            )
                         ),
                         note_id=row["id"],
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
                     )
+                    if quarantined:
+                        self._quarantine_note(
+                            SUMMARIZE_JOB,
+                            int(row["id"]),
+                            str(getattr(exc, "stop_reason", None)),
+                            violation=getattr(exc, "violation", None),
+                            rounds=int(getattr(exc, "rounds", 0) or 0),
+                            text=text,
+                        )
                     if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                         # transient/auth: release the batch; the rest — a retry on
                         # back-off (the migration retry-later precedent).
