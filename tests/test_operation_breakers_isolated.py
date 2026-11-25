@@ -251,11 +251,9 @@ LEGACY_BREAKER_CONTOUR: dict = {
 def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mode: str = "operation",
     **env: str,
 ):
-    """The test settings: own database, the slot model, the pause thresholds."""
+    """The test settings: own database, the pause thresholds."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     # The short-note short-circuit is off — every note needs a model call.
@@ -266,10 +264,6 @@ def _settings(
     monkeypatch.setenv("SLOT_PAUSE_SEC", "900")
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)

@@ -75,8 +75,8 @@ class TitleFailingSummarizer(FixedSummarizer):
         raise SummaryError("модель вернула не-заголовок")
 
 
-def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
-    """Test settings: own DB, the slot mode and the pause threshold in one failure."""
+def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Test settings: own DB and the pause threshold in one failure."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     # LSBN-T-37 (3.6.3): the short-text rule is off — the test checks the
@@ -86,10 +86,6 @@ def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
     # pause of the operation at once — otherwise only the third failure would
     # open it.
     monkeypatch.setenv("SLOT_PAUSE_AFTER", "1")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -98,15 +94,9 @@ def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The default mode (`legacy`): the job registry — as before the split."""
-    return _make_settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `operation` mode: the cycle is split into three jobs."""
-    return _make_settings(tmp_path, monkeypatch, mode="operation")
+    """The one mode: the cycle is split into three jobs."""
+    return _make_settings(tmp_path, monkeypatch)
 
 
 def make_worker(settings, summarizer=None) -> BackgroundWorker:
