@@ -365,8 +365,8 @@ class JudgeService:
         The validator of the `judge` operation (`validators.validate_judge`)
         checks AND parses the answer; an invalid one becomes a claim of the
         next round (spec 6.2/6.4). The service raises `JudgeError` with the
-        outcome on a quarantine; connecting the carrier (`attention`) is the
-        next stage (the worker handler).
+        outcome on a quarantine; the worker freezes the PAIR row
+        (`_quarantine_job`, carrier `attention` — P-19 stage 2).
         """
         system = self._prompts.judge_system
         user_text = self._prompts.judge_user.format(
@@ -397,6 +397,7 @@ class JudgeService:
                 operation="judge",
                 job="judge:pair",
                 max_rounds=slot.max_rounds,
+                carrier="attention",
                 sources=sources,
                 model=slot.model,
                 provider=slot.provider,
@@ -428,8 +429,8 @@ class JudgeService:
                 stop_reason=exc.stop_reason,
             ) from exc
         if outcome.status != STATUS_OK:
-            # Quarantine: the cycle stopped without a valid verdict. The carrier
-            # (`attention`) is connected in the next stage (P-19, stage 2).
+            # Quarantine: the cycle stopped without a valid verdict. The worker
+            # freezes the pair row on this error (`_quarantine_job`, attention).
             self.last_attempt_ok = False
             self.last_meta = outcome.meta
             violation = outcome.violations[0] if outcome.violations else None
