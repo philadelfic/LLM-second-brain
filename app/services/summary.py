@@ -123,21 +123,6 @@ MERGE_MAX_ROUNDS = 2
 #: number (silent truncation is forbidden).
 MERGE_COVERAGE_MIN = 1.0
 
-#: The split's own mechanical floor (LSBN-D-13) — 0.0: the split is NOT blocked by
-#: arithmetic at all, the only gate is the judge's verdict (`verify_split`).
-#: Oleg's decision: "проверка в конце должна быть обязательно: сама заметка и все
-#: новые заметки должны отправляться судье". Live 2026-11-11: four attempts on one
-#: note landed at 0.72/0.90/0.88/0.67 and never reached the judge — the mechanical
-#: check was the gate instead of the reviewer. The strict word coverage is for
-#: merging; a fact-split legitimately rephrases the prose, so the mechanical check
-#: only catches gross loss. The authoritative verdict is the judge's
-#: (`JudgeService.verify_split`): the source and ALL parts go to it with the
-#: "nothing missed" question. Live 2026-11-11: two live splits stopped at 0.72 and
-#: 0.90 and never reached the judge — the gate was stricter than the reviewer.
-#: LSBN-S-21 (3.10.0): the constant stays (the canon's table of the numeric limits
-#: §6 names it), but it is no longer a live threshold: with the mode gone the
-#: completeness of the split is checked against `SPLIT_FACTS_FLOOR` only.
-SPLIT_FACTS_MIN = 0.0
 
 #: The split's mechanical GARBAGE floor (2026-11-12): below this hard-fact
 #: coverage the parts are not "a retelling" but a loss — the migration refuses
@@ -640,11 +625,13 @@ class SummaryService:
                         metas=metas,
                         rounds=rounds,
                     )
-            if contract == CONTRACT_DELIMITER:
-                # The titles of the parts - the code's business (the owner's
-                # decision Q1 of 15.11.2026): the first part keeps the title of
-                # the earlier note, the other parts wait for the `title` queue.
-                parts = self._merge_titles(parts, title)
+            # The titles of the parts - the code's business (the owner's
+            # decision Q1 of 15.11.2026): the first part keeps the title of
+            # the earlier note, the other parts wait for the `title` queue.
+            # The contract of the operations of the parts is ONE (the
+            # registry) - the branch on the contract was dead (LSBN-S-21,
+            # S-19d9).
+            parts = self._merge_titles(parts, title)
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
@@ -696,10 +683,11 @@ class SummaryService:
                         metas=metas,
                         rounds=rounds,
                     )
-            if contract == CONTRACT_DELIMITER:
-                # The titles of the parts - the `title` operation, one call per
-                # part (the owner's decision Q1 of 15.11.2026).
-                parts = self._title_parts(parts)
+            # The titles of the parts - the `title` operation, one call per
+            # part (the owner's decision Q1 of 15.11.2026). The contract of
+            # the operations of the parts is ONE (the registry) - the branch
+            # on the contract was dead (LSBN-S-21, S-19d9).
+            parts = self._title_parts(parts)
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
             raise
@@ -744,9 +732,12 @@ class SummaryService:
                     contract — the answer is refused (off-contract): the structure
                     is the code's business.
         """
-        if contract == CONTRACT_DELIMITER:
-            return _parse_parts_by_delimiter(content, label=label)
-        raise SummaryError(f"{label}: неизвестный контракт ответа {contract!r}")
+        # The contract of the operations of the parts is ONE (the registry):
+        # `parts-by-delimiter` - the historical JSON contract is gone with the
+        # removed mode. The branch on the contract was dead (LSBN-S-21,
+        # S-19d9): the parameter stays (the call signature), the parser does
+        # not dispatch any more.
+        return _parse_parts_by_delimiter(content, label=label)
 
     def _incomplete_reason(
         self,

@@ -33,6 +33,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import pytest
@@ -44,6 +45,7 @@ from fakes import (
 )
 
 from app.config import get_settings
+from app.services import worker as worker_mod
 from app.services.worker import (
     NODES_JOB,
     NODES_RECLASS_KIND,
@@ -540,7 +542,56 @@ def test_the_live_base_rows_are_read_as_their_operation(
     ] == [3]
     # The owner of a row is its operation.
     assert worker._task_operation("summary", "merge") == "merge"
-    assert worker._task_operation("nodes", NODES_RECLASS_KIND) == "classify"
+    assert worker._task_operation(NODES_JOB, NODES_RECLASS_KIND) == "classify"
     assert worker._task_operation("judge", "dedup") == "judge"
+
+
+# --- the failure of the migration at the start --------------------------------
+
+
+def test_the_failed_migration_is_reported_and_the_start_continues(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """A failed migration: a distinguishable WARN, the start continues.
+
+    LSBN-S-21 (3.10.0, S-19d9): the failure is NOT fatal — the reader of the
+    queue covers both forms (the work is not lost). The journal record of the
+    failure must be distinguishable from the record of the success.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    _add_job(settings, "summary", "merge", 1)
+    worker = _worker(settings)
+
+    def _boom(_settings):
+        raise RuntimeError("the migration is broken")
+
+    monkeypatch.setattr(worker_mod, "migrate_slots", _boom)
+    # The job specs are empty — the loops do not start (the migration does).
+    monkeypatch.setattr(
+        worker_mod, "build_job_specs", lambda *args, **kwargs: ()
+    )
+    caplog.set_level(logging.WARNING, logger="app")
+
+    # The start survives the failure of the migration.
+    asyncio.run(worker.run())
+
+    failures = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        == worker_mod.SLOT_MIGRATION_FAILED_EVENT
+    ]
+    assert len(failures) == 1
+    assert failures[0].levelno == logging.WARNING
+    assert failures[0].error
+    # The success record is NOT written — the failure is distinguishable.
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == worker_mod.SLOT_MIGRATION_EVENT
+    ]
+    # The counter is not zeroed — the legacy row is still waiting for the
+    # migration (the work is not lost).
+    assert worker.slot_migration_pending() == 1
 
 

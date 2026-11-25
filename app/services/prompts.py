@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -426,26 +427,33 @@ BUILTIN_PROMPTS: dict[str, str] = {
 # Editable: only these names are written to files (the hardwired - never).
 EDITABLE_PROMPTS: tuple[str, ...] = (
     "summary_system",
-    "summary_merge_system",
-    # The merge of the `operation` mode (release 3.9.0, LSBN-S-12): the prompt
-    # of the `parts-by-delimiter` contract - the operator's own file, like the
-    # other editable prompts (the legacy `summary_merge_system` belongs to the
-    # legacy JSON contract and is not reused here).
+    # The merge of the `operation` mode (release 3.9.0, LSBN-S-12): the
+    # prompt of the `parts-by-delimiter` contract - the operator's own
+    # file, like the other editable prompts.
     "summary_merge_system_delimiter",
-    "summary_split_system",
-    # The split of the `operation` mode (release 3.9.0, LSBN-S-11): the prompt
-    # of the `parts-by-delimiter` contract - the operator's own file, like the
-    # other editable prompts (the legacy `summary_split_system` belongs to the
-    # legacy JSON contract and is not reused here).
+    # The split of the `operation` mode (release 3.9.0, LSBN-S-11): the
+    # prompt of the `parts-by-delimiter` contract - the operator's own
+    # file, like the other editable prompts.
     "summary_split_system_delimiter",
     "judge_system",
+)
+
+# The legacy JSON-contract prompts (LSBN-S-21, 3.10.0, S-19d9): they left
+# the registry of the editable prompts - the contract of the operations of
+# the parts is ONE (`parts-by-delimiter`). The file that may lie in the
+# prompts dir is not read and not deleted (the live base keeps it) - the
+# operator gets a WARN.
+LEGACY_JSON_PROMPTS: tuple[str, ...] = (
+    "summary_merge_system",
+    "summary_split_system",
 )
 
 _PROMPT_FILE_SUFFIX = ".txt"
 
 # Version of the current prompt canon (seed stamp). Bumped on every canon
 # change of the editable prompts; used for auto-migration of untouched
-# legacy seeds (lsbdef-0006). The current canon is 3.9.0 (LSBN-S-11: the
+# legacy seeds (lsbdef-0006). The current canon is 3.10.0 (LSBN-S-21, S-19d9: the legacy JSON-contract
+# prompts left the registry of the editable prompts; LSBN-S-11: the
 # editable `summary_split_system_delimiter` — the split prompt of the
 # `parts-by-delimiter` contract; the earlier canon is 3.4.1 (LSBN-F-22 M2: the
 # editable `summary_split_system` - splitting a long note into a list of
@@ -455,7 +463,7 @@ _PROMPT_FILE_SUFFIX = ".txt"
 # seeds goes through the current-canon comparison (_should_migrate) - the
 # in-text limit number now comes from settings, and a MAX_NOTE_CHARS change
 # rewrites the seed without a stamp bump (LSBN-T-26).
-SEED_VERSION = "3.9.0"
+SEED_VERSION = "3.10.0"
 
 # Name of the seed-stamp sidecar file in prompts_dir: version + SHA-256 of
 # the seeded content per editable prompt.
@@ -763,6 +771,18 @@ class PromptRegistry:
         assert directory is not None
         directory.mkdir(parents=True, exist_ok=True)
         meta = self._read_meta()
+        # LSBN-S-21 (3.10.0, S-19d9): the legacy JSON-contract prompts left
+        # the registry - the file that may lie in the prompts dir is NOT
+        # read and NOT deleted; the operator is told that its edit has no
+        # effect any more.
+        for legacy_name in LEGACY_JSON_PROMPTS:
+            legacy_path = self._file_path(legacy_name)
+            if legacy_path.exists():
+                logging.getLogger("app").warning(
+                    f"the prompt file {legacy_name}.txt is not used any more "
+                    "(the JSON contract is gone) - its edit has no effect",
+                    extra={"prompt": legacy_name},
+                )
         for name in EDITABLE_PROMPTS:
             path = self._file_path(name)
             if not path.exists():
@@ -784,6 +804,12 @@ class PromptRegistry:
             # Operator-edited / current file wins.
             self._texts[name] = content
             self._file_overrides.add(name)
+        # LSBN-S-21 (3.10.0, S-19d9): the names that left the registry are
+        # dropped from the stamp - the legacy JSON-contract prompts are not
+        # editable any more (the file on the live base stays untouched).
+        for stale in list(meta["files"]):
+            if stale not in EDITABLE_PROMPTS:
+                meta["files"].pop(stale, None)
         meta["seed_version"] = SEED_VERSION
         self._write_meta(meta)
 

@@ -363,6 +363,9 @@ class Settings(BaseSettings):
     judge_model_type: str = "generation"
     # No49 (arch §13.4): 900 = the back-off/slot pause ceiling; was 30.
     judge_timeout_sec: int = 900  # client read timeout of the judge call
+    # LSBN-S-21 (3.10.0, S-19d9): the knob of the legacy judge slot is
+    # alive again - it acts on the operation `judge` (the slot layer is
+    # gone). The canon 7.1 does not describe it yet (the gate).
     judge_no_output_limits: bool = False
     judge_context_tokens: int = 0  # declared judge model context (0 — unknown)
     rrf_k: int = 60

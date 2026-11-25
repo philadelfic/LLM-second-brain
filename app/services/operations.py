@@ -335,6 +335,31 @@ def operation_enabled(operation: str, settings: "Settings") -> bool:
     return bool(override) and spec.enabled
 
 
+def operation_think(operation: str, settings: "Settings") -> bool | None:
+    """The effective think flag of an operation (the inheritance chain).
+
+            LSBN-S-21 (3.10.0, S-19d9): the chain of the canon
+            (7.1:35,173; 4.2.8:74; 3.3.3-Сервисы:12) is restored: the think
+            flag of the operation `structure_judge` inherits `JUDGE_THINK` when
+            the operation does not set its own (`STRUCTURE_JUDGE_THINK`). The
+            middle layer acts ONLY when the operator set `JUDGE_THINK`
+            explicitly (the env of pydantic-settings lands in
+            `model_fields_set`): an unset `JUDGE_THINK` is not a value to
+            inherit - the answer is the client's default (None - "thinking
+            allowed"), as in 3.9.0 operation.
+
+            Every other operation: None - the think flag comes from its own env
+            (`resolve_operation`).
+    """
+    if operation == "structure_judge":
+        own = getattr(settings, "structure_judge_think", None)
+        if own is not None:
+            return own
+        if "judge_think" in settings.model_fields_set:
+            return bool(settings.judge_think)
+    return None
+
+
 def resolve_operation(
     operation: str, settings: "Settings"
 ) -> tuple[dict[str, object], dict[str, str]]:
@@ -404,7 +429,9 @@ def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object
         context_tokens=int(effective("context_tokens", 0) or 0),  # type: ignore[arg-type]
         reserve_tokens=settings.slot_prompt_reserve_tokens,
         defensive_cap=settings.slot_max_output_tokens,
-        think_enabled=effective("think", None) is not False,
+        think_enabled=(
+            effective("think", operation_think(operation, settings)) is not False
+        ),
     )
     return {
         "answer_budget": budgets.answer_budget,
