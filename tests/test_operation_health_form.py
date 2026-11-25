@@ -27,6 +27,7 @@ the health assembly calls no models anyway.
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
@@ -316,24 +317,82 @@ def test_the_health_form_is_the_operational_one(operation_client) -> None:
         assert "operations" not in entry
 
 
-def test_slot_migration_pending_counts_the_rows_with_the_old_values(
-    operation_client,
+def test_slot_migration_pending_is_one_before_the_migration_and_zero_after(
+    tmp_path,
+    monkeypatch,
+    caplog,
 ) -> None:
-    """The counter — the rows the migration of LSBN-S-14 would still move."""
-    settings = get_settings()
-    worker = operation_client.app.state.worker
+    """The counter of the pending migration: 1 before, 0 after (idempotent).
+
+    LSBN-S-21 (3.10.0, S-19d9): the check is deterministic — the worker is
+    NOT started (the start migration of the contour would race the insert of
+    the legacy row), the counter is read directly; the migration is called
+    explicitly, the second call moves nothing and writes no second journal
+    record.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings)
     # A row with the OLD value of the slot ('summary' — the merge task).
     with session(settings) as conn:
         conn.execute(
             "INSERT INTO worker_jobs (slot, kind, note_id, status) "
             "VALUES ('summary', 'merge', 1, 'pending')"
         )
-    # LSBN-S-21 (3.10.0, S-19d9): the migration runs at the start of the
-    # contour - the row may be moved by the startup migration right away, so
-    # the counter is checked after the explicit migration (0 in any case).
-    migrate_slots(settings)
-    assert operation_client.get("/health").json()["slot_migration_pending"] == 0
+    assert worker.slot_migration_pending() == 1
+
+    caplog.set_level(logging.INFO, logger="app")
+    counters = migrate_slots(settings)
+    assert counters["migrated"] == 1
     assert worker.slot_migration_pending() == 0
+    events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "slot_migrated"
+    ]
+    assert len(events) == 1
+
+    # The second call: nothing moves and no second journal record.
+    again = migrate_slots(settings)
+    assert again["migrated"] == 0
+    assert worker.slot_migration_pending() == 0
+    events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "slot_migrated"
+    ]
+    assert len(events) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_start_of_the_worker_migrates_the_legacy_rows(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """The real start of the worker (the migration is NOT mocked): 0 after.
+
+    The counter after the start is the criterion of the step — the start
+    migration of the contour moves the legacy rows on its own.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings)
+    with session(settings) as conn:
+        conn.execute(
+            "INSERT INTO worker_jobs (slot, kind, note_id, status) "
+            "VALUES ('summary', 'merge', 1, 'pending')"
+        )
+    assert worker.slot_migration_pending() == 1
+    # The job specs are empty — the loops do not start (the migration does).
+    monkeypatch.setattr(
+        "app.services.worker.build_job_specs", lambda *args, **kwargs: ()
+    )
+    await worker.run()
+    assert worker.slot_migration_pending() == 0
+    with session(settings) as conn:
+        slots = [
+            row["slot"]
+            for row in conn.execute("SELECT slot FROM worker_jobs").fetchall()
+        ]
+    assert slots == ["merge"]
 
 
 def test_the_counter_is_visible(operation_client) -> None:
