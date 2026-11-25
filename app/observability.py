@@ -12,12 +12,19 @@ Key decisions:
 - **uvicorn** — the same format: `uvicorn_log_config` replaces the branded
   colored logs with JSON (access/error/default) so the process stdout is
   fully parseable.
-- **Privacy (NFR-4)**: note content is NEVER logged — `log_tool_call` takes
-  aggregates only (the result count, the `note_chars` text length, ids,
-  flags); search queries get a `preview` cut to 80 characters (a query, not a
-  note). The uvicorn access log is a second channel: `AccessQueryTruncate`
-  cuts the query part of full_path to the same 80 characters so a full query
-  string never reaches the JSON log.
+- **Privacy (NFR-4)**: note content is NEVER logged in the main flow —
+  `log_tool_call` takes aggregates only (the result count, the `note_chars`
+  text length, ids, flags); search queries get a `preview` cut to 80
+  characters (a query, not a note). The uvicorn access log is a second
+  channel: `AccessQueryTruncate` cuts the query part of full_path to the same
+  80 characters so a full query string never reaches the JSON log.
+  **One exception**: the journal of the repair rounds (channel `app.rounds`,
+  spec 6.10) carries the full texts of the sources and the answers — that is
+  its purpose; the secrets are masked there (`mask_secrets`), the note content
+  is not. The channel is separate: it never reaches the main stream.
+- **Leaf**: this module imports nothing from `app` at import time — the
+  registry of the operations is read lazily (`OPERATION_API_KEY_FIELDS`), so
+  the leaf modules stand without import cycles.
 
 `latency_ms` — `perf_counter()` (monotonic clock, not wall time).
 """
@@ -30,8 +37,6 @@ import sys
 import time
 from collections.abc import Iterable
 from datetime import UTC, datetime
-
-from app.services.operations import OPERATION_REGISTRY
 
 # The application logger: app.* children and the root — one JSON stdout flow.
 APP_LOGGER = "app"
@@ -186,9 +191,30 @@ def _setup_rounds_channel(
 # leaked credential: the mask is the last line before the journal.
 # The list is built from the REGISTRY: a new operation is masked automatically
 # (a hand-written list would miss it — the key would reach the journal).
-OPERATION_API_KEY_FIELDS: tuple[str, ...] = tuple(
-    f"{name}_api_key" for name in OPERATION_REGISTRY
-)
+# The REGISTRY is read LAZILY: a module-level import of `app.services.*` would
+# stop this module from being a leaf and close an import cycle for the waves
+# 2-3 (§4.1 of the design: services -> repair -> round_journal -> observability).
+
+
+def _operation_api_key_fields() -> tuple[str, ...]:
+    """The `<OP>_API_KEY` fields of the operations — read from the registry now."""
+    from app.services.operations import OPERATION_REGISTRY
+
+    return tuple(f"{name}_api_key" for name in OPERATION_REGISTRY)
+
+
+def __getattr__(name: str) -> object:
+    """`OPERATION_API_KEY_FIELDS` on demand — the module stays a leaf.
+
+    The name is kept public and importable (`from app.observability import
+    OPERATION_API_KEY_FIELDS`): the first access builds the tuple from the
+    registry and caches it in the module globals.
+    """
+    if name == "OPERATION_API_KEY_FIELDS":
+        fields = _operation_api_key_fields()
+        globals()["OPERATION_API_KEY_FIELDS"] = fields
+        return fields
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def secret_values(settings: object) -> tuple[str, ...]:
@@ -196,7 +222,7 @@ def secret_values(settings: object) -> tuple[str, ...]:
     MCP token. The values are trimmed — the mask acts on the trimmed key.
     """
     raw = [
-        getattr(settings, field, None) or "" for field in OPERATION_API_KEY_FIELDS
+        getattr(settings, field, None) or "" for field in _operation_api_key_fields()
     ]
     raw.append(getattr(settings, "mcp_auth_token", None) or "")
     return tuple(str(value).strip() for value in raw if value and value.strip())
