@@ -12,8 +12,9 @@ What the records hold:
   sha256 and the full text of every source);
 - `repair_round` — a round: the request (the tokens, the sent budget, the
   deadline), the answer (the finish reason, the counters, the wall time, the
-  text) and the verdict (the violations or `ok`), the claim, the numbers of the
-  parts, the progress and the parts the claim did not name;
+  text) and the verdict (the violations, `ok` or `null` — no verdict), the
+  claim, the numbers of the parts, the progress and the parts the claim did not
+  name;
 - `repair_result` — the end of the job: the number of the rounds, the outcome,
   the reason of the stop, the last violation with its numbers, the watchdog, the
   sign of the save and the carrier of the quarantine.
@@ -34,12 +35,18 @@ import logging
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from app.observability import ROUNDS_LOGGER, mask_secrets
+from app.observability import _RESERVED_FIELDS, ROUNDS_LOGGER, mask_secrets
 
 #: The events of the journal (spec 6.10).
 JOB_EVENT = "repair_job"
 ROUND_EVENT = "repair_round"
 RESULT_EVENT = "repair_result"
+
+#: The names an `extra` key must not take: a `LogRecord` (or the JSON formatter)
+#: already owns them — `logger.info()` would crash with `KeyError: Attempt to
+#: overwrite 'message' in LogRecord`, and `ts`/`level`/`logger` would be
+#: silently dropped by the formatter.
+_RESERVED_IDS_KEYS = _RESERVED_FIELDS | frozenset({"event", "ts", "level", "logger"})
 
 
 def source_record(text: str) -> dict[str, Any]:
@@ -85,17 +92,22 @@ class RoundJournal:
     """The journal of the rounds of one job (spec 6.10).
 
     `secrets` — the secret values to mask (the API keys of the operations and
-    the MCP token; `observability.secret_values(settings)` builds them).
+    the MCP token; `observability.secret_values(settings)` builds them). The
+    argument is MANDATORY: a journal built without secrets masks nothing, and
+    AC-42.4 must not depend on the caller remembering the default.
     """
 
     def __init__(
         self,
-        secrets: Iterable[str] = (),
+        secrets: Iterable[str],
         *,
         logger: logging.Logger | None = None,
     ) -> None:
         self._secrets = tuple(str(value).strip() for value in secrets if value)
         self._logger = logger or logging.getLogger(ROUNDS_LOGGER)
+        # The channel of the rounds is SEPARATE: the records must not reach the
+        # root logger even when the journal is built without `setup_logging`.
+        self._logger.propagate = False
 
     # --- the records ---------------------------------------------------------
 
@@ -130,6 +142,12 @@ class RoundJournal:
             "sources": [source_record(text) for text in sources],
         }
         payload.update({key: value for key, value in ids.items() if value is not None})
+        reserved = _RESERVED_IDS_KEYS.intersection(ids)
+        if reserved:
+            raise ValueError(
+                "the journal ids must not take the reserved names of a LogRecord: "
+                + ", ".join(sorted(reserved))
+            )
         self._write(JOB_EVENT, payload)
 
     def round(
@@ -148,10 +166,10 @@ class RoundJournal:
     ) -> None:
         """The `repair_round` record: one round of the job.
 
-        `verdict` — `ok` or the list of the violations; `progress` — the
-        decision of the progress rule and its measures; `untouched_changed` —
-        the numbers of the parts the claim did not name and that changed
-        (the operations of the parts only).
+        `verdict` — `ok`, the list of the violations, or `None` (no verdict —
+        it is NOT `ok`); `progress` — the decision of the progress rule and its
+        measures; `untouched_changed` — the numbers of the parts the claim did
+        not name and that changed (the operations of the parts only).
         """
         payload: dict[str, Any] = {
             "job": job,
@@ -202,8 +220,14 @@ class RoundJournal:
     # --- the writing ---------------------------------------------------------
 
     def _write(self, event: str, payload: Mapping[str, Any]) -> None:
-        """One record of the channel: the event, the masked payload."""
+        """One record of the channel: the event, the masked payload.
+
+        A field that JSON cannot carry is REJECTED here: the formatter would
+        otherwise leave the whole record in stderr ("Logging error") and the
+        terminal record of the job (D-9) would be lost without a signal.
+        """
         masked = self._masked(payload)
+        _require_json_serializable(masked, path=event)
         self._logger.info(event, extra={"event": event, **masked})
 
     def _masked(self, value: Any) -> Any:
@@ -217,10 +241,36 @@ class RoundJournal:
         return value
 
 
+def _require_json_serializable(value: Any, *, path: str) -> None:
+    """Reject a field the JSON formatter cannot carry (a lost record is worse)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError(
+                    f"the journal field {path} has a non-string key {key!r}"
+                )
+            _require_json_serializable(item, path=f"{path}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _require_json_serializable(item, path=f"{path}[{index}]")
+        return
+    raise TypeError(
+        f"the journal field {path} is not JSON-serializable "
+        f"({type(value).__name__}): the record would be lost silently"
+    )
+
+
 def _verdict_payload(verdict: Any) -> Any:
-    """The verdict of a round: `ok` or the list of the violations."""
+    """The verdict of a round: `ok`, the list of the violations, or `None`.
+
+    `None` — the round gave NO verdict. It must not read as `ok`: a forgotten
+    verdict would look like a success.
+    """
     if verdict is None:
-        return "ok"
+        return None
     if isinstance(verdict, str):
         return verdict
     if isinstance(verdict, Mapping):

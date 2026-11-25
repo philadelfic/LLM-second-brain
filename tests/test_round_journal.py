@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 
 import pytest
 from fakes import HashEmbedder
@@ -136,6 +137,18 @@ def test_two_rounds_give_one_job_two_rounds_one_result(rounds_channel) -> None:
     assert [source["chars"] for source in job_record.sources] == [15, 15]
     assert all(len(source["sha256"]) == 64 for source in job_record.sources)
     assert job_record.sources[0]["text"] == "первый исходник"
+    # The rounds: the answer, the verdict, the claim, the numbers, the progress.
+    first_round = rounds_channel.records[1]
+    assert first_round.answer["answer_text"] == "черновик"
+    assert first_round.verdict == "ok"
+    assert first_round.request["prompt_tokens"] == 120
+    second_round = rounds_channel.records[2]
+    assert second_round.answer["answer_text"] == "черновик подлиннее"
+    assert second_round.claim == "сократи текст"
+    assert second_round.verdict[0]["kind"] == "too_long"
+    assert second_round.verdict[0]["got"] == 213
+    assert second_round.part_numbers == [1]
+    assert second_round.progress == {"progress": True}
     # The result: the numbers of the rounds, the reason of the stop, the carrier.
     result_record = rounds_channel.records[-1]
     assert result_record.rounds == 2
@@ -163,6 +176,74 @@ def test_the_operation_key_in_the_answer_is_masked(rounds_channel) -> None:
     assert record.answer["answer_text"] == "the answer with the key abcd*** inside"
 
 
+def test_the_source_text_is_masked(rounds_channel) -> None:
+    """The key inside `sources[*].text` is masked as well (AC-42.4)."""
+    journal = RoundJournal(secrets=(API_KEY,))
+    journal.job(
+        job="summarize:1",
+        slot="summarize",
+        sources=(f"the source with the key {API_KEY} inside",),
+    )
+    record = rounds_channel.records[0]
+    assert record.sources[0]["text"] == "the source with the key abcd*** inside"
+    assert API_KEY not in json.dumps(record.sources)
+
+
+def test_the_journal_requires_secrets(rounds_channel, monkeypatch) -> None:
+    """No secrets — no journal: the standard assembly masks the key (M-1)."""
+    with pytest.raises(TypeError):
+        RoundJournal()  # type: ignore[call-arg]
+    monkeypatch.setenv("MERGE_API_KEY", API_KEY)
+    get_settings.cache_clear()
+    journal = RoundJournal(secrets=secret_values(get_settings()))
+    journal.round(
+        job="merge:1",
+        slot="merge",
+        number=1,
+        answer={"answer_text": f"the key {API_KEY}"},
+    )
+    assert rounds_channel.records[0].answer["answer_text"] == "the key abcd***"
+
+
+def test_the_journal_does_not_feed_the_root_without_setup(rounds_channel) -> None:
+    """Built without `setup_logging`, the journal still does not reach the root."""
+    root_capture = Capture()
+    root = logging.getLogger()
+    root.addHandler(root_capture)
+    try:
+        journal = RoundJournal(secrets=(API_KEY,))
+        journal.job(job="summarize:1", slot="summarize", sources=("исходник",))
+    finally:
+        root.removeHandler(root_capture)
+    assert _events(rounds_channel) == ["repair_job"]
+    assert root_capture.records == []
+
+
+def test_an_unserializable_field_is_rejected(rounds_channel) -> None:
+    """A field JSON cannot carry is rejected, not silently lost (M-2)."""
+    journal = RoundJournal(secrets=(API_KEY,))
+    with pytest.raises(TypeError, match="not JSON-serializable"):
+        journal.round(job="merge:2", slot="merge", number=1, progress=object())
+    assert rounds_channel.records == []
+
+
+def test_a_reserved_id_name_is_rejected(rounds_channel) -> None:
+    """An id that clashes with a LogRecord name is rejected (M-3)."""
+    journal = RoundJournal(secrets=(API_KEY,))
+    with pytest.raises(ValueError, match="reserved"):
+        journal.job(job="summarize:1", slot="summarize", message="clash")
+    with pytest.raises(ValueError, match="reserved"):
+        journal.job(job="summarize:1", slot="summarize", level="clash")
+    assert rounds_channel.records == []
+
+
+def test_a_round_without_a_verdict_is_not_ok(rounds_channel) -> None:
+    """A forgotten verdict must not read as `ok` (M-3)."""
+    journal = RoundJournal(secrets=(API_KEY,))
+    journal.round(job="summarize:1", slot="summarize", number=1)
+    assert rounds_channel.records[0].verdict is None
+
+
 def test_the_channel_does_not_feed_the_main_stream(rounds_channel) -> None:
     """In the main stream (the root logger) there are no records of the channel."""
     setup_logging("INFO")
@@ -181,22 +262,64 @@ def test_the_channel_does_not_feed_the_main_stream(rounds_channel) -> None:
 
 
 def test_with_a_log_file_the_channel_writes_next_to_it(rounds_channel, tmp_path) -> None:
-    """With `LOG_FILE` the channel writes into a rotating file next to it."""
-    log_file = tmp_path / "app.log"
-    setup_logging("INFO", log_file=str(log_file))
-    rounds_file = tmp_path / "app.rounds.log"
-    assert rounds_file.parent == log_file.parent
+    """With `LOG_FILE` the channel writes into a rotating file next to it.
 
-    journal = RoundJournal(secrets=(API_KEY,))
-    journal.job(job="summarize:1", slot="summarize", sources=("исходник",))
+    The handlers of the root and the "already configured" flags are restored:
+    the logger of the process is global, and a handler left behind would rob
+    the later tests of their own `setup_logging(log_file=...)` (M-5).
+    """
+    root = logging.getLogger()
+    saved_handlers = list(root.handlers)
+    saved_level = root.level
+    saved_flags = {
+        flag: getattr(root, flag, None)
+        for flag in ("_second_brain_json_handler", "_second_brain_file_handler")
+    }
+    try:
+        # A known start: no handler of an earlier test, no "already configured".
+        root.handlers.clear()
+        for flag in saved_flags:
+            if hasattr(root, flag):
+                delattr(root, flag)
+        log_file = tmp_path / "app.log"
+        setup_logging("INFO", log_file=str(log_file), max_bytes=1024, backups=2)
+        rounds_file = tmp_path / "app.rounds.log"
+        assert rounds_file.parent == log_file.parent
+        # The rotation parameters of the channel are the ones passed in (N-3).
+        rounds_logger = logging.getLogger(ROUNDS_LOGGER)
+        rotation = next(
+            handler
+            for handler in rounds_logger.handlers
+            if isinstance(handler, RotatingFileHandler)
+        )
+        assert rotation.maxBytes == 1024
+        assert rotation.backupCount == 2
 
-    lines = rounds_file.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1
-    record = json.loads(lines[0])
-    assert record["event"] == "repair_job"
-    assert record["logger"] == ROUNDS_LOGGER
-    # The main file does not carry the records of the channel.
-    assert "repair_job" not in log_file.read_text(encoding="utf-8")
+        journal = RoundJournal(secrets=(API_KEY,))
+        journal.job(job="summarize:1", slot="summarize", sources=("исходник",))
+
+        lines = rounds_file.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 1
+        record = json.loads(lines[0])
+        assert record["event"] == "repair_job"
+        assert record["logger"] == ROUNDS_LOGGER
+        # The main file does not carry the records of the channel.
+        assert "repair_job" not in log_file.read_text(encoding="utf-8")
+    finally:
+        for handler in list(root.handlers):
+            if handler not in saved_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        for handler in saved_handlers:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+        root.setLevel(saved_level)
+        for flag, value in saved_flags.items():
+            if value is None:
+                if hasattr(root, flag):
+                    delattr(root, flag)
+            else:
+                setattr(root, flag, value)
 
 
 def test_the_mask_of_the_worker_cuts_the_fragment(monkeypatch) -> None:
@@ -213,6 +336,20 @@ def test_the_mask_of_the_worker_cuts_the_fragment(monkeypatch) -> None:
     assert len(masked) <= 160
     # The mask of the journal does not cut: the whole text is there.
     assert len(mask_secrets(detail, secret_values(settings))) > 160
+
+
+def test_the_mask_of_the_worker_precedes_the_cut(monkeypatch) -> None:
+    """The key is masked BEFORE the cut: a key crossing position 160 (M-7)."""
+    monkeypatch.setenv("MERGE_API_KEY", API_KEY)
+    get_settings.cache_clear()
+    settings = get_settings()
+    worker = BackgroundWorker(settings, HashEmbedder(8))
+    detail = "x" * 150 + API_KEY + "tail"
+    masked = worker._mask_detail(detail)
+    assert masked is not None
+    assert API_KEY not in masked
+    assert "abcd***" in masked
+    assert len(masked) <= 160
 
 
 def test_the_mask_covers_the_keys_of_every_operation(monkeypatch) -> None:
