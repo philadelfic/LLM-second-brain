@@ -37,11 +37,12 @@ SLOT_PAUSE_AFTER = 2  # the slot pause comes earlier than the attention (the att
 #: (it is a part of the answer, not a failure). A broken answer breaks the CALL of the client: an empty
 #: content. The failure modes:
 #:   prose — an empty answer without reasoning (the model answered into the void);
-#:   empty-reasoning — an empty answer, the budget is eaten by the reasoning;
-#:   cut — an empty answer, cut by the output limit.
+#:   empty-reasoning — an empty answer with reasoning and `stop` (spec 6.7, P-13:
+#:                   this is `empty` / `empty_with_thinking`, not an eaten budget);
+#:   cut — an empty answer cut by the output limit.
 EXPECTED_OUTCOME = {
     "prose": "empty",  # the content is empty, there is no answer
-    "empty-reasoning": "truncated",  # the content is empty, the reasoning ate the budget
+    "empty-reasoning": "empty",  # stop + empty content: empty_with_thinking
     "cut": "truncated",  # the answer is cut by the output limit
 }
 

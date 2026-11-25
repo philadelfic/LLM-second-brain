@@ -18,6 +18,7 @@ import pytest
 from app.config import get_settings
 from app.services.llm_client import CONNECT_TIMEOUT_SEC_OLLAMA
 from app.services.prompts import SPLIT_PARTS_DELIMITER, PromptRegistry
+from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
     MERGE_COVERAGE_MIN,
     MergeIncompleteError,
@@ -384,19 +385,19 @@ def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
         assert service.last_attempt_ok is False
 
 
-def test_empty_content_with_thinking_is_truncated(monkeypatch) -> None:
-    """LSBN-T-33: content пуст, а thinking был — «бюджет съеден рассуждением»:
-    исход TRUNCATED (внимание человеку), не EMPTY; клиент уже сделал свой
-    авто-ретрай (здесь контекст неизвестен — ретрая нет)."""
+def test_empty_content_with_thinking_is_empty(monkeypatch) -> None:
+    """Release 3.10.0 (P-13, spec 6.7): content пуст при `stop` и thinking —
+    это `empty` (нарушение `empty_with_thinking`, ремонт в треде волны 3),
+    а не «съеденный бюджет»: исход EMPTY."""
     from app.services.slot_outcome import SlotOutcome
 
     settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body(""))]
     )
-    with pytest.raises(SummaryError, match="съеден рассуждением") as exc_info:
+    with pytest.raises(SummaryError, match="пустой content") as exc_info:
         service.summarize(NOTE)
-    assert exc_info.value.outcome is SlotOutcome.TRUNCATED
+    assert exc_info.value.outcome is SlotOutcome.EMPTY
     assert service.last_attempt_ok is False
 
 
@@ -650,3 +651,34 @@ def test_merge_coverage_fraction() -> None:
     assert merge_coverage(TEXT_A + "\n" + TEXT_B, [MERGED]) == 1.0
     assert merge_coverage(TEXT_A + "\n" + TEXT_B, ["Купил молоко."]) < MERGE_COVERAGE_MIN
     assert merge_coverage("ок да", ["что-то совсем другое"]) == 1.0  # нет значимых токенов
+
+
+# --- C-1: the empty runaway stays a refusal (invariant I-13) -------------------
+
+
+@pytest.mark.parametrize("thinking", [None, "долго рассуждал о заметке"])
+def test_empty_runaway_is_a_summary_error(monkeypatch, thinking) -> None:
+    """C-1: `length` + empty content in `unlimited` is a SummaryError.
+
+    Without the fix the service returned `text=''` with `stop_reason='runaway'`
+    and the worker saved an empty summary with the status `ok` (the review's
+    reproduction). The exception keeps the base contract for the not-yet
+    migrated callers: the note stays `pending`, no `UPDATE notes` is issued.
+    """
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="unlimited")
+    body = {
+        "model": "lfm2.5:latest",
+        "message": {"role": "assistant", "content": ""},
+        "done": True,
+        "done_reason": "length",
+    }
+    if thinking is not None:
+        body["message"]["thinking"] = thinking
+    service, _ = make_service(settings, [httpx.Response(200, json=body)])
+    with pytest.raises(SummaryError) as excinfo:
+        service.summarize(NOTE)
+    assert excinfo.value.outcome == SlotOutcome.TRUNCATED
+    assert excinfo.value.meta is not None
+    assert excinfo.value.meta.stop_reason == "runaway"
+    assert service.last_attempt_ok is False
+    service.close()
