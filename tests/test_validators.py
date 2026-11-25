@@ -6,6 +6,10 @@ measurable limit crossed, garbage, an empty answer.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from app.services import validators as validators_module
 from app.services.validators import ValidationContext, validate, validate_answer
 
@@ -190,6 +194,7 @@ def test_structure_judge_bad_marker():
 
 # --- P-09: classify and describe -------------------------------------------------
 
+
 _CLASSIFY_PATHS = frozenset({"work/projects", "work/archive"})
 
 
@@ -286,6 +291,7 @@ def test_describe_empty():
 
 
 # --- P-10b: merge and split -------------------------------------------------------
+
 
 _DELIM = "=== PART ==="
 
@@ -387,3 +393,385 @@ def test_parts_i8_no_violations_value_is_parsed_parts():
     assert merge_verdict.violations == ()
     assert merge_verdict.value[0].startswith("заметка о версии")
     assert validate_answer(answer, _parts_ctx("split", (src,))).violations == ()
+
+
+# --- P-11: the T-42 fixtures (tests/fixtures/e2) ---------------------------------
+
+
+_FIXTURES_DIR = Path(__file__).parent / "fixtures" / "e2"
+
+
+def _fixture(name: str) -> str:
+    return (_FIXTURES_DIR / name).read_text(encoding="utf-8")
+
+
+def test_fixture_summarize_valid_passes():
+    answer = _fixture("summarize_valid.txt")
+    verdict = validate_answer(answer, _summarize_ctx())
+    assert verdict.violations == ()
+    assert verdict.value == answer.strip()
+
+
+def test_fixture_summarize_long_carries_card_numbers():
+    ctx = _summarize_ctx()
+    violations = validate(_fixture("summarize_long.txt"), ctx)
+    assert violations[0].kind == "too_long"
+    assert violations[0].need == 150
+    assert violations[0].got == 213
+    claim = validators_module.format_claim("summarize", violations[0], ctx)
+    assert claim == validators_module.format_claim("summarize", violations[0], ctx)
+    for number in ("213", "150", "63"):
+        assert number in claim
+
+
+def test_fixture_summarize_english_is_wrong_language():
+    violations = validate(_fixture("summarize_english.txt"), _summarize_ctx())
+    assert violations[0].kind == "wrong_language"
+    assert violations[0].need == 0.5
+    assert isinstance(violations[0].got, float)
+    assert violations[0].got <= 0.5
+
+
+def test_fixture_summarize_empty():
+    violations = validate(_fixture("summarize_empty.txt"), _summarize_ctx())
+    assert [v.kind for v in violations] == ["empty"]
+    assert 0 < len(violations[0].detail) <= 160
+
+
+def test_fixture_title_junk_markdown_is_format():
+    answer = _fixture("title_junk_markdown.txt")
+    ctx = _title_ctx()
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "format"
+    assert violations[0].need == 0
+    assert violations[0].got >= 2
+    assert violations[0].detail == "markdown"
+    claim = validators_module.format_claim("title", violations[0], ctx)
+    assert claim == validators_module.format_claim("title", violations[0], ctx)
+    assert "markdown" in claim
+
+
+def _parts_of(answer: str) -> list[str]:
+    return [segment.strip() for segment in answer.split(_DELIM) if segment.strip()]
+
+
+def _valid_parts_sources() -> tuple[str, ...]:
+    return tuple(_parts_of(_fixture("parts_valid.txt")))
+
+
+def test_fixture_parts_valid_passes_for_merge_and_split():
+    answer = _fixture("parts_valid.txt")
+    sources = _valid_parts_sources()
+    assert len(sources) == 2
+    merge_verdict = validate_answer(answer, _parts_ctx("merge", sources))
+    assert merge_verdict.violations == ()
+    assert merge_verdict.value == list(sources)
+    split_verdict = validate_answer(answer, _parts_ctx("split", sources))
+    assert split_verdict.violations == ()
+    assert split_verdict.value == list(sources)
+
+
+def test_fixture_parts_broken_is_no_parts():
+    answer = _fixture("parts_broken.txt")
+    for operation in ("merge", "split"):
+        ctx = _parts_ctx(operation, ("текст",))
+        violations = validate(answer, ctx)
+        assert [v.kind for v in violations] == ["no_parts"]
+        assert violations[0].need == 1
+        assert violations[0].got == 0
+        assert 0 < len(violations[0].detail) <= 160
+        claim = validators_module.format_claim(operation, violations[0], ctx)
+        assert claim == validators_module.format_claim(operation, violations[0], ctx)
+        assert _DELIM in claim
+
+
+def test_fixture_parts_part_over_limit_numbers():
+    answer = _fixture("parts_part_over_limit.txt")
+    ctx = _parts_ctx("merge", ("исходник один", "исходник два"))
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "part_too_long"
+    assert violations[0].parts == (2,)
+    assert violations[0].part == 2
+    assert violations[0].need == 2000
+    assert violations[0].got == 500
+    assert violations[0].detail == "2=2500"
+    claim = validators_module.format_claim("merge", violations[0], ctx)
+    for number in ("2", "2500", "2000"):
+        assert number in claim
+
+
+def test_fixture_classify_without_confidence_is_bad_schema():
+    answer = _fixture("classify_no_confidence.json")
+    ctx = _classify_ctx()
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "bad_schema"
+    assert violations[0].detail == "confidence"
+    claim = validators_module.format_claim("classify", violations[0], ctx)
+    assert claim == validators_module.format_claim("classify", violations[0], ctx)
+    assert "confidence" in claim
+
+
+def test_fixture_structure_judge_marker_not_in_set():
+    answer = _fixture("structure_judge_bad_marker.txt")
+    ctx = _marker_ctx("structure_judge")
+    violations = validate(answer, ctx)
+    assert violations[0].kind == "bad_marker"
+    assert 0 < len(violations[0].detail) <= 160
+    claim = validators_module.format_claim("structure_judge", violations[0], ctx)
+    assert claim == validators_module.format_claim("structure_judge", violations[0], ctx)
+    assert "Маркер не из набора" in claim
+
+
+def test_marker_operations_empty_answers():
+    for operation in ("judge", "structure_judge"):
+        violations = validate("", _marker_ctx(operation))
+        assert [v.kind for v in violations] == ["empty"]
+        assert 0 < len(violations[0].detail) <= 160
+
+
+def test_split_empty_answer_is_no_parts():
+    violations = validate("", _parts_ctx("split", ("текст",)))
+    assert [v.kind for v in violations] == ["no_parts"]
+    assert violations[0].need == 1
+    assert violations[0].got == 0
+
+
+def test_i8_parsed_value_matches_expected_for_every_operation():
+    answer = _fixture("summarize_valid.txt")
+    verdict = validate_answer(answer, _summarize_ctx())
+    assert verdict.violations == ()
+    assert verdict.value == answer.strip()
+
+    verdict = validate_answer("Планировщик бэкапов", _title_ctx())
+    assert verdict.violations == ()
+    assert verdict.value == "Планировщик бэкапов"
+
+    assert validate_answer("NOT DUPLICATE", _marker_ctx("judge")).value is False
+    assert validate_answer("DUPLICATE", _marker_ctx("judge")).value is True
+
+    verdict = validate_answer("MERGE work/projects", _marker_ctx("structure_judge"))
+    assert verdict.violations == ()
+    assert verdict.value == ("merge", "work/projects")
+
+    verdict = validate_answer(
+        '{"hint_path": "work/projects", "confidence": 0.8}', _classify_ctx()
+    )
+    assert verdict.violations == ()
+    assert verdict.value == {"hint_path": "work/projects", "confidence": 0.8}
+
+    answer = "Здесь живут заметки о бэкапах."
+    verdict = validate_answer(answer, _describe_ctx())
+    assert verdict.violations == ()
+    assert verdict.value == answer
+
+    answer = _fixture("parts_valid.txt")
+    sources = _valid_parts_sources()
+    assert validate_answer(answer, _parts_ctx("merge", sources)).value == list(sources)
+    assert validate_answer(answer, _parts_ctx("split", sources)).value == list(sources)
+
+
+# --- the violation-kind matrix: numbers or a detail up to 160 (FR-39.3) ----------
+
+
+_MEASURABLE_KINDS = frozenset(
+    {
+        "too_long",
+        "too_many_words",
+        "too_many_sentences",
+        "too_many_parts",
+        "part_too_long",
+        "short_part",
+        "low_coverage",
+        "wrong_language",
+        "bad_confidence",
+    }
+)
+
+
+def _sweep_cases():
+    low_facts_source = ("заметка о версии 12345 и порту 8080 " * 10).strip()
+    low_facts_part1 = (
+        "первая часть пересказа основного смысла заметки без чисел и без "
+        "технических подробностей, только общий текст содержания."
+    )
+    low_facts_part2 = (
+        "вторая часть пересказа продолжает общий смысл исходного текста, "
+        "конкретные значения и адреса здесь не упоминаются вовсе."
+    )
+    low_facts_answer = low_facts_part1 + "\n" + _DELIM + "\n" + low_facts_part2
+    merge_low_source = (
+        "планировщик бэкапов хранит версии 12345 и 67890 в журнале архива"
+    )
+    merge_low_part = "совершенно иной пересказ без совпадений по смыслу " * 6
+    too_many_source = ("слово " * 500).strip()
+    too_many_part = "общий текст части без деталей " * 15
+    short_source = (
+        "заметка о настройке резервного копирования и хранении снимков " * 5
+    ).strip()
+    short_long_part = "полная часть заметки о настройке резервного копирования " * 6
+    return [
+        (
+            "summarize-too_long",
+            "too_long",
+            _fixture("summarize_long.txt"),
+            _summarize_ctx(),
+        ),
+        (
+            "summarize-wrong_language",
+            "wrong_language",
+            _fixture("summarize_english.txt"),
+            _summarize_ctx(),
+        ),
+        (
+            "summarize-empty",
+            "empty",
+            _fixture("summarize_empty.txt"),
+            _summarize_ctx(),
+        ),
+        (
+            "title-too_many_words",
+            "too_many_words",
+            "один два три четыре пять шесть",
+            _title_ctx(),
+        ),
+        (
+            "title-format",
+            "format",
+            _fixture("title_junk_markdown.txt"),
+            _title_ctx(),
+        ),
+        ("title-empty", "empty", "", _title_ctx()),
+        (
+            "judge-bad_marker",
+            "bad_marker",
+            "DUPLICATE DUPLICATE",
+            _marker_ctx("judge"),
+        ),
+        (
+            "judge-format",
+            "format",
+            "DUPLICATE because the details match",
+            _marker_ctx("judge"),
+        ),
+        ("judge-empty", "empty", "", _marker_ctx("judge")),
+        (
+            "structure_judge-bad_marker",
+            "bad_marker",
+            _fixture("structure_judge_bad_marker.txt"),
+            _marker_ctx("structure_judge"),
+        ),
+        (
+            "structure_judge-missing_path",
+            "missing_path",
+            "MERGE",
+            _marker_ctx("structure_judge"),
+        ),
+        (
+            "structure_judge-format",
+            "format",
+            "CREATE MERGE x",
+            _marker_ctx("structure_judge"),
+        ),
+        (
+            "structure_judge-empty",
+            "empty",
+            "",
+            _marker_ctx("structure_judge"),
+        ),
+        (
+            "classify-bad_schema",
+            "bad_schema",
+            _fixture("classify_no_confidence.json"),
+            _classify_ctx(),
+        ),
+        (
+            "classify-bad_confidence",
+            "bad_confidence",
+            '{"hint_path": null, "confidence": 1.5}',
+            _classify_ctx(),
+        ),
+        (
+            "classify-bad_path",
+            "bad_path",
+            '{"hint_path": "unknown/path", "confidence": 0.5}',
+            _classify_ctx(),
+        ),
+        (
+            "classify-not_json",
+            "not_json",
+            "definitely not a json answer",
+            _classify_ctx(),
+        ),
+        ("classify-empty", "empty", "**", _classify_ctx()),
+        (
+            "describe-too_many_sentences",
+            "too_many_sentences",
+            "Первое предложение. Второе предложение. Третье предложение.",
+            _describe_ctx(),
+        ),
+        (
+            "describe-format",
+            "format",
+            "- первый пункт\n- второй пункт",
+            _describe_ctx(),
+        ),
+        ("describe-empty", "empty", "", _describe_ctx()),
+        (
+            "merge-no_parts",
+            "no_parts",
+            _fixture("parts_broken.txt"),
+            _parts_ctx("merge", ("текст",)),
+        ),
+        (
+            "merge-part_too_long",
+            "part_too_long",
+            _fixture("parts_part_over_limit.txt"),
+            _parts_ctx("merge", ("исходник один", "исходник два")),
+        ),
+        (
+            "merge-low_coverage",
+            "low_coverage",
+            merge_low_part,
+            _parts_ctx("merge", (merge_low_source,)),
+        ),
+        (
+            "split-no_parts",
+            "no_parts",
+            _fixture("parts_broken.txt"),
+            _parts_ctx("split", ("текст",)),
+        ),
+        (
+            "split-too_many_parts",
+            "too_many_parts",
+            ("\n" + _DELIM + "\n").join([too_many_part] * 6),
+            _parts_ctx("split", (too_many_source,), max_note_chars=1000),
+        ),
+        (
+            "split-short_part",
+            "short_part",
+            short_long_part.rstrip() + "\n" + _DELIM + "\n" + "мусор",
+            _parts_ctx("split", (short_source,)),
+        ),
+        (
+            "split-low_coverage",
+            "low_coverage",
+            low_facts_answer,
+            _parts_ctx("split", (low_facts_source,)),
+        ),
+    ]
+
+
+_SWEEP_IDS = [case[0] for case in _sweep_cases()]
+
+
+@pytest.mark.parametrize(("case", "kind", "answer", "ctx"), _sweep_cases(), ids=_SWEEP_IDS)
+def test_violation_kind_matrix(case, kind, answer, ctx):
+    violations = validate(answer, ctx)
+    assert violations, case
+    assert violations[0].kind == kind, case
+    for violation in violations:
+        if violation.kind in _MEASURABLE_KINDS:
+            assert isinstance(violation.need, (int, float)), case
+            assert isinstance(violation.got, (int, float)), case
+        else:
+            assert 0 < len(violation.detail) <= 160, case
