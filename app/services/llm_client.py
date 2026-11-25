@@ -1550,10 +1550,7 @@ class LLMClient:
             options["num_ctx"] = int(window)
         payload: dict[str, Any] = {
             "model": self.spec.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_text},
-            ],
+            "messages": messages,
             "stream": False,
             "options": options,
         }

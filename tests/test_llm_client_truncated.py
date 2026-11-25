@@ -94,3 +94,26 @@ def test_openai_length_same_rule() -> None:
         make_client(make_spec("openai"), body).chat_result("sys", "user")
     assert excinfo.value.truncated is True
     assert excinfo.value.empty is False
+
+
+def test_truncated_with_the_limit_carries_budget_stop_reason() -> None:
+    """Release 3.10.0 (P-13, spec 6.7): `length` with a sent limit and an empty
+    content - after the auto-retry is exhausted the metadata says why."""
+    body = ollama_body(done_reason="length")
+    body["message"]["content"] = ""
+    with pytest.raises(LLMError) as excinfo:
+        make_client(make_spec(), body).chat_result("sys", "user", num_predict=10)
+    assert excinfo.value.meta is not None
+    assert excinfo.value.meta.stop_reason == "budget_eaten_by_reasoning"
+
+
+def test_length_without_the_limit_is_a_runaway() -> None:
+    """Release 3.10.0 (P-13, spec 6.7): `length` without a sent limit is a
+    runaway - the result carries the sign, the cycle does not check it."""
+    body = ollama_body(done_reason="length", message={"role": "assistant", "content": "обрыв"})
+    result = make_client(make_spec(no_output_limits=True), body).chat_result(
+        "sys", "user"
+    )
+    assert result.content == "обрыв"
+    assert result.meta.stop_reason == "runaway"
+    assert result.meta.watchdog == "length_unlimited"
