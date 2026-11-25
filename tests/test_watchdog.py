@@ -48,6 +48,16 @@ def test_base_20_gives_the_soft_deadline_60() -> None:
     assert kind == "soft"
 
 
+def test_explicit_base_makes_the_snapshot_active() -> None:
+    """M-5: an explicit `<OP>_WATCHDOG_SEC` activates the soft wall - and the
+    snapshot says so even with no successful samples yet."""
+    watchdog_deadline("summarize", 90.0, 20)
+    entry = watchdog_snapshot()["summarize"]
+    assert entry["samples"] == 0
+    assert entry["base_sec"] == 20.0
+    assert entry["active"] is True
+
+
 def test_soft_is_inactive_below_three_successful_calls() -> None:
     deadline, kind = watchdog_deadline("summarize", 90.0, None)
     assert deadline == 90.0
@@ -83,7 +93,12 @@ def test_soft_deadline_from_the_median_of_successful_calls() -> None:
 
 
 def test_soft_deadline_fires_as_runaway() -> None:
+    reads: list[float] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        # I-3(a): the deadline is checked on the request itself (I-4 of 4.9):
+        # removing the per-request timeout from `_request_json` must fail here.
+        reads.append(request.extensions["timeout"]["read"])
         raise httpx.ReadTimeout("висящий провайдер", request=request)
 
     # The operator's base is 20 s -> the request's read timeout is 60 s.
@@ -93,6 +108,7 @@ def test_soft_deadline_fires_as_runaway() -> None:
     )
     with pytest.raises(LLMError) as exc_info:
         client.chat_result("sys", "user")
+    assert reads == [60.0]  # base 20 s x 3, below the hard 90 s
     assert exc_info.value.timeout is True
     assert exc_info.value.meta is not None
     assert exc_info.value.meta.stop_reason == "runaway"
@@ -100,12 +116,16 @@ def test_soft_deadline_fires_as_runaway() -> None:
 
 
 def test_hard_deadline_fires_as_timeout() -> None:
+    reads: list[float] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        reads.append(request.extensions["timeout"]["read"])
         raise httpx.ReadTimeout("висящий провайдер", request=request)
 
     client = LLMClient(make_spec(), transport=httpx.MockTransport(handler))
     with pytest.raises(LLMError) as exc_info:
         client.chat_result("sys", "user")
+    assert reads == [90.0]  # no base sample -> the hard deadline itself
     assert exc_info.value.meta is not None
     assert exc_info.value.meta.stop_reason == "timeout"
     assert exc_info.value.meta.watchdog is None
@@ -171,6 +191,10 @@ def test_runaway_does_not_land_in_repair_quarantine() -> None:
     )
     assert outcome.stop_reason == "runaway"
     snapshot = repair_stats.snapshot()
-    assert snapshot["quarantine"] == 0
-    assert snapshot["watchdog"]["watchdog"] == 1
+    counters = snapshot["counters"]
+    # One outcome - one counter (I-9): the soft-wall runaway is NOT a repair
+    # quarantine (spec 6.9); the event is counted once, by its sign.
+    assert counters["repair_quarantine"] == 0
+    assert counters["runaway"] == 1
+    assert snapshot["watchdog"] == {"soft_wall": 1}
     assert snapshot["stop_reasons"]["runaway"] == 1

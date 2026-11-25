@@ -135,6 +135,9 @@ WATCHDOG_SOFT_WALL = "soft_wall"
 WATCHDOG_LENGTH_UNLIMITED = "length_unlimited"
 
 _WATCHDOG_SAMPLES: dict[str, deque[float]] = {}
+#: The explicit `<OP>_WATCHDOG_SEC` bases seen (M-5): with one the soft wall IS
+#: active even before three successful calls, and the snapshot must say so.
+_WATCHDOG_BASES: dict[str, float] = {}
 _WATCHDOG_LOCK = threading.Lock()
 
 
@@ -170,10 +173,14 @@ def watchdog_deadline(
     not below the hard one, the hard one acts (the kind is None - `timeout`).
     """
     hard = float(hard_sec)
-    base = float(base_sec) if base_sec and base_sec > 0 else _watchdog_median(operation)
-    if base is None:
-        samples = _watchdog_sample_count(operation)
-        if samples < WATCHDOG_MIN_SAMPLES:
+    if base_sec and base_sec > 0:
+        base = float(base_sec)
+        with _WATCHDOG_LOCK:
+            _WATCHDOG_BASES[operation] = base
+    else:
+        # N-2: the sample count IS the activity guard (the median itself is
+        # returned from one sample too); the second read was unreachable.
+        if _watchdog_sample_count(operation) < WATCHDOG_MIN_SAMPLES:
             return hard, None
         base = _watchdog_median(operation)
     if base is None or base <= 0:
@@ -190,17 +197,24 @@ def _watchdog_sample_count(operation: str) -> int:
 
 
 def watchdog_snapshot() -> dict[str, dict[str, object]]:
-    """The snapshot for `/health` (design 4.7): the window of every operation."""
+    """The snapshot for `/health` (design 4.7): the window of every operation.
+
+    M-5: `active` is true also when the operator set an explicit
+    `<OP>_WATCHDOG_SEC` - the soft wall works before three successful calls,
+    and the snapshot must not say otherwise.
+    """
     snapshot: dict[str, dict[str, object]] = {}
     with _WATCHDOG_LOCK:
-        for operation, samples in sorted(_WATCHDOG_SAMPLES.items()):
-            values = list(samples)
+        for operation in sorted(set(_WATCHDOG_SAMPLES) | set(_WATCHDOG_BASES)):
+            values = list(_WATCHDOG_SAMPLES.get(operation) or ())
+            base = _WATCHDOG_BASES.get(operation)
             snapshot[operation] = {
                 "samples": len(values),
                 "median_sec": (
                     round(float(statistics.median(values)), 3) if values else None
                 ),
-                "active": len(values) >= WATCHDOG_MIN_SAMPLES,
+                "base_sec": base,
+                "active": base is not None or len(values) >= WATCHDOG_MIN_SAMPLES,
             }
     return snapshot
 
@@ -209,6 +223,7 @@ def reset_watchdog() -> None:
     """Forget the windows of the soft watchdog (a restart, the tests)."""
     with _WATCHDOG_LOCK:
         _WATCHDOG_SAMPLES.clear()
+        _WATCHDOG_BASES.clear()
 
 # Timeouts (s): connect per provider; read - per operation from Settings
 # (`<OP>_TIMEOUT_SEC`; the code default of an operation -
@@ -1009,13 +1024,25 @@ class LLMClient:
         if truncated and num_predict_sent is None:
             # Spec 6.7: `length` without a sent limit - a runaway. The answer is
             # NOT checked and not saved (OQ-11); the sign is `length_unlimited`.
-            return ChatResult(
-                content=_raw_content(data, self.spec.provider),
-                meta=replace(
-                    meta,
-                    stop_reason="runaway",
-                    watchdog=WATCHDOG_LENGTH_UNLIMITED,
-                ),
+            # Design D-3 / invariant I-13: an EMPTY content stays a client
+            # refusal - the not-yet-migrated callers keep the base contract (an
+            # exception, not an empty result that `cap_summary` would save as a
+            # summary). The cycle recognises the stop by `meta.stop_reason` and
+            # never repairs it (spec 6.7: one round, quarantine).
+            runaway_meta = replace(
+                meta,
+                stop_reason="runaway",
+                watchdog=WATCHDOG_LENGTH_UNLIMITED,
+            )
+            content = _raw_content(data, self.spec.provider).strip()
+            if content:
+                return ChatResult(content=content, meta=runaway_meta)
+            raise LLMError(
+                f"пустой content при причине завершения 'length' "
+                f"(обрезано по лимиту вывода; провайдер {self.spec.provider}, "
+                f"слот {self.spec.name}, {path})",
+                truncated=True,
+                meta=runaway_meta,
             )
         try:
             content = self._parse_chat_content(
