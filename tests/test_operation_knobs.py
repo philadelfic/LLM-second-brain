@@ -86,6 +86,13 @@ def test_embed_and_decision_stay_capped(tmp_path, monkeypatch) -> None:
     assert "decision" not in GENERATIVE_OPERATION_NAMES
     for operation in ("embed", "decision"):
         assert _spec(operation, settings).budget_mode == "capped"
+    # FR-41.15: the real decision slot (the factory of the client) is capped.
+    assert SlotSpec.for_decision(settings).budget_mode == "capped"
+
+
+def test_the_default_of_the_mode_is_capped() -> None:
+    """The default of the field is `capped` (the design, P-01)."""
+    assert SlotSpec.__dataclass_fields__["budget_mode"].default == "capped"
 
 
 @pytest.mark.parametrize(

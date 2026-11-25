@@ -18,6 +18,7 @@ import pytest
 from app.config import Settings, get_settings
 from app.services import llm_client
 from app.services.llm_client import (
+    DEFAULT_CONTEXT_TOKENS,
     TEMPERATURE,
     LLMClient,
     LLMError,
@@ -271,3 +272,52 @@ def test_the_degradation_stays_for_the_process(monkeypatch: pytest.MonkeyPatch) 
     assert "num_predict" in recorder.body()["options"]
     assert result.meta.budget_mode == "capped"
     assert result.meta.budget_mode_reason == "provider_rejected_unlimited"
+
+
+# --- the fixes of the review (LSBN-F-41) -----------------------------------
+
+
+def test_the_legacy_flag_keeps_its_label_on_the_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-1: the retry in capped sends no limit - the label stays `legacy_flag`."""
+    settings = _settings(monkeypatch, JUDGE_NO_OUTPUT_LIMITS="true")
+    client, recorder = _client(
+        settings,
+        [httpx.Response(400, json={"error": "no limit"}), _ollama_ok()],
+        operation="judge",
+    )
+    result = client.chat_result(SYSTEM, USER)
+    assert recorder.calls == 2
+    assert "num_predict" not in recorder.body(0)["options"]
+    assert "num_predict" not in recorder.body(1)["options"]
+    assert result.meta.budget_mode == "capped"
+    assert result.meta.budget_mode_reason == "legacy_flag"
+    assert result.meta.num_predict_sent is None
+
+
+def test_the_explicit_mode_is_older_than_the_legacy_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-2: `<OP>_BUDGET_MODE=capped` wins over `JUDGE_NO_OUTPUT_LIMITS=true`."""
+    settings = _settings(
+        monkeypatch, JUDGE_NO_OUTPUT_LIMITS="true", JUDGE_BUDGET_MODE="capped"
+    )
+    client, recorder = _client(settings, [_ollama_ok()], operation="judge")
+    result = client.chat_result(SYSTEM, USER)
+    assert result.meta.budget_mode == "capped"
+    assert result.meta.budget_mode_reason == "operator_flag"
+    assert "num_predict" in recorder.body()["options"]
+
+
+def test_the_sent_limit_fits_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-4: in the `window_too_small` branch the sent limit is not above the window."""
+    settings = _settings(monkeypatch)
+    client, recorder = _client(settings, [_ollama_ok()])
+    result = client.chat_result(SYSTEM, "word " * 60000)
+    assert result.meta.budget_mode == "capped"
+    assert result.meta.budget_mode_reason == "window_too_small"
+    assert result.meta.sent_budget <= DEFAULT_CONTEXT_TOKENS
+    assert recorder.body()["options"]["num_predict"] == result.meta.sent_budget

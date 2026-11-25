@@ -279,7 +279,14 @@ def _budget_mode_and_reason(
         mode, reason = "capped", "operator_flag"
     if sources.get("num_predict") == "op" and int(values.get("num_predict") or 0) > 0:
         mode, reason = "capped", "operator_num_predict"
-    if operation == "judge" and settings.judge_no_output_limits:
+    if (
+        operation == "judge"
+        and settings.judge_no_output_limits
+        and sources.get("budget_mode") != "op"
+        and sources.get("num_predict") != "op"
+    ):
+        # LSBN-F-41 (M-2): the legacy flag acts only when the operator
+        # declared nothing - an explicit config is older than the flag.
         mode, reason = "unlimited", "legacy_flag"
     return mode, reason
 
@@ -335,7 +342,10 @@ class SlotSpec:
     # Release 3.10.0 (LSBN-E-2): the budget knobs of the operation (P-01) and
     # the effective window (P-04).
     max_rounds: int = OPERATION_MAX_ROUNDS
-    budget_mode: str = "unlimited"
+    # LSBN-F-41 (I-1): the default of the field is `capped` - the mode of an
+    # operation is the resolution of its env (`_budget_mode_and_reason`), not
+    # a flip of this default.
+    budget_mode: str = "capped"
     budget_mode_reason: str | None = None
     watchdog_sec: float = OPERATION_WATCHDOG_SEC
     # The effective context window: the declared context of the operation, or
@@ -394,6 +404,13 @@ class SlotSpec:
         mode, reason = _budget_mode_and_reason(operation, settings, values, sources)
         updates["budget_mode"] = mode
         updates["budget_mode_reason"] = reason
+        if (
+            sources.get("budget_mode") == "op"
+            and str(values.get("budget_mode") or "") == "capped"
+        ):
+            # LSBN-F-41 (M-2): an explicit `<OP>_BUDGET_MODE=capped` is older
+            # than the legacy flag - the limit of the generation is sent.
+            updates["no_output_limits"] = False
         # P-04: the effective window of the operation - the declared context or
         # the code default (the warning at startup says so).
         declared = int(values.get("context_tokens") or 0)
@@ -444,9 +461,10 @@ class SlotSpec:
             # operation - the mode is the code default of the chain (the eight
             # generative operations - `unlimited`; the rest - `capped`).
             max_rounds=OPERATION_MAX_ROUNDS,
-            budget_mode=(
-                "unlimited" if operation in GENERATIVE_OPERATION_NAMES else "capped"
-            ),
+            # LSBN-F-41 (I-1): the base does not decide the mode - the default
+            # of the field is `capped`; the mode of the operation comes from
+            # the resolution of its env (`_budget_mode_and_reason`).
+            budget_mode="capped",
             budget_mode_reason=None,
             watchdog_sec=OPERATION_WATCHDOG_SEC,
         )
@@ -470,6 +488,9 @@ class SlotSpec:
             read_timeout=float(settings.decision_timeout_sec),
             think=None,
             model_type=SLOT_KIND_DECISION,
+            # LSBN-F-41 (I-1): the decision is not generative - its budget is
+            # capped.
+            budget_mode="capped",
         )
 
 
@@ -672,13 +693,20 @@ class LLMClient:
             # the operation stays capped for the lifetime of the process (the
             # breaker of the operation is not touched).
             _CAPPED_OPERATIONS.add(operation)
+            # LSBN-F-41 (M-1): the retry in capped must carry the limit; if the
+            # limit is not sent at all (the legacy flag of the judge), the
+            # label stays the legacy one - `provider_rejected_unlimited` would
+            # be a lie.
+            retry_reason = "provider_rejected_unlimited"
+            if self.spec.no_output_limits:
+                retry_reason = self.spec.budget_mode_reason or "legacy_flag"
             capped = self._budgets(
                 operation,
                 prompt_tokens,
                 num_predict,
                 think_enabled=think_flag is not False,
                 mode="capped",
-                reason="provider_rejected_unlimited",
+                reason=retry_reason,
             )
             return self._chat_once(
                 system_prompt,
@@ -890,11 +918,15 @@ class LLMClient:
         warnings: list[tuple[str, str]] = []
         prefix = f"slot {spec.name}"
         upper = spec.name.upper()
+        # LSBN-F-41 (M-3): the effective budget comes from the effective
+        # window - the declared context or the code default (the declared one
+        # is unknown, the window is not).
+        effective_context = spec.context_tokens or spec.window_tokens
         budget, _source = resolve_output_budget(
             operation=spec.name,
             prompt_tokens=0,
             explicit=spec.num_predict or None,
-            context_tokens=spec.context_tokens,
+            context_tokens=effective_context,
             reserve_tokens=spec.prompt_reserve_tokens,
             defensive_cap=spec.max_output_tokens,
         )
@@ -930,7 +962,10 @@ class LLMClient:
                     f"or reject; lower the budget or fix {upper}_CONTEXT_TOKENS.",
                 )
             )
-        if spec.context_tokens == 0:
+        if spec.context_tokens == 0 and spec.window_tokens <= 0:
+            # LSBN-F-41 (M-3): the window is managed - the warning about the
+            # default window (`context_default`) is the only one; two warnings
+            # about the same unknown contradicted each other.
             warnings.append(
                 (
                     "context_unknown",
@@ -1274,8 +1309,15 @@ class LLMClient:
                 ],
                 "stream": False,
             }
-            if self.spec.context_tokens and self.spec.context_tokens > 0:
-                body["options"] = {"num_ctx": int(self.spec.context_tokens)}
+            # LSBN-F-41 (M-6): the WINDOW stays in this branch too - the
+            # declared one or the code default (the D-14 invariant is older
+            # than the legacy branch).
+            window = (
+                self.spec.window_tokens
+                or self.spec.context_tokens
+                or DEFAULT_CONTEXT_TOKENS
+            )
+            body["options"] = {"num_ctx": int(window)}
             if think_flag is False:
                 body["think"] = False
             return body

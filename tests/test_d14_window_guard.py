@@ -162,3 +162,32 @@ def test_embed_and_decision_are_not_touched(monkeypatch: pytest.MonkeyPatch) -> 
         spec = _spec(operation, settings)
         assert spec.window_tokens == 0
         assert spec.budget_mode == "capped"
+
+
+# --- the fixes of the review (LSBN-F-41) -----------------------------------
+
+
+def test_the_legacy_branch_of_the_judge_keeps_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-6: `JUDGE_NO_OUTPUT_LIMITS` - the window is sent, the limit is not."""
+    settings = _settings(monkeypatch, JUDGE_NO_OUTPUT_LIMITS="true")
+    recorder = _Recorder()
+    client = LLMClient(
+        _spec("judge", settings),
+        transport=httpx.MockTransport(recorder.handler),
+    )
+    client.chat(SYSTEM, USER)
+    options = recorder.body()["options"]
+    assert options["num_ctx"] == DEFAULT_CONTEXT_TOKENS
+    assert "num_predict" not in options
+
+
+def test_one_warning_without_a_declared_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M-3: without `<OP>_CONTEXT_TOKENS` there is exactly one warning."""
+    settings = _settings(monkeypatch)
+    spec = _spec("summarize", settings)
+    codes = [code for code, _text in LLMClient.slot_config_warnings(spec)]
+    assert codes == ["context_default"]

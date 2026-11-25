@@ -167,6 +167,7 @@ def resolve_budgets(
         reasoning_source = SOURCE_CONTEXT
     else:
         reasoning_budget, reasoning_source = 0, SOURCE_LEGACY
+    sent_limit: int | None = None
     if budget_mode == "unlimited":
         # Release 3.10.0 (LSBN-E-2, P-02): the unlimited mode - the limit of the
         # generation is NOT sent, so `sent_budget` is only the target of the
@@ -188,6 +189,10 @@ def resolve_budgets(
         # (capped) mechanism, with an explicit reason (spec 6.6).
         budget_mode = "capped"
         budget_mode_reason = budget_mode_reason or "window_too_small"
+        # LSBN-F-41 (M-4): the sent limit must fit the window - the known
+        # window (the code default 32768) is the bound of the degradation; the
+        # sent limit is counted from the window, not from the legacy cap.
+        sent_limit = effective
 
     if not think_enabled or context_tokens <= 0:
         sent_budget = answer_budget
@@ -195,6 +200,8 @@ def resolve_budgets(
         sent_budget = max(
             1, min(answer_budget + reasoning_budget, window, defensive_cap)
         )
+    if sent_limit is not None and sent_limit > 0:
+        sent_budget = min(sent_budget, sent_limit)
     return Budgets(
         answer_budget=answer_budget,
         reasoning_budget=reasoning_budget,
