@@ -1,16 +1,17 @@
-"""Фоновый воркер — чанковая очередь (Фаза 7, шаг 5).
+"""Background worker — chunk queue (Phase 7, step 5).
 
-Проверяются (brief §6): вычитывающая партия pending-чанков, подъёмки по
-EMBEDDING_BATCH_SIZE (фейк-счётчик размеров партий), параллелизм до
-EMBEDDING_CONCURRENT_REQUESTS (threading-барьер: три одновременных, потолок
-не превышен), отказ подъёмки не портит остальных (NFR-3), reuse единственного
-чанка ≤ CHUNK_SIZE из notes_vec без второго кодирования, защита от гонки с
-memory_update (вектор старого чанка не пишется на заменённый — как
-`AND text = ?` у суммари), чанковая петля в run (выгребает, сбрасывает
-интервал, мягкий стоп).
+Checked (brief §6): reading out a batch of pending chunks, embeddings by
+EMBEDDING_BATCH_SIZE (fake counter of batch sizes), concurrency up to
+EMBEDDING_CONCURRENT_REQUESTS (threading barrier: three at once, the cap is
+not exceeded), a failed embedding call does not spoil the others (NFR-3), reuse
+of a single chunk ≤ CHUNK_SIZE from notes_vec without a second encoding,
+protection against a race with memory_update (the vector of the old chunk is
+not written to the replaced one — like `AND text = ?` in the summary), the
+chunk loop in run (drains the queue, resets the interval, soft stop).
 
-Дедуп текстовых фикстур отключён (NoDedup): одинаковые длинные заметки
-здесь — рабочий материал, дедуп-механика покрыта своими тестами (шаг 3).
+Deduplication of the text fixtures is disabled (NoDedup): equal long notes
+here are working material, the dedup mechanics are covered by their own tests
+(step 3).
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ DEFS = {"chunk_size": 1024, "chunk_overlap": 180, "chunk_min_target": 200}
 
 
 class NoDedup:
-    """Отключённый дедуп: тесты воркера не про дубликаты (шаг 3)."""
+    """Deduplication disabled: the worker tests are not about duplicates (step 3)."""
 
     def find_by_text(
         self,
@@ -52,7 +53,7 @@ def make_notes(settings, embedder) -> NoteService:
 
 
 class BatchRecordingEmbedder(HashEmbedder):
-    """HashEmbedder, помнящий размер каждой подъёмки (фейк-счётчик партий)."""
+    """HashEmbedder that remembers the size of each embedding batch (fake batch-size counter)."""
 
     def __init__(self, dim: int) -> None:
         super().__init__(dim)
@@ -64,12 +65,12 @@ class BatchRecordingEmbedder(HashEmbedder):
 
 
 class BarrierEmbedder(HashEmbedder):
-    """Кодировщик-барьер: вызов ждёт, пока соберутся parties одновременных.
+    """Barrier encoder: a call waits until the concurrent parties gather.
 
-    Если параллелизм воркера меньше parties, барьер не соберётся: каждый
-    вызов упрётся в таймаут и упадёт EmbeddingError (очередь не двигается —
-    тест увидит нули). Активность трекается локом: потолок параллелизма
-    тоже проверяется.
+    If the worker concurrency is lower than the parties, the barrier never
+    completes: every call hits the timeout and fails with EmbeddingError
+    (the queue does not move — the test sees zeros). The activity is tracked
+    with a lock: the concurrency cap is checked as well.
     """
 
     def __init__(self, dim: int, parties: int, timeout: float = 5.0) -> None:
@@ -88,7 +89,7 @@ class BarrierEmbedder(HashEmbedder):
             self.max_active = max(self.max_active, self.active)
         try:
             self.barrier.wait(timeout=self.timeout)
-        except threading.BrokenBarrierError as exc:  # не сошлись — штатный отказ
+        except threading.BrokenBarrierError as exc:  # did not match — an expected failure
             raise EmbeddingError("подъёмки не собрались: параллелизма мало") from exc
         finally:
             with self._lock:
@@ -97,7 +98,7 @@ class BarrierEmbedder(HashEmbedder):
 
 
 class FailingAfterN(HashEmbedder):
-    """Первые N вызовов embed_texts успешны, далее — EmbeddingError."""
+    """The first N embed_texts calls succeed, the rest raise EmbeddingError."""
 
     def __init__(self, dim: int, fail_after: int) -> None:
         super().__init__(dim)
@@ -112,7 +113,7 @@ class FailingAfterN(HashEmbedder):
 
 
 class MidFlightUpdateEmbedder(HashEmbedder):
-    """Фейк-гонка: во время кодирования заметка обновляется (ARCH §4.5)."""
+    """Fake race: the note is updated while the encoding runs (ARCH §4.5)."""
 
     def __init__(self, dim: int, notes, note_id: int, new_text: str) -> None:
         super().__init__(dim)
@@ -142,7 +143,7 @@ def set_env(monkeypatch: pytest.MonkeyPatch, tmp_path, **overrides: str) -> None
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
-    """Дефолты compose: batch 32, concurrent 3, interval 30."""
+    """compose defaults: batch 32, concurrent 3, interval 30."""
     set_env(monkeypatch, tmp_path)
     settings = get_settings()
     init_db(settings)
@@ -151,7 +152,7 @@ def settings(tmp_path, monkeypatch):
 
 @pytest.fixture
 def batched(tmp_path, monkeypatch):
-    """Подъёмки по 2 чанка, параллелизм 2 — вычитывающая партия 4."""
+    """Embeddings of 2 chunks each, concurrency 2 — the read batch is 4."""
     set_env(
         monkeypatch,
         tmp_path,
@@ -165,7 +166,7 @@ def batched(tmp_path, monkeypatch):
 
 @pytest.fixture
 def single(tmp_path, monkeypatch):
-    """Каждая подъёмка = 1 чанк, до 3 одновременных (юнит «3 одновременных»)."""
+    """Each embedding call = 1 chunk, up to 3 at once (the "3 at once" unit)."""
     set_env(
         monkeypatch,
         tmp_path,
@@ -179,18 +180,18 @@ def single(tmp_path, monkeypatch):
 
 @pytest.fixture
 def chunk_fast(tmp_path, monkeypatch):
-    """PENDING_RETRY_SEC=0 — цикл без пауз (asyncio-тесты петли)."""
+    """PENDING_RETRY_SEC=0 — the loop runs without pauses (asyncio loop tests)."""
     set_env(monkeypatch, tmp_path, PENDING_RETRY_SEC="0")
     settings = get_settings()
     init_db(settings)
     return settings
 
 
-# --- партии и вычитывающая партия -----------------------------------------------
+# --- batches and the read batch -------------------------------------------------
 
 
 def test_long_note_chunks_vectorized_by_worker(settings) -> None:
-    """Многочанковая заметка: воркер довекторизует все pending-чанки."""
+    """Multi-chunk note: the worker embeds all the pending chunks."""
     notes = make_notes(settings, HashEmbedder(8))
     text = text_with_tokens(3000)
     note_id = notes.save(text)["id"]
@@ -209,12 +210,12 @@ def test_long_note_chunks_vectorized_by_worker(settings) -> None:
 
 
 def test_chunks_encoded_from_pure_chunk_text_with_title(settings) -> None:
-    """Решение D1 (lsb-0001 FR-1.1): название в чанковые вектора НЕ входит —
-    чанки (как и раньше) кодируются по чистому тексту чанка; title участвует
-    только в полном векторе notes_vec (многочанковая заметка — reuse не
-    применим, чанковая очередь не менялась)."""
+    """Decision D1 (lsb-0001 FR-1.1): the title is NOT part of the chunk vectors —
+    the chunks (as before) are encoded from the plain chunk text; the title
+    takes part only in the full notes_vec vector (a multi-chunk note — the
+    reuse does not apply, the chunk queue has not changed)."""
     notes = make_notes(settings, HashEmbedder(8))
-    text = text_with_tokens(3000)  # многочанковая: reuse не применим
+    text = text_with_tokens(3000)  # multi-chunk: the reuse does not apply
     title = "Название многочанковой заметки"
     note_id = notes.save(text, title=title)["id"]
     worker = BackgroundWorker(settings, HashEmbedder(8))
@@ -225,21 +226,21 @@ def test_chunks_encoded_from_pure_chunk_text_with_title(settings) -> None:
         rows = chunks.get_note_chunks(conn, note_id)
         assert chunks.count_pending(conn) == 0
         for chunk_id, _idx, chunk_text, _tokens in rows:
-            # чистый текст чанка — как и до lsb-0001-01 (решение D1)
+            # the plain chunk text — as before lsb-0001-01 (decision D1)
             assert chunks.get_vector(conn, chunk_id) == pytest.approx(
                 hash_.embed(chunk_text), abs=1e-6
             )
-            # негатив: title+text в чанковый вектор не попадает
+            # negative: title+text does not get into the chunk vector
             assert chunks.get_vector(conn, chunk_id) != pytest.approx(
                 hash_.embed(f"{title}\n{chunk_text}"), abs=1e-6
             )
 
 
 def test_batches_of_batch_size_by_fake_counter(settings) -> None:
-    """Юнит брифа «батчи по 32»: 36 pending-чанков → подъёмки [32, 4]."""
+    """The brief's "batches of 32" unit: 36 pending chunks → embedding batches [32, 4]."""
     notes = make_notes(settings, HashEmbedder(8))
     expected = 0
-    for _number in range(9):  # 9 заметок × 4 чанка = 36 (дедуп отключён)
+    for _number in range(9):  # 9 notes × 4 chunks = 36 (dedup disabled)
         expected += len(token_windows(3000, **DEFS))
         notes.save(text_with_tokens(3000))
     assert expected == 36
@@ -253,36 +254,36 @@ def test_batches_of_batch_size_by_fake_counter(settings) -> None:
 
 
 def test_note_vector_queue_untouched_by_chunk_queue(settings) -> None:
-    """Чанковая петля не трогает notes-статусы: полный вектор пишет только
-    notes-очередь (Фаза 8: после save он ещё pending)."""
+    """The chunk loop does not touch the note statuses: the full vector is written
+    by the notes queue only (Phase 8: after save it is still pending)."""
     notes = make_notes(settings, HashEmbedder(8))
     note_id = notes.save(text_with_tokens(3000))["id"]
-    assert vectorize_notes(settings, HashEmbedder(8)) == 1  # Фаза 8: очередь notes
+    assert vectorize_notes(settings, HashEmbedder(8)) == 1  # Phase 8: the notes queue
     worker = BackgroundWorker(settings, HashEmbedder(8))
     assert asyncio.run(worker.process_pending_chunks()) == 4
     with session(settings) as conn:
         row = conn.execute(
             "SELECT vector_status FROM notes WHERE id = ?", (note_id,)
         ).fetchone()
-        assert vectors.count(conn) == 1  # полный вектор на месте (от save)
-        assert row["vector_status"] == "ok"  # чанковой петлёй не пере-писан
+        assert vectors.count(conn) == 1  # the full vector is in place (from save)
+        assert row["vector_status"] == "ok"  # not rewritten by the chunk loop
 
 
-# --- параллелизм -----------------------------------------------------------------
+# --- concurrency ------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_three_concurrent_requests(single) -> None:
-    """Юнит брифа «3 одновременных»: барьер на троих собирается, потолок 3."""
+    """The brief's "3 at once" unit: the barrier of three completes, the cap is 3."""
     notes = make_notes(single, HashEmbedder(8))
     for _ in range(3):
-        notes.save(text_with_tokens(1500))  # 2 чанка каждая — 6 pending
+        notes.save(text_with_tokens(1500))  # 2 chunks each — 6 pending
     embedder = BarrierEmbedder(8, parties=3)
     worker = BackgroundWorker(single, embedder)
-    # limit=6: дефолтная вычитывающая партия тут 3 (1×3) — берём всё сразу.
+    # limit=6: the default read batch here is 3 (1×3) — we take everything at once.
     assert await worker.process_pending_chunks(limit=6) == 6
     assert embedder.calls == 6
-    assert embedder.max_active <= 3  # потолок EMBEDDING_CONCURRENT_REQUESTS
+    assert embedder.max_active <= 3  # the EMBEDDING_CONCURRENT_REQUESTS cap
     with session(single) as conn:
         assert chunks.count_pending(conn) == 0
         assert chunks.count_vectors(conn) == 6
@@ -290,11 +291,12 @@ async def test_three_concurrent_requests(single) -> None:
 
 @pytest.mark.asyncio
 async def test_barrier_breaks_without_enough_concurrency(batched) -> None:
-    """Параллелизма мало двух барьеру на троих: обе подъёмки виснут на барьере,
-    конвертируются в EmbeddingError, очередь остаётся pending."""
+    """The concurrency of two is too low for a barrier of three: both embedding
+    calls hang on the barrier, turn into EmbeddingError, the queue stays
+    pending."""
     notes = make_notes(batched, HashEmbedder(8))
     for _ in range(2):
-        notes.save(text_with_tokens(1500))  # 2+2 чанка
+        notes.save(text_with_tokens(1500))  # 2+2 chunks
     embedder = BarrierEmbedder(8, parties=3, timeout=0.5)
     worker = BackgroundWorker(batched, embedder)
     assert await worker.process_pending_chunks() == 0
@@ -304,8 +306,8 @@ async def test_barrier_breaks_without_enough_concurrency(batched) -> None:
 
 
 def test_drain_rounds_of_batch_times_concurrency(batched) -> None:
-    """Вычитывающая партия = EMBEDDING_BATCH_SIZE × CONCURRENT_REQUESTS:
-    6 pending-чанков выгребаются за 4 + 2, потом пусто."""
+    """The read batch = EMBEDDING_BATCH_SIZE × CONCURRENT_REQUESTS:
+    6 pending chunks are drained in 4 + 2, then it is empty."""
     notes = make_notes(batched, HashEmbedder(8))
     for _ in range(3):
         notes.save(text_with_tokens(1500))
@@ -315,12 +317,12 @@ def test_drain_rounds_of_batch_times_concurrency(batched) -> None:
     assert asyncio.run(worker.process_pending_chunks()) == 0
 
 
-# --- отказы, деградация ------------------------------------------------------------
+# --- failures, degradation ---------------------------------------------------------
 
 
 def test_encoding_failure_keeps_chunk_queue_pending(settings) -> None:
-    """Полный отказ кодирования — 0 записей, чанки остаются pending."""
-    notes = NoteService(settings, FailingEmbedder())  # save: заметка+чанки pending
+    """Total encoding failure — 0 records, the chunks stay pending."""
+    notes = NoteService(settings, FailingEmbedder())  # save: the note and the chunks are pending
     notes.save(text_with_tokens(1500))
     worker = BackgroundWorker(settings, FailingEmbedder())
     assert asyncio.run(worker.process_pending_chunks()) == 0
@@ -330,13 +332,13 @@ def test_encoding_failure_keeps_chunk_queue_pending(settings) -> None:
 
 
 def test_partial_failure_writes_success_batches(batched) -> None:
-    """Отказ подъёмки не отменяет остальных (NFR-3): успешные партия
-    записывается, отказавшая догоняется следующим прогоном."""
+    """A failed embedding call does not cancel the others (NFR-3): the successful
+    batch is written, the failed one is caught up by the next run."""
     notes = make_notes(batched, HashEmbedder(8))
     for _ in range(2):
-        notes.save(text_with_tokens(1500))  # 2+2 чанка
+        notes.save(text_with_tokens(1500))  # 2+2 chunks
     worker = BackgroundWorker(batched, FailingAfterN(8, fail_after=1))
-    assert asyncio.run(worker.process_pending_chunks()) == 2  # первая подъёмка готова
+    assert asyncio.run(worker.process_pending_chunks()) == 2  # the first embedding batch is ready
     with session(batched) as conn:
         assert chunks.count_vectors(conn) == 2
         assert chunks.count_pending(conn) == 2
@@ -347,22 +349,23 @@ def test_partial_failure_writes_success_batches(batched) -> None:
         assert chunks.count_vectors(conn) == 4
 
 
-# --- reuse единичного чанка ---------------------------------------------------------
+# --- reuse of a single chunk --------------------------------------------------------
 
 
 def test_reuse_full_vector_for_single_chunk(settings) -> None:
-    """Brief §6: 1 чанк ≤ CHUNK_SIZE + notes_vec готов ПОЗЖЕ save (reuse
-    шага 3 не сработал — вектора в момент записи не было) → вектор чанка
-    копируется из полного, кодировщик не зовётся."""
+    """Brief §6: 1 chunk ≤ CHUNK_SIZE and notes_vec is ready AFTER save (the reuse
+    of step 3 did not trigger — there was no vector at the moment of writing)
+    → the chunk vector is copied from the full one, the encoder is not
+    called."""
     notes = NoteService(settings, FailingEmbedder())
     text = "Короткая заметка, векторизированная только в очереди полных векторов"
     note_id = notes.save(text)["id"]
     notes_queue = BackgroundWorker(settings, HashEmbedder(8))
-    assert notes_queue.process_pending() == 1  # notes_vec стал ok уже после save
+    assert notes_queue.process_pending() == 1  # notes_vec became ok only after save
     chunker = CountingHashEmbedder(8)
     worker = BackgroundWorker(settings, chunker)
     assert asyncio.run(worker.process_pending_chunks()) == 1
-    assert chunker.texts == []  # кодирование не звалось — копия из notes_vec
+    assert chunker.texts == []  # no encoding call — a copy from notes_vec
     with session(settings) as conn:
         rows = chunks.get_note_chunks(conn, note_id)
         assert chunks.count_pending(conn) == 0
@@ -372,8 +375,9 @@ def test_reuse_full_vector_for_single_chunk(settings) -> None:
 
 
 def test_merged_single_chunk_above_chunk_size_is_encoded(settings) -> None:
-    """1 чанк, но > CHUNK_SIZE (1025 токенов) — reuse НЕ применяется,
-    чанк кодируется воркером как прочие (условие брифа «≤ CHUNK_SIZE»)."""
+    """1 chunk, but > CHUNK_SIZE (1025 tokens) — the reuse does NOT apply,
+    the chunk is encoded by the worker like the others (the brief's
+    "≤ CHUNK_SIZE" condition)."""
     notes = make_notes(settings, HashEmbedder(8))
     text = text_with_tokens(1025)
     note_id = notes.save(text)["id"]
@@ -384,17 +388,17 @@ def test_merged_single_chunk_above_chunk_size_is_encoded(settings) -> None:
         rows = chunks.get_note_chunks(conn, note_id)
         assert len(rows) == 1
         assert chunks.count_pending(conn) == 0
-    assert counter.texts == [rows[0][2]]  # кодировался чанк, не копия
+    assert counter.texts == [rows[0][2]]  # the chunk was encoded, not copied
 
 
-# --- гонка с memory_update ------------------------------------------------------------
+# --- race with memory_update ----------------------------------------------------------
 
 
 def test_race_replaced_chunks_receive_no_stale_vector(settings) -> None:
-    """Гонка с memory_update (ARCH §4.5): update заменил чанки в полёте на
-    другие (новые id/text/tokens) — вектор вычитанного текста не пишется
-    (аналог `AND text = ?`), сироты не рождаются; новые чанки догоняются
-    следующим прогоном."""
+    """Race with memory_update (ARCH §4.5): the update replaced the in-flight
+    chunks with others (new id/text/tokens) — the vector of the processed
+    text is not written (the `AND text = ?` analogue), no orphans are born;
+    the new chunks are caught up by the next run."""
     notes = make_notes(settings, HashEmbedder(8))
     text = text_with_tokens(1500)
     note_id = notes.save(text)["id"]
@@ -403,11 +407,11 @@ def test_race_replaced_chunks_receive_no_stale_vector(settings) -> None:
     worker = BackgroundWorker(
         settings, MidFlightUpdateEmbedder(8, notes, note_id, new_text)
     )
-    # чанки заменены во время кодирования — ни один вектор не записан
+    # the chunks were replaced during the encoding — no vector was written
     assert asyncio.run(worker.process_pending_chunks()) == 0
     with session(settings) as conn:
-        assert chunks.count_vectors(conn) == 0  # вектор старого текста не записан
-        assert chunks.count_chunks(conn) == expected  # новые чанки на месте
+        assert chunks.count_vectors(conn) == 0  # the vector of the old text is not written
+        assert chunks.count_chunks(conn) == expected  # the new chunks are in place
         assert chunks.count_pending(conn) == expected
     worker._embedding = HashEmbedder(8)
     assert asyncio.run(worker.process_pending_chunks()) == expected
@@ -416,14 +420,14 @@ def test_race_replaced_chunks_receive_no_stale_vector(settings) -> None:
         assert chunks.count_pending(conn) == 0
 
 
-# --- петля run() ------------------------------------------------------------------------
+# --- the run() loop ----------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_chunk_loop_drains_queue_and_resets_interval(chunk_fast) -> None:
-    """Третья петля воркера собирает чанковую очередь и сбрасывает интервал."""
+    """The third worker loop drains the chunk queue and resets the interval."""
     notes = make_notes(chunk_fast, HashEmbedder(8))
-    notes.save(text_with_tokens(1500))  # 2 pending-чанка
+    notes.save(text_with_tokens(1500))  # 2 pending chunks
     worker = BackgroundWorker(chunk_fast, HashEmbedder(8))
     task = asyncio.create_task(worker.run())
     vectorized = 0
@@ -439,11 +443,11 @@ async def test_chunk_loop_drains_queue_and_resets_interval(chunk_fast) -> None:
     with contextlib.suppress(asyncio.CancelledError):
         await task
     assert vectorized == 2
-    # успех сбросил интервал чанковой очереди к стартовому
+    # the success reset the chunk queue interval to the initial one
     assert worker.chunk_interval == float(chunk_fast.pending_retry_sec)
 
 
 def test_chunk_interval_starts_at_configured(settings) -> None:
-    """Своя независимая очередь = свой счётчик back-off (ARCH §3.4)."""
+    """Its own independent queue = its own back-off counter (ARCH §3.4)."""
     worker = BackgroundWorker(settings, HashEmbedder(8))
     assert worker.chunk_interval == float(settings.pending_retry_sec)

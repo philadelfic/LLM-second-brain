@@ -622,6 +622,133 @@ def test_merge_incomplete_defers_pair_with_warning(dim8, caplog) -> None:
     assert worker.process_merge_pending() == 0
 
 
+def _timeout_merge_summarizer():
+    """Фейк: merge падает карантином цикла (таймаут — один раунд, FR-40.14)."""
+    from app.services.slot_outcome import SlotOutcome
+    from app.services.summary import SummaryError
+
+    class _TimeoutMerge:
+        last_attempt_ok: bool | None = None
+
+        def __init__(self) -> None:
+            self.merge_calls: list = []
+
+        def merge(self, text_a, text_b, *, title=None):
+            self.merge_calls.append((text_a, text_b))
+            raise SummaryError(
+                "merge: жёсткий таймаут слота",
+                outcome=SlotOutcome.TIMEOUT,
+                rounds=1,
+                stop_reason="timeout",
+            )
+
+        def summarize(self, text):
+            raise AssertionError("не используется")
+
+        def title(self, text):
+            raise AssertionError("не используется")
+
+        def close(self):
+            return None
+
+    return _TimeoutMerge()
+
+
+def test_merge_cycle_quarantine_defers_pair(dim8, caplog) -> None:
+    """I-1 (FR-40.14): карантин цикла merge (таймаут — один вызов) — это
+    носитель `deferred` (OQ-4): пара ОТКЛАДЫВАЕТСЯ с числами, а не уходит
+    в dedup_merge_failed (повтор)."""
+    notes = NoteService(dim8, FailingEmbedder())
+    notes.save("первая заметка таймаута")
+    notes.save("вторая заметка таймаута")
+    summarizer = _timeout_merge_summarizer()
+    worker = BackgroundWorker(
+        dim8,
+        HashEmbedder(8),
+        summarizer,
+        warnings=WarningsService(
+            dim8, classifier=None, namespaces=NamespaceService(dim8)
+        ),
+    )
+    _merge_job(worker, dim8, 2, 1)
+    with caplog.at_level(logging.WARNING, logger="app"):
+        assert worker.process_merge_pending() == 1  # отложена и снята
+
+    deferred = [
+        r
+        for r in caplog.records
+        if getattr(r, "event", None) == "dedup_merge_deferred"
+    ]
+    assert len(deferred) == 1 and deferred[0].older_id == 1
+    assert len(summarizer.merge_calls) == 1  # один раунд — штурма повторов нет
+    with session(dim8) as conn:
+        rows = conn.execute(
+            "SELECT deleted_at FROM notes ORDER BY id"
+        ).fetchall()
+        warning = conn.execute(
+            "SELECT payload FROM warnings WHERE status = 'open' "
+            "AND kind = 'merge_deferred'"
+        ).fetchone()
+    assert len(rows) == 2 and all(r["deleted_at"] is None for r in rows)
+    payload = json.loads(warning["payload"])
+    assert payload["stop_reason"] == "timeout"
+    # Повторный прогон не находит работы: пара отложена, не зацикливается.
+    assert worker.process_merge_pending() == 0
+
+
+def test_merge_deferred_warning_carries_loop_numbers(dim8) -> None:
+    """M-1 (ревью): payload отложения несёт числа цикла — rounds,
+    stop_reason, violation_kind, need, got; удаление любого поля падает."""
+    from app.services.summary import MergeIncompleteError
+    from app.services.validators import Violation
+
+    notes = NoteService(dim8, FailingEmbedder())
+    notes.save("первая заметка чисел")
+    notes.save("вторая заметка чисел")
+
+    class _IncompleteMerge:
+        last_attempt_ok: bool | None = None
+
+        def merge(self, text_a, text_b, *, title=None):
+            raise MergeIncompleteError(
+                "merge incomplete after 2 round(s) (rounds_exhausted)",
+                rounds=2,
+                stop_reason="rounds_exhausted",
+                violation=Violation("low_coverage", need=1.0, got=0.62),
+            )
+
+        def summarize(self, text):
+            raise AssertionError("не используется")
+
+        def title(self, text):
+            raise AssertionError("не используется")
+
+        def close(self):
+            return None
+
+    worker = BackgroundWorker(
+        dim8,
+        HashEmbedder(8),
+        _IncompleteMerge(),
+        warnings=WarningsService(
+            dim8, classifier=None, namespaces=NamespaceService(dim8)
+        ),
+    )
+    _merge_job(worker, dim8, 2, 1)
+    assert worker.process_merge_pending() == 1
+    with session(dim8) as conn:
+        warning = conn.execute(
+            "SELECT payload FROM warnings WHERE status = 'open' "
+            "AND kind = 'merge_deferred'"
+        ).fetchone()
+    payload = json.loads(warning["payload"])
+    assert payload["rounds"] == 2
+    assert payload["stop_reason"] == "rounds_exhausted"
+    assert payload["violation_kind"] == "low_coverage"
+    assert payload["need"] == 1.0
+    assert payload["got"] == 0.62
+
+
 # --- пара одного исходника: барьер merge-пути (LSBN-D-14, 3.6.2) --------------
 
 

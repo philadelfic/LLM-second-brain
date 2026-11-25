@@ -1,16 +1,18 @@
-"""E2E режима «Б» через REST + фоновый воркер (Фаза 4, шаг 3).
+"""E2E of mode "B" through REST + the background worker (Phase 4, step 3).
 
-Сквозная связка каркаса: save/update сразу возвращаются (суммаризация —
-только из воркера), воркер догоняет pending_summary; `/health` ведёт
-`summarizer_ok`/`pending_summary`; выдачи — fallback-усечение до готовности,
-настоящее суммари после догонки (get/list/search). С Фазы 8 векторизация
-тоже фоновая (save не ждёт embed). Внешняя сеть не нужна:
-`app.main.build_services` подменяется DI-сборкой с фейк-суммаризатором
-(FixedSummarizer/FailingSummarizer), векторизация — живой EmbeddingService
-на loopback:1 (штатная деградация Фазы 2/3, не отвлекает от Фазы 4).
+The end-to-end wiring of the frame: save/update return immediately (the
+summarization comes only from the worker), the worker catches up
+pending_summary; `/health` keeps `summarizer_ok`/`pending_summary`; the
+issuances — the fallback truncation until ready, the real summary after the
+catch-up (get/list/search). Since Phase 8 the vectorization is background as
+well (the save does not wait for the embed). No external network is needed:
+`app.main.build_services` is replaced by a DI assembly with a fake summarizer
+(FixedSummarizer/FailingSummarizer), the vectorization — a live
+EmbeddingService on loopback:1 (the standard degradation of Phase 2/3, it
+does not distract from Phase 4).
 
-MCP-инструменты идут через тот же сервис-слой — контракты FR-4/FR-5
-(`summary_pending: true`) покрыты ихREST-двойниками здесь.
+The MCP tools go through the same service layer — the FR-4/FR-5 contracts
+(`summary_pending: true`) are covered here by their REST twins.
 """
 
 from __future__ import annotations
@@ -51,46 +53,47 @@ NOTE_TEXT = (
     "команды в следующем году и календарь релизов до конца марта."
 )
 
-assert len(NOTE_TEXT) > 150  # fallback-усечение по MAX_SUMMARY_CHARS видно
-assert len(NOTE_TEXT) > 400  # LSBN-T-37: текст длиннее порога — здесь модельный путь
+assert len(NOTE_TEXT) > 150  # the fallback truncation by MAX_SUMMARY_CHARS is visible
+assert len(NOTE_TEXT) > 400  # LSBN-T-37: a text longer than the threshold — the model path here
 
 
 def _make_client(
     monkeypatch: pytest.MonkeyPatch, summarizer, retry_sec: str = "0",
     notify: bool = True,
 ) -> TestClient:
-    """Приложение с DI-подменой build_services; retry_sec задаёт темп воркера:
-    0 — мгновенная догонка (для поллинга), 30 — воркер спит (детерминированные
-    проверки «до готовности» без гонок с фоновой догонкой). `notify=False`
-    отключает notifier суммаризации — воркер не будится сразу при save."""
+    """The application with a DI replacement of build_services; retry_sec sets the
+    pace of the worker: 0 — an instant catch-up (for polling), 30 — the
+    worker sleeps (the deterministic "before ready" checks without races
+    with the background catch-up). `notify=False` disables the summarization
+    notifier — the worker is not woken up right at the save."""
     monkeypatch.setenv("PENDING_RETRY_SEC", retry_sec)
     get_settings.cache_clear()
 
     def builder(settings) -> Services:
-        embedding = EmbeddingService(settings)  # loopback:1 → offline (штатно)
+        embedding = EmbeddingService(settings)  # loopback:1 → offline (standard)
         dedup = DeduplicationService(settings)
-        namespaces = NamespaceService(settings)  # Фаза 10: реестр неймспейсов
+        namespaces = NamespaceService(settings)  # Phase 10: the namespace registry
         return Services(
             notes=NoteService(settings, embedding, dedup),
             search=SearchService(settings, embedding),
             embedding=embedding,
             dedup=dedup,
             summary=summarizer,
-            judge=JudgeService(settings),  # loopback:1: недоступен — Eтап 3.2
-            backup=BackupService(settings),  # Фаза 5: петля снапшотов в lifespan
+            judge=JudgeService(settings),  # loopback:1: unreachable — Step 3.2
+            backup=BackupService(settings),  # Phase 5: the snapshot loop in the lifespan
             namespaces=namespaces,
-            classifier=FixedClassifier(),  # Фаза 10, Шаг 4: причёска (общая разметка)
-            # Фаза 10, Шаг 5: триггер без describer/судьи — не запускается
-            # (контейнер обязан быть полным; разметка FixedClassifier — общая,
-            # hint-групп до порога не вырастает).
+            classifier=FixedClassifier(),  # Phase 10, Step 4: the markup (the common classification)
+            # Phase 10, Step 5: the trigger without the describer/judge — it does not start
+            # (the container must be complete; the FixedClassifier markup is the common one,
+            # the hint group does not grow up to the threshold).
             promotion=PromotionService(
                 settings, embedding=embedding, namespaces=namespaces
             ),
-            # 3.0.0: область «user» обязательна в контейнере (lsb-0009-02)
-            # — фейков в ней нет, эмбеддер общий (запись его не зовёт).
+            # 3.0.0: the "user" area is mandatory in the container (lsb-0009-02)
+            # — there are no fakes in it, the embedder is the common one (the save does not call it).
             user_facts=UserFactsService(settings, embedding=embedding),
-            # 3.0.0: область terms обязательна в контейнере (lsb-0008-02)
-            # — фейков в ней нет, эмбеддер общий (запись его не зовёт).
+            # 3.0.0: the terms area is mandatory in the container (lsb-0008-02)
+            # — there are no fakes in it, the embedder is the common one (the save does not call it).
             terms=TermsService(settings, embedding=embedding),
             links=None,
         )
@@ -104,7 +107,7 @@ def _make_client(
 
 @pytest.fixture
 def ok_app(monkeypatch) -> Iterator[TestClient]:
-    """Приложение с успешным фиксированным суммаризатором (lifespan живёт)."""
+    """The application with a successful fixed summarizer (the lifespan is alive)."""
     with _make_client(
         monkeypatch, FixedSummarizer("Ретроспектива 12 сентября в 14:00.")
     ) as test_client:
@@ -113,31 +116,31 @@ def ok_app(monkeypatch) -> Iterator[TestClient]:
 
 @pytest.fixture
 def paused_app(monkeypatch) -> Iterator[TestClient]:
-    """Приложение, где воркер спит (retry 30с): детерминированные проверки
-    «до готовности» — без гонок с фоновой догонкой."""
+    """The application where the worker sleeps (retry 30 s): the deterministic
+    "before ready" checks — without races with the background catch-up."""
     with _make_client(
         monkeypatch, FixedSummarizer("Ретроспектива 12 сентября в 14:00."), "30",
         notify=False,
     ) as test_client:
-        # Осадка: даём петлям дойти до сна (back-off 30 с). Save, случись
-        # В ПЕРВОЙ итерации summary-петли (до того, как она уснёт),
-        # обрабатывается немедленно — и «пауза» флейкает под нагрузкой:
-        # заметка оказывается 'ok' вместо pending (фаза 2, аппрув пула 8;
-        # тот же класс гонки, что и notifier-флейк — аппрув пула 3).
+        # The settlement: let the loops reach the sleep (a back-off of 30 s). The save,
+        # if it happens
+        # in the FIRST iteration of the summary loop (before it falls asleep),
+        # is processed immediately — and the "pause" flakes under the load:
+        # the note turns out to be 'ok' instead of pending (phase 2, the approval of
         time.sleep(0.5)
         yield test_client
 
 
 @pytest.fixture
 def dead_app(monkeypatch) -> Iterator[TestClient]:
-    """Приложение с отказ-суммаризатором (деградация, back-off)."""
+    """The application with a failing summarizer (the degradation, the back-off)."""
     with _make_client(monkeypatch, FailingSummarizer()) as test_client:
         yield test_client
 
 
 def _create(client: TestClient, token: str, text: str) -> dict:
-    """Создание заметки через REST по клиентскому контракту (решение №9,
-    follow-up 5b): title обязателен (≤5 слов) — иначе 422."""
+    """The creation of a note through REST by the client contract (the decision №9,
+    the follow-up 5b): the title is mandatory (≤5 words) — otherwise 422."""
     response = client.post(
         "/notes", json={"text": text, "title": "Ретроспектива офиса"},
         headers={"Authorization": f"Bearer {token}"},
@@ -151,7 +154,7 @@ def _health(client: TestClient) -> dict:
 
 
 def _wait_until(fn: Callable[[], bool], timeout: float = 5.0) -> bool:
-    """Поллинг события фонового воркера (он крутится с PENDING_RETRY_SEC=0)."""
+    """The polling of the background worker event (it spins with PENDING_RETRY_SEC=0)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if fn():
@@ -160,53 +163,53 @@ def _wait_until(fn: Callable[[], bool], timeout: float = 5.0) -> bool:
     return False
 
 
-# --- save не блокируется, суммаризация только фоновая -------------------------
+# --- the save does not block, the summarization is background only --------------
 
 
 def test_save_returns_immediately_in_mode_b(paused_app, token) -> None:
-    """Контракт режима «Б»: save отвечает сразу, воркер ещё не пытался."""
+    """The contract of mode "B": the save answers immediately, the worker has not tried yet."""
     result = _create(paused_app, token, NOTE_TEXT)
-    # Фаза 8: контракт без warning — векторизация тоже фоновая.
+    # Phase 8: the contract without a warning — the vectorization is background as well.
     assert {"id", "stored", "summary_pending"} <= set(result)
     note = paused_app.get(
         "/notes/1", headers={"Authorization": f"Bearer {token}"}
     ).json()
     assert note["summary_status"] == "pending"
-    # fallback-усечение до готовности: первые MAX_SUMMARY_CHARS символов
+    # the fallback truncation until ready: the first MAX_SUMMARY_CHARS characters
     assert note["summary"] == NOTE_TEXT[:150]
     assert note["summary"] != ""
     body = _health(paused_app)
-    assert body["pending_summary"] == 1  # заметка стоит в очереди на суммаризацию
-    assert body["pending_vector"] == 1  # и в очереди на векторизацию тоже (Фаза 8)
-    assert body["summarizer_ok"] is None  # воркер ещё не генерировал
+    assert body["pending_summary"] == 1  # the note stands in the queue for the summarization
+    assert body["pending_vector"] == 1  # and in the queue for the vectorization as well (Phase 8)
+    assert body["summarizer_ok"] is None  # the worker has not generated yet
 
 
 def test_notifier_wakes_worker_without_blocking_save(monkeypatch, token) -> None:
-    """Notifier: save отвечает сразу (не блокируется), но воркер догоняет
-    немедленно — даже при большом back-off (retry 30с)."""
+    """The notifier: the save answers immediately (it does not block), but the worker
+    catches up immediately — even with a large back-off (retry 30 s)."""
     with _make_client(
         monkeypatch, FixedSummarizer("Ретроспектива 12 сентября в 14:00."), "30",
         notify=True,
     ) as test_client:
-        # Осадка: даём summary-петле дойти до wait(). Save, случись В ПЕРВОЙ
-        # итерации петли (до clear()), теряет notify — петля уходит в 30-с
-        # back-off и тест «мгновенной догонки» флейкает под нагрузкой полного
-        # прогона (фаза 2, аппрув пула 3; структурный фикс lost-wakeup — пул 6).
+        # The settlement: let the summary loop reach wait(). The save, if it happens
+        # in the FIRST iteration of the loop (before clear()), loses the notify — the
+        # loop goes into a 30 s
+        # back-off and the "instant catch-up" test flakes under the load of a full
         time.sleep(0.5)
         result = _create(test_client, token, NOTE_TEXT)
-        assert result["summary_pending"] is True  # save не ждал суммаризацию
-        # воркер догоняет сразу (notifier), не дожидаясь 30с back-off
+        assert result["summary_pending"] is True  # the save did not wait for the summarization
+        # the worker catches up at once (the notifier), without waiting for the 30 s back-off
         assert _wait_until(
             lambda: test_client.get(
                 "/notes/1", headers={"Authorization": f"Bearer {token}"}
             ).json()["summary_status"] == "ok",
-            # 10 с с запасом; суть теста — «не дожидаясь 30с back-off» — сохранена.
+            # 10 s with a margin; the essence of the test — "without waiting for the 30 s back-off" — is kept.
             timeout=10.0,
         )
 
 
 def test_worker_backfills_summary_and_health(ok_app, token) -> None:
-    """Воркер доводит pending → ok; /health отражает исход и пустую очередь."""
+    """The worker brings pending → ok; /health reflects the source and the empty queue."""
     _create(ok_app, token, NOTE_TEXT)
     assert _wait_until(
         lambda: _health(ok_app)["pending_summary"] == 0
@@ -219,7 +222,7 @@ def test_worker_backfills_summary_and_health(ok_app, token) -> None:
 
 
 def test_summary_visible_in_get_list_search(ok_app, token) -> None:
-    """После догонки все выдачи отдают настоящее суммари вместо усечения."""
+    """After the catch-up all the issuances give the real summary instead of the truncation."""
     _create(ok_app, token, NOTE_TEXT)
     expected = "Ретроспектива 12 сентября в 14:00."
     assert _wait_until(
@@ -246,12 +249,12 @@ def test_summary_visible_in_get_list_search(ok_app, token) -> None:
     assert hit["summary"] == expected
     assert hit["summary_status"] == "ok"
     assert hit["snippet"].startswith("Интеграция офиса")
-    assert "warning" in found  # offline-векторизация: поиск FTS-only
+    assert "warning" in found  # the offline vectorization: the FTS-only search
 
 
 def test_update_resets_to_pending(paused_app, token) -> None:
-    """memory_update: суммари старого текста невалидно → pending + fallback
-    (детерминировано: воркер на паузе, догонка — в следующем тесте)."""
+    """memory_update: the summary of the old text is invalid → pending + fallback
+    (deterministically: the worker is paused, the catch-up is in the next test)."""
     _create(paused_app, token, NOTE_TEXT)
     updated = paused_app.put(
         "/notes/1",
@@ -268,7 +271,7 @@ def test_update_resets_to_pending(paused_app, token) -> None:
 
 
 def test_update_backfilled_by_worker(ok_app, token) -> None:
-    """После update воркер догоняет суммари уже по новому тексту."""
+    """After the update the worker catches up the summary already by the new text."""
     _create(ok_app, token, NOTE_TEXT)
     ok_app.put(
         "/notes/1",
@@ -282,61 +285,68 @@ def test_update_backfilled_by_worker(ok_app, token) -> None:
     )
 
 
-# --- отказ суммаризатора: fallback + pending + повтор --------------------------
+# --- the failure of the summarizer: fallback + pending + a retry -----------------
 
 
 def test_failure_keeps_fallback_and_pending(dead_app, token) -> None:
-    """Отказ генерации: усечение остаётся, status pending, health — False."""
+    """A generation failure: the truncation stays, the status is pending, the health — False."""
     _create(dead_app, token, NOTE_TEXT)
     assert _wait_until(lambda: _health(dead_app)["summarizer_ok"] is False)
     body = _health(dead_app)
-    assert body["pending_summary"] == 1  # очередь не разгребена
+    assert body["pending_summary"] == 1  # the queue is not cleared
     note = dead_app.get(
         "/notes/1", headers={"Authorization": f"Bearer {token}"}
     ).json()
     assert note["summary_status"] == "pending"
-    assert note["summary"] == NOTE_TEXT[:150]  # fallback-усечение
+    assert note["summary"] == NOTE_TEXT[:150]  # the fallback truncation
     assert note["summary"] != ""
 
 
 def test_failure_is_retried_by_worker(dead_app, token) -> None:
-    """Очередь не бросается при отказе: воркер продолжает попытки (back-off).
+    """The queue is not abandoned on a failure: the worker keeps trying (the
+    back-off).
 
-    lsbdef-0010: ждём наблюдаемое состояние — счётчик попыток воркера дошёл до
-    двух, а не «плюс одна от снимка»: при PENDING_RETRY_SEC=0 очередь
-    выгребается мгновенно, и к моменту снимка разрыв слота summary уже мог
-    открыться (три нетранзиентных отказа → пауза 900 с). Тогда следующей
-    попытки в окне теста нет, снимок «до» устаревает и тест краснеет ложно.
-    До открытия разрыва попыток заведомо не меньше трёх — состояние наблюдаемо.
+    lsbdef-0010: we wait for an observable state — the worker's attempt
+    counter has reached two, and not "plus one from the snapshot": with
+    PENDING_RETRY_SEC=0 the queue is drained instantly, and by the moment of
+    the snapshot the summary slot gap could already have opened (three
+    non-transient failures → a pause of 900 s). Then there is no next attempt
+    in the window of the test, the "before" snapshot gets stale and the test
+    goes red falsely. Before the gap of the attempts opens there are surely
+    at least three attempts — the state is observable.
     """
     _create(dead_app, token, NOTE_TEXT)
     assert _wait_until(lambda: _health(dead_app)["summarizer_ok"] is False)
     fake = dead_app.app.state.services.summary  # FailingSummarizer (DI)
-    # следующая попытка не позднее back-off (PENDING_RETRY_SEC=0 — мгновенно)
+    # the next attempt is not later than the back-off (PENDING_RETRY_SEC=0 — instantly)
     assert _wait_until(lambda: len(fake.calls) >= 2, timeout=3.0)
     note = dead_app.get(
         "/notes/1", headers={"Authorization": f"Bearer {token}"}
     ).json()
-    assert note["summary_status"] == "pending"  # по-прежнему не догнали
+    assert note["summary_status"] == "pending"  # still not caught up
 
 
 def test_failure_logs_summary_failed_event(dead_app, token, caplog) -> None:
-    """Хвост Фазы 5: отказ генерации — WARNING event=summary_failed (note_id).
+    """The tail of Phase 5: a generation failure — a WARNING event=summary_failed
+    (note_id).
 
-    Наблюдаемость деградации: молчаливый `continue` не отличить в логах от
-    пустой очереди; воркер теперь громко говорит, ЧТО и ДЛЯ какой заметки
-    не смог сгенерировать (наблюдаемость E2E-находки F1).
+    The observability of the degradation: a silent `continue` cannot be told
+    apart from an empty queue in the logs; now the worker says loudly WHAT
+    and FOR WHICH note it failed to generate (the observability of the E2E
+    finding F1).
 
-    lsbdef-0010: ждём САМО событие журнала (наблюдаемое состояние), а не новую
-    попытку «плюс одна от снимка»: при PENDING_RETRY_SEC=0 разрыв слота summary
-    мог открыться до снимка (пауза 900 с) — нового события в окне теста не
-    было бы. Контекст caplog открыт ДО сохранения: событие первого отказа
-    ловится детерминированно (оно есть всегда — до разрыва три отказа).
+    lsbdef-0010: we wait for the log event ITSELF (an observable state), and
+    not for a new attempt "plus one from the snapshot": with
+    PENDING_RETRY_SEC=0 the summary slot gap could open before the snapshot
+    (a pause of 900 s) — there would be no new event in the window of the
+    test. The caplog context is opened BEFORE the save: the event of the
+    first failure is caught deterministically (it is always there — there are
+    three failures before the gap).
     """
     with caplog.at_level(logging.WARNING, logger="app"):
         _create(dead_app, token, NOTE_TEXT)
         assert _wait_until(lambda: _health(dead_app)["summarizer_ok"] is False)
-        # воркер крутится с PENDING_RETRY_SEC=0 — событие отказа мгновенно
+        # the worker spins with PENDING_RETRY_SEC=0 — the failure event is instant
         assert _wait_until(
             lambda: any(
                 r.__dict__.get("event") == "summary_failed" for r in caplog.records
@@ -352,14 +362,14 @@ def test_failure_logs_summary_failed_event(dead_app, token, caplog) -> None:
 
 
 def test_mcp_and_rest_share_summary_outputs(ok_app, token) -> None:
-    """Один service-слой (ARCH §1): REST и MCP-инструменты дают одно поведение."""
+    """One service layer (ARCH §1): REST and the MCP tools give one behaviour."""
     _create(ok_app, token, NOTE_TEXT)
     assert _wait_until(
         lambda: ok_app.get(
             "/notes/1", headers={"Authorization": f"Bearer {token}"}
         ).json()["summary_status"] == "ok"
     )
-    # MCP-инструменты должны видеть ту же строку через сервисы напрямую
+    # the MCP tools must see the same string through the services directly
     services = ok_app.app.state.services
     result = services.notes.list()
     assert result["items"][0]["summary"] == "Ретроспектива 12 сентября в 14:00."

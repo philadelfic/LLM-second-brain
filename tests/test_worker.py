@@ -29,9 +29,10 @@ from fakes import (
 
 from app.config import get_settings
 from app.services.classifier import Classification
+from app.services.jobs import MAX_INTERVAL_SEC, next_interval
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
-from app.services.worker import MAX_INTERVAL_SEC, BackgroundWorker, next_interval
+from app.services.worker import BackgroundWorker
 from app.storage import vectors
 from app.storage.db import init_db, session, transaction
 
@@ -716,21 +717,23 @@ def test_judge_interval_starts_at_configured(settings) -> None:
 
 def test_title_dogen_generates_and_truncates(settings) -> None:
     """Title-догенерация (решение №9): миграционная заметка (title IS NULL) →
-    думающий вызов слота summary → результат обрезан до TITLE_MAX_WORDS слов,
-    запись title."""
+    думающий вызов слота summary → валидный результат записан дословно.
+    3.10.0 (P-16): механической обрезки больше нет — форму заголовка
+    (≤5 слов, без markdown/кавычек) держит валидатор и ремонт в том же
+    треде (tests/test_title_repair.py); воркер пишет только валидный."""
     notes = NoteService(settings, FailingEmbedder())
     saved = notes.save("заметка без названия")  # легаси-путь → title=NULL
     worker = make_worker(
         settings,
         HashEmbedder(8),
-        FixedSummarizer("один два три четыре пять шесть семь"),
+        FixedSummarizer("один два три четыре пять"),
     )
     assert worker.process_title_pending() == 1
     with session(settings) as conn:
         row = conn.execute(
             "SELECT title FROM notes WHERE id = ?", (saved["id"],)
         ).fetchone()
-    assert row["title"] == "один два три четыре пять"  # ≤5 слов
+    assert row["title"] == "один два три четыре пять"  # валидный — дословно
     assert len(row["title"].split()) == 5
 
 
