@@ -369,6 +369,11 @@ SLOT_MIGRATION_REVERSE: dict[str, str] = {
 # The journal event of the migration (`slot_migrated`).
 SLOT_MIGRATION_EVENT = "slot_migrated"
 
+# The journal event of a FAILED migration at the start (`slot_migration_failed`).
+# The failure must be distinguishable from the success BY THE NAME of the event
+# (the style of the worker's journal: `promotion_failed`, `classify_crashed`).
+SLOT_MIGRATION_FAILED_EVENT = "slot_migration_failed"
+
 # The meta key of the forward run: the ids of the rows it moved — the reverse
 # restores exactly them ("only the rows that were moved forward", the design,
 # B5). The meta table is the project's stamp table (the embedding meta, the
@@ -741,9 +746,10 @@ def migrate_slots_at_startup(settings: Settings) -> dict:
         logging.getLogger("app").warning(
             "worker_jobs.slot: the migration at the start failed",
             extra={
-                "event": SLOT_MIGRATION_EVENT,
+                "event": SLOT_MIGRATION_FAILED_EVENT,
                 "job": "migration",
                 "direction": "forward",
+                "reason": "error",
                 "error": str(exc),
             },
         )
