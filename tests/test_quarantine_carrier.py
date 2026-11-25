@@ -86,7 +86,8 @@ def _carrier_row(settings, operation: str, note_id: int) -> dict:
         row = conn.execute(
             "SELECT id, slot, kind, note_id, payload, status, attempts, "
             "last_outcome, last_error, attention_at "
-            "FROM worker_jobs WHERE slot = ? AND kind = ? AND note_id = ?",
+            "FROM worker_jobs WHERE slot = ? AND kind = ? AND note_id = ? "
+            "ORDER BY id DESC LIMIT 1",
             (operation, operation, note_id),
         ).fetchone()
     return dict(row) if row is not None else {}
@@ -269,12 +270,19 @@ def test_summary_queue_empty_ignores_carriers(tmp_path, monkeypatch) -> None:
     """Only frozen notes → the queue is EMPTY for the loop (no busy-loop)."""
     settings = _settings(tmp_path, monkeypatch)
     summarize_id = _seed_note(settings)  # summary_status='pending'
-    title_id = _seed_note(settings, title=None)
+    # summary_status='ok': this note's ONLY work is the title. The works are
+    # independent — a pending summary here would keep the queue non-empty even
+    # with the title frozen (see the mixed-works tests below).
+    title_id = _seed_note(settings, title=None, summary_status="ok")
     worker = _worker(settings)
     worker._quarantine_note("summarize", summarize_id, "empty")
     worker._quarantine_note("title", title_id, "format")
     assert worker._summary_queue_empty() is True
     assert worker._summary_queue_stat()["pending"] == 0
+    # The live pre-sleep rechecks of the split loops (review I-1): frozen-only
+    # queues are EMPTY for each loop's own predicate.
+    assert worker._title_queue_empty() is True
+    assert worker._summarize_queue_empty() is True
 
 
 # --- the release protocols ---------------------------------------------------
@@ -426,3 +434,184 @@ def test_note_service_roundtrip(tmp_path, monkeypatch) -> None:
     notes.save("обычная заметка")
     worker = _worker(settings)
     assert worker._summarize_queue_stat()["pending"] == 1
+
+
+# --- the fix cycle 1 (review e2-w2-w) ----------------------------------------
+
+
+def test_title_queue_empty_ignores_carrier(tmp_path, monkeypatch) -> None:
+    """Single title-work note frozen by a title carrier → the title queue EMPTY.
+
+    The live pre-sleep recheck of the title loop (review I-1): the frozen note
+    is not the loop's work, so `queue_empty` must not report phantom work.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(settings, title=None, summary_status="ok")
+    worker = _worker(settings)
+    worker._quarantine_note("title", note_id, "format")
+    assert worker.process_title_pending() == 0
+    assert worker._title_queue_stat()["pending"] == 0
+    assert worker._title_queue_empty() is True
+
+
+def test_summarize_queue_empty_ignores_carrier(tmp_path, monkeypatch) -> None:
+    """Single pending note frozen by a summarize carrier → the queue EMPTY.
+
+    The live pre-sleep recheck of the summarize loop (review I-1).
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(settings, summary_status="pending")
+    worker = _worker(settings)
+    worker._quarantine_note("summarize", note_id, "empty")
+    assert worker.process_summary_pending() == 0
+    assert worker._summarize_queue_stat()["pending"] == 0
+    assert worker._summarize_queue_empty() is True
+
+
+def test_summary_stat_counts_mixed_frozen_note(tmp_path, monkeypatch) -> None:
+    """`title IS NULL` + a summarize carrier → the TITLE work still counts.
+
+    The works are independent (review I-2, AC-40.9 on the SQL level): the
+    summarize freeze must not drop the note's title work from the `summary`
+    aggregate — `pending` equals the number of the sample rows.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(settings, title=None, summary_status="pending")
+    worker = _worker(settings, FixedSummarizer("Заголовок три слова"))
+    worker._quarantine_note("summarize", note_id, "empty")
+    assert worker._summary_queue_stat()["pending"] == 1
+    assert worker._summary_queue_empty() is False
+    assert worker._title_queue_stat()["pending"] == 1
+    assert worker.process_title_pending() == 1
+
+
+def test_summary_stat_counts_mixed_frozen_note_mirror(tmp_path, monkeypatch) -> None:
+    """A title carrier + a pending summary → the SUMMARIZE work still counts."""
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(settings, title=None, summary_status="pending")
+    worker = _worker(settings, FixedSummarizer("фикс-суммари."))
+    worker._quarantine_note("title", note_id, "format")
+    assert worker._summary_queue_stat()["pending"] == 1
+    assert worker._summarize_queue_stat()["pending"] == 1
+    assert worker.process_summary_pending() == 1
+
+
+def test_quarantine_fingerprints_processed_text(tmp_path, monkeypatch) -> None:
+    """The fingerprint comes from the PROCESSED text, not the current one.
+
+    An edit inside the model-call window (review M-1): the note already
+    carries T2 when the carrier is frozen for the failed T1 — the next process
+    step must release it (`reason = edit`) and run the note; a current-text
+    fingerprint would keep it frozen until a manual release.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings, FixedSummarizer("фикс-суммари."))
+    note_id = _seed_note(settings, text="текст вызова T1")
+    with session(settings) as conn, transaction(conn):
+        conn.execute(
+            "UPDATE notes SET text = 'текст после правки T2' WHERE id = ?",
+            (note_id,),
+        )
+    worker._quarantine_note(
+        "summarize",
+        note_id,
+        "empty",
+        Violation(kind="empty"),
+        text="текст вызова T1",
+    )
+    row = _carrier_row(settings, "summarize", note_id)
+    payload = json.loads(row["payload"])
+    assert payload["note_text_fp"] == _note_text_fingerprint("текст вызова T1")
+    assert worker.process_summary_pending() == 1
+    row = _carrier_row(settings, "summarize", note_id)
+    assert row["status"] == "done"
+    with session(settings) as conn:
+        status = conn.execute(
+            "SELECT summary_status FROM notes WHERE id = ?", (note_id,)
+        ).fetchone()["summary_status"]
+    assert status == "ok"
+
+
+def test_quarantine_job_skips_non_pending_row(tmp_path, monkeypatch, caplog) -> None:
+    """A `done` row is not frozen: `attention: False`, no `job_attention` event.
+
+    The freeze is a conditional UPDATE (review M-2): a row that left `pending`
+    is nobody's to freeze — reporting success would lie to the wave-3 handlers.
+    """
+    settings = _settings(tmp_path, monkeypatch, SLOT_MAX_ATTEMPTS="3")
+    caplog.set_level(logging.INFO, logger="app")
+    worker = _worker(settings)
+    note_id = _seed_note(settings)
+    with session(settings) as conn, transaction(conn):
+        cursor = conn.execute(
+            "INSERT INTO worker_jobs (slot, kind, note_id, status) "
+            "VALUES ('judge', 'dedup', ?, 'done')",
+            (note_id,),
+        )
+        job_id = int(cursor.lastrowid or 0)
+    result = worker._quarantine_job(
+        job_id, "bad_marker", Violation(kind="bad_marker")
+    )
+    assert result["attention"] is False
+    row = _job_by_id(settings, job_id)
+    assert row["status"] == "done"
+    assert row["attention_at"] is None
+    assert row["last_outcome"] is None
+    assert _attention_events(caplog, "job_attention") == []
+
+
+def test_reclass_row_is_not_a_carrier(tmp_path, monkeypatch) -> None:
+    """A reclass task (`slot='classify'`, `kind='reclass'`) released → pending.
+
+    The carrier test is the row's OWN pair (`kind` in `_NOTE_CARRIER_OPS` AND
+    `slot = kind`): a reclass row fails the kind membership and returns to its
+    queue — the release must NOT close it (review M-3; a mutant that closes
+    such a row fails this test).
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings)
+    note_id = _seed_note(settings)
+    with session(settings) as conn, transaction(conn):
+        cursor = conn.execute(
+            "INSERT INTO worker_jobs (slot, kind, note_id) "
+            "VALUES ('classify', 'reclass', ?)",
+            (note_id,),
+        )
+        job_id = int(cursor.lastrowid or 0)
+    worker._quarantine_job(job_id, "bad_label", Violation(kind="bad_label"))
+    assert worker.release_attention(job_id)["released"] is True
+    row = _job_by_id(settings, job_id)
+    assert row["status"] == "pending"
+    assert row["attention_at"] is None
+
+
+def test_release_returns_note_to_work(tmp_path, monkeypatch) -> None:
+    """After the carrier release the note is processed by the same run.
+
+    The operator release returns the note to work, not just closes the row
+    (review M-3, brief-coder-e2: the «release returns to work» case).
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings, FixedSummarizer("фикс-суммари."))
+    note_id = _seed_note(settings)
+    worker._quarantine_note("summarize", note_id, "empty")
+    job_id = _carrier_id(settings, "summarize", note_id)
+    assert worker.release_attention(job_id)["released"] is True
+    assert worker.process_summary_pending() == 1
+    with session(settings) as conn:
+        status = conn.execute(
+            "SELECT summary_status FROM notes WHERE id = ?", (note_id,)
+        ).fetchone()["summary_status"]
+    assert status == "ok"
+
+
+def test_quarantine_note_missing_note_creates_no_row(tmp_path, monkeypatch) -> None:
+    """A nonexistent note: no orphan carrier row, `attention: False` (N-2)."""
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings)
+    result = worker._quarantine_note("summarize", 999999, "empty")
+    assert result["attention"] is False
+    assert result["found"] is False
+    with session(settings) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM worker_jobs").fetchone()[0]
+    assert count == 0

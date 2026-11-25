@@ -178,7 +178,6 @@ from app.services.jobs import (
     JobSpec,
     build_job_specs,
     gated_queue_stat,
-    next_interval,
     queue_snapshot,
     run_loop,
 )
@@ -389,6 +388,11 @@ def _note_carrier_free_sql(operation: str, note_ref: str = "notes.id") -> str:
             alias; the qualification is mandatory: the bare `id` inside the
             subquery would resolve to `worker_jobs.id`, not to the outer note).
     """
+    if operation not in _NOTE_CARRIER_OPS:
+        # An out-of-set value would build a carrier pair (slot = kind = value)
+        # that `_release_attention` does not recognize as a carrier — the row
+        # would hang `pending` forever after the release (review N-3).
+        raise ValueError(f"unsupported carrier operation: {operation!r}")
     return (
         "NOT EXISTS (SELECT 1 FROM worker_jobs q "
         f"WHERE q.slot = '{operation}' AND q.kind = '{operation}' "
@@ -2193,6 +2197,7 @@ class BackgroundWorker:
         reason: str,
         violation: Violation | None = None,
         rounds: int = 0,
+        text: str | None = None,
     ) -> dict:
         """Freeze a note-carrier row (release 3.10.0, P-17/D-4; design §4.5).
 
@@ -2208,6 +2213,14 @@ class BackgroundWorker:
                     NOT written to the database. The caller resolves this AFTER the
                     repair loop (the carrier chooses the calling side — D-4(a)); the
                     loop itself knows nothing of the carriers.
+
+                    `text` — the text the model FAILED on (the processed version the
+                    caller still holds); the fingerprint is taken from it, NOT from
+                    the note's current text: an edit inside the model-call window
+                    must keep the processed version as the quarantine's baseline,
+                    or the edit protocol would never see a mismatch. None (the
+                    default) — the note's current text, as before. A missing note
+                    creates NO row (nothing would ever close it) — `found: False`.
         """
         self._ensure_job_table()
         masked = self._mask_detail(
@@ -2219,6 +2232,10 @@ class BackgroundWorker:
             note = conn.execute(
                 "SELECT text FROM notes WHERE id = ?", (note_id,)
             ).fetchone()
+            if note is None:
+                # No orphan row (review N-2): neither the carriers' hygiene
+                # nor the retention delete would ever close it.
+                return {"note_id": note_id, "found": False, "attention": False}
             payload = json.dumps(
                 {
                     "reason": reason,
@@ -2227,7 +2244,7 @@ class BackgroundWorker:
                     "got": violation.got if violation is not None else None,
                     "rounds": rounds,
                     "note_text_fp": _note_text_fingerprint(
-                        note["text"] if note is not None else None
+                        text if text is not None else note["text"]
                     ),
                 },
                 ensure_ascii=False,
@@ -2277,7 +2294,10 @@ class BackgroundWorker:
                     directly, it does not count attempts). The row's payload is
                     MERGED, not overwritten: the pair identity (`older_id`,
                     `candidate_id`, the stamps) must survive — the attention lists and
-                    the pair-review protocol read it.
+                    the pair-review protocol read it. A row that has left `pending`
+                    (done/cancelled) is NOT frozen: `attention: False` and no
+                    `job_attention` event — a freeze that reports success on a row
+                    the loop no longer owns would lie to the attention handlers.
         """
         self._ensure_job_table()
         masked = self._mask_detail(
@@ -2301,7 +2321,7 @@ class BackgroundWorker:
                     "rounds": rounds,
                 }
             )
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE worker_jobs SET attempts = ?, last_outcome = ?, "
                 "last_error = ?, payload = ?, attention_at = "
                 "strftime('%Y-%m-%dT%H:%M:%SZ','now'), updated_at = "
@@ -2315,10 +2335,16 @@ class BackgroundWorker:
                     job_id,
                 ),
             )
+            frozen = cursor.rowcount > 0
             slot = row["slot"]
             kind = row["kind"]
             note_id = row["note_id"]
             older_id = payload.get("older_id")
+        if not frozen:
+            # The row left `pending` before the freeze landed: nothing was
+            # written, the row keeps its status — report it honestly (no
+            # `job_attention` in the journal, no `attention: True`).
+            return {"job_id": job_id, "attempts": 0, "attention": False}
         owner = self._task_operation(slot, kind)
         self._log_attention_event(
             "job_attention",
@@ -2339,9 +2365,11 @@ class BackgroundWorker:
                     `operation` are compared by the stored text fingerprint with the
                     note's CURRENT text; a mismatch means the reason is gone —
                     `_release_attention(..., "edit")` (which CLOSES the carrier row).
-                    A note gone from the living (trash) is the purge's case
-                    (`_purge_done_jobs`), not the edit's — skipped here. No model
-                    calls. Returns the released count.
+                    A note in the trash goes through the SAME comparison (the JOIN
+                    does not filter `deleted_at`): an edited trashed note is
+                    released here too — harmless, the row closes either way; the
+                    UNedited trashed ones are the purge's case (`_purge_done_jobs`).
+                    No model calls. Returns the released count.
         """
         self._ensure_job_table()
         with session(self._settings) as conn:
@@ -3098,15 +3126,20 @@ class BackgroundWorker:
                     The same for the quarantine carriers (release 3.10.0, P-17/D-4):
                     a note frozen by a summarize/title carrier is not the loop's work
                     — the carrier predicate (one fragment, `_note_carrier_free_sql`)
-                    excludes it from the count.
+                    excludes it from the count. The predicate is PER WORK: each
+                    branch of the note's condition carries its own operation's
+                    predicate — a note frozen for ONE operation still counts its
+                    other work (AC-40.9: `pending` equals the number of the
+                    sample rows).
         """
         self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT (SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL "
-                "  AND (title IS NULL OR summary_status = 'pending') "
-                f"  AND {_note_carrier_free_sql(SUMMARIZE_JOB)} "
+                "  AND ((title IS NULL "
                 f"  AND {_note_carrier_free_sql(TITLE_JOB)}) "
+                "  OR (summary_status = 'pending' "
+                f"  AND {_note_carrier_free_sql(SUMMARIZE_JOB)}))) "
                 "+ (SELECT COUNT(*) FROM worker_jobs "
                 "  WHERE slot = 'summary' AND status = 'pending' "
                 "  AND attention_at IS NULL) AS c"
@@ -3134,13 +3167,21 @@ class BackgroundWorker:
                     predicate is the title work ONLY — the summarization and
                     the merge have their own predicates (each loop takes its
                     own work; a failure of one operation does not stop the
-                    others).
+                    others). A note frozen by a title carrier is not the
+                    loop's work — the carrier predicate (one fragment,
+                    `_note_carrier_free_sql`, release 3.10.0, P-17/D-4)
+                    excludes it: a frozen-only queue is EMPTY for the loop
+                    (the design §4.5, the pre-sleep rechecks).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE title IS NULL "
-                "AND deleted_at IS NULL"
+                "AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(TITLE_JOB)}"
             ).fetchone()
         return int(row[0]) == 0 or self._operation_blocked("title")
 
@@ -3150,13 +3191,21 @@ class BackgroundWorker:
 
                     The summarize queue of the split summary cycle (release
                     3.9.0, LSBN-S-6): its own predicate — the pending
-                    summarizations only.
+                    summarizations only. A note frozen by a summarize
+                    carrier is not the loop's work — the carrier predicate
+                    (one fragment, `_note_carrier_free_sql`, release 3.10.0,
+                    P-17/D-4) excludes it: a frozen-only queue is EMPTY for
+                    the loop (the design §4.5, the pre-sleep rechecks).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE summary_status = 'pending' "
-                "AND deleted_at IS NULL"
+                "AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)}"
             ).fetchone()
         return int(row[0]) == 0 or self._operation_blocked("summarize")
 
@@ -3450,9 +3499,15 @@ class BackgroundWorker:
         self._ensure_job_table()
         slot_values = self._queue_slot_values(SLOT_SUMMARY, "merge")
         bindings = ", ".join("?" * len(slot_values))
+        # Per-work predicates (AC-40.9: `pending` equals the number of the
+        # sample rows): the title work and the summarize work are independent —
+        # a note frozen for ONE of them still counts the other (a whole-note
+        # AND of the two predicates would drop a mixed note from the counter).
         notes_free = (
-            f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)} "
-            f"AND {_note_carrier_free_sql(TITLE_JOB)}"
+            "AND ((title IS NULL "
+            f"AND {_note_carrier_free_sql(TITLE_JOB)}) "
+            "OR (summary_status = 'pending' "
+            f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)}))"
         )
         with session(self._settings) as conn:
             row = conn.execute(
