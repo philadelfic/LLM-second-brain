@@ -1,20 +1,20 @@
-"""Ограниченная остановка (LSBN-D-16): SIGTERM должен убивать процесс.
+""A bounded shutdown (LSBN-D-16): SIGTERM must kill the process.
 
-Прод 12.11: uvicorn остановил HTTP-слушатель в 18:56:32Z, но поток воркера,
-заблокированный на LLM-вызове (asyncio.to_thread, read timeout до 900 с),
-держал процесс ещё 20+ минут — контейнер "Up", HTTP мёртв,
-restart=unless-stopped не срабатывала, алерта нет (тихий отказ памяти).
-Фикс (app/shutdown.py + lifespan в app/main.py): петли отменяются до
-"Application shutdown complete", бюджет SHUTDOWN_TIMEOUT_SEC ждёт задачи,
-grace ждёт занятые потоки исполнителя, затем принудительный выход
-(событие shutdown_forced в журнале, код 0). SQLite транзакционен:
-закоммиченное переживает рестарт, pending-статусы догоняются (ARCH §3.4).
+Prod 12.11: uvicorn stopped the HTTP listener at 18:56:32Z, but the worker's thread,
+blocked on an LLM call (asyncio.to_thread, a read timeout up to 900 s),
+kept the process alive for 20+ more minutes — the container is "Up", HTTP is dead,
+restart=unless-stopped did not fire, there is no alert (a silent memory failure).
+The fix (app/shutdown.py + the lifespan in app/main.py): the loops are cancelled before
+"Application shutdown complete", the SHUTDOWN_TIMEOUT_SEC budget waits for the tasks,
+the grace waits for the busy executor threads, then a forced exit
+(the shutdown_forced event in the journal, code 0). SQLite is transactional:
+what is committed survives a restart, the pending statuses catch up (ARCH §3.4).
 
-Три проверки из постановки дефекта:
-- завершение в таймауте: зависший батч не держит остановку дольше бюджета;
-- после остановки слушатель/воркер мертвы: фоновые задачи done, занятых
-  потоков исполнителя нет, принудительный выход не нужен;
-- повторный старт без потери данных: заметка и очереди на месте.
+Three checks from the defect spec:
+- the completion in a timeout: a hung batch does not hold the shutdown longer than the budget;
+- after the shutdown the listener/the worker are dead: the background tasks are done, there are no
+  busy executor threads, no forced exit is needed;
+- a repeated start without data loss: the note and the queues are in place.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from fakes import clear_seeded_skills
 
 
 def _build_client() -> TestClient:
-    """Приложение над тестовой БД conftest (как фикстура client, но вручную)."""
+    """An application over the conftest test DB (like the client fixture, but manually)."""
     settings = get_settings()
     init_db(settings)
     clear_seeded_skills(settings)
@@ -44,8 +44,8 @@ def _build_client() -> TestClient:
 def test_stuck_worker_batch_forces_exit_within_budget(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Завершение в таймауте: поток воркера, зависший на LLM-вызове,
-    не держит остановку — shutdown_forced и принудительный выход (код 0)."""
+    """The completion in a timeout: the worker's thread, hung on an LLM call,
+    does not hold the shutdown — shutdown_forced and a forced exit (code 0)."""
     entered = threading.Event()
     release = threading.Event()
     forced_done = threading.Event()
@@ -63,7 +63,7 @@ def test_stuck_worker_batch_forces_exit_within_budget(
 
     def seam(code: int) -> None:
         forced.append(code)
-        forced_done.set()  # helper отпускает блокировку — teardown портала не ждёт поток
+        forced_done.set()  # the helper releases the lock — the portal teardown does not wait for the thread
 
     monkeypatch.setattr(shutdown, "_force_exit", seam)
     helper = threading.Thread(
@@ -74,8 +74,8 @@ def test_stuck_worker_batch_forces_exit_within_budget(
     try:
         with _build_client() as client:
             assert client.get("/health").status_code == 200
-            # Петля summary дошла до заблокированного вызова (то, что в проде
-            # повисло на HTTP-вызове к слоту).
+            # The summary loop reached the blocked call (the one that in prod
+            # hung on the HTTP call to the slot).
             assert entered.wait(timeout=15)
             started = time.monotonic()
         elapsed = time.monotonic() - started
@@ -88,15 +88,15 @@ def test_stuck_worker_batch_forces_exit_within_budget(
             for record in caplog.records
         )
     finally:
-        release.set()  # не тащим заблокированный поток в соседние тесты
+        release.set()  # we do not drag the blocked thread into the neighbouring tests
         helper.join(timeout=15)
 
 
 def test_clean_shutdown_leaves_no_loops_or_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """После остановки воркер мёртв: все фоновые задачи завершены, занятых
-    потоков исполнителя не осталось, принудительный выход не понадобился."""
+    """After the shutdown the worker is dead: all the background tasks are finished, there are no
+    executor threads left, no forced exit was needed."""
     monkeypatch.setattr(shutdown, "THREAD_GRACE_SEC", 0.3)
     forced: list[int] = []
     monkeypatch.setattr(shutdown, "_force_exit", forced.append)
@@ -107,8 +107,8 @@ def test_clean_shutdown_leaves_no_loops_or_threads(
 
     assert forced == []
     assert all(task is None or task.done() for task in tasks)
-    # Ни одного занятого потока исполнителя — воркер не пишет в журнал
-    # после остановки (в проде 12.11 писал до 19:16Z).
+    # Not a single busy executor thread — the worker does not write to the journal
+    # after the shutdown (in prod on 12.11 it wrote until 19:16Z).
     for _ in range(50):
         if not shutdown._busy_executor_threads():
             break
@@ -119,8 +119,8 @@ def test_clean_shutdown_leaves_no_loops_or_threads(
 def test_restart_after_shutdown_keeps_data(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Повторный старт без потери данных: заметка и pending-очереди живы
-    после остановки (в т.ч. принудительной)."""
+    """A repeated start without data loss: the note and the pending queues are alive
+    after the shutdown (including a forced one)."""
     monkeypatch.setattr(shutdown, "THREAD_GRACE_SEC", 0.3)
     forced: list[int] = []
     monkeypatch.setattr(shutdown, "_force_exit", forced.append)
@@ -146,8 +146,8 @@ def test_restart_after_shutdown_keeps_data(
         assert got.status_code == 200
         body = got.json()
         assert body["text"] == "заметка, переживающая рестарт (LSBN-D-16)"
-        # Работа не потерялась: вектор всё ещё ждёт слот (в тестах LLM
-        # недоступен) — очередь честно видна в /health.
+        # The work is not lost: the vector still waits for the slot (in the tests the LLM
+        # is unavailable) — the queue is honestly visible in /health.
         queues = health.json()["queues"]
         assert queues["vector"]["pending"] == 1
 
@@ -155,7 +155,7 @@ def test_restart_after_shutdown_keeps_data(
 def test_shutdown_timeout_sec_is_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Конфигурация (NFR-6): дефолт 30 с, диапазон 1..30."""
+    """The configuration (NFR-6): the default 30 s, the range 1..30."""
     from app.config import load_settings
 
     required = {

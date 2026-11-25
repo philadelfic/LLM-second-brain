@@ -1,12 +1,12 @@
-"""Флаги областей (№40, релиз 3.2.0): конфигурация, реестр включённых, REST.
+""The area flags (#40, release 3.2.0): the configuration, the registry of the enabled ones, REST.
 
-FR-1.1…FR-1.4: env-флаги `AREA_*_ENABLED` (дефолт «включено») и реестр
-`enabled_areas(settings)` фильтруют `ALL_AREAS`; невалидное значение —
-фатальный старт с перечислением ВСЕХ нарушений (ConfigError, NFR-6), а не
-молчаливое выключение. Сервисы областей при выключенном флаге по-прежнему
-собираются (решение владельца 2026-10-08): операторский REST и слой истории
-должны иметь доступ к данным выключенной области — флаг гейтит поверхность
-MCP, раздел/анонс в инструкции и фоновую петлю `areas`, но не сборку.
+FR-1.1…FR-1.4: the env flags `AREA_*_ENABLED` (the default "enabled") and the registry
+`enabled_areas(settings)` filter `ALL_AREAS`; an invalid value —
+a fatal start with the enumeration of ALL the violations (ConfigError, NFR-6), and not
+a silent switch-off. The area services with a disabled flag are still
+assembled (the owner's decision 2026-10-08): the operator's REST and the history layer
+must have access to the data of the disabled area — the flag gates the surface
+MCP, the section/announce in the instructions and the background loop `areas`, but not the assembly.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from app.transport.mcp import build_mcp
 
 
 def _settings(monkeypatch: pytest.MonkeyPatch, **flags: str):
-    """Пересобрать настройки с флагами областей (кэш снимаем — env меняется)."""
+    """Rebuild the settings with the area flags (we drop the cache — the env changes)."""
     for name, value in flags.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -33,7 +33,7 @@ def _settings(monkeypatch: pytest.MonkeyPatch, **flags: str):
 
 
 def _tool_names(mcp) -> set[str]:
-    """Имена инструментов собранной MCP-поверхности (in-process)."""
+    """The names of the tools of the assembled MCP surface (in-process)."""
     async def _list() -> set[str]:
         return {tool.name for tool in await mcp.list_tools()}
 
@@ -42,7 +42,7 @@ def _tool_names(mcp) -> set[str]:
 
 class TestRegistry:
     def test_defaults_all_enabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Дефолт без правок compose: все четыре области включены и собраны."""
+        """The default without compose edits: all four areas are enabled and assembled."""
         settings = _settings(monkeypatch)
         assert [spec.name for spec in enabled_areas(settings)] == [
             "skills",
@@ -54,11 +54,11 @@ class TestRegistry:
         assert services.skills is not None
         assert services.terms is not None
         assert services.user_facts is not None
-        # LSBN-F-10 (f10-04, §13.11): сервис области логов — тем же правилом.
+        # LSBN-F-10 (f10-04, §13.11): the service of the logs area — by the same rule.
         assert services.logs is not None
 
     def test_every_area_has_settings_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """У каждой области реестра есть имя поля-флага (`settings_flag`)."""
+        """Every area of the registry has a flag field name (`settings_flag`)."""
         settings = _settings(monkeypatch)
         for spec in ALL_AREAS:
             assert spec.settings_flag.startswith("area_")
@@ -69,7 +69,7 @@ class TestDisabledSurface:
     def test_disabled_area_surface_gated(
         self, monkeypatch: pytest.MonkeyPatch, token: str
     ) -> None:
-        """AREA_TERMS_ENABLED=false: нет в реестре/на MCP, но REST работает."""
+        """AREA_TERMS_ENABLED=false: not in the registry/on MCP, but the REST works."""
         settings = _settings(monkeypatch, AREA_TERMS_ENABLED="false")
         assert [spec.name for spec in enabled_areas(settings)] == [
             "skills",
@@ -78,13 +78,13 @@ class TestDisabledSurface:
         ]
 
         services = build_services(settings)
-        # Решение 2026-10-08: сервис собран всегда — данные доступны REST/истории.
+        # The decision 2026-10-08: the service is always assembled — the data is available to the REST/history.
         assert services.terms is not None
         names = _tool_names(build_mcp(settings, services))
         assert not {name for name in names if name.startswith("terms_")}
         assert {"skills_search", "user_search"} <= names
 
-        # REST оператора остаётся полным: запись термина работает.
+        # The operator's REST stays complete: the term record works.
         app = create_app(settings)
         with TestClient(app) as client:
             response = client.post(
@@ -103,7 +103,7 @@ class TestDisabledSurface:
     def test_disabled_logs_area_keeps_service(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """AREA_LOGS_ENABLED=false: агентских ручек нет, сервис собран (§13.11)."""
+        """AREA_LOGS_ENABLED=false: no agent handles, the service is assembled (§13.11)."""
         settings = _settings(monkeypatch, AREA_LOGS_ENABLED="false")
         services = build_services(settings)
         assert services.logs is not None
@@ -114,7 +114,7 @@ class TestDisabledSurface:
 
 class TestInvalidFlag:
     def test_invalid_flag_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Невалидный флаг — фатальный старт; в сообщении ВСЕ нарушения."""
+        """An invalid flag — a fatal start; the message carries ALL the violations."""
         get_settings.cache_clear()
         monkeypatch.setenv("AREA_USER_FACTS_ENABLED", "maybe")
         monkeypatch.setenv("AREA_TERMS_ENABLED", "nope")
@@ -125,9 +125,9 @@ class TestInvalidFlag:
         assert "area_terms_enabled" in message
 
 
-# Флаги областей (порядок — как в реестре) и ядро агентской поверхности:
-# 8 ручек памяти + 2 общие ручки истории (№41) + 1 предупреждения (№12).
-# Ядро гейту области не подлежит.
+# The area flags (the order — as in the registry) and the core of the agent surface:
+# 8 memory handles + 2 common history handles (#41) + 1 warnings (#12).
+# The core is not subject to the area gate.
 _FLAG_NAMES = (
     "AREA_SKILLS_ENABLED",
     "AREA_TERMS_ENABLED",
@@ -135,8 +135,8 @@ _FLAG_NAMES = (
     "AREA_LOGS_ENABLED",
 )
 
-# Области реестра и их агентская поверхность совпадают без поблажек (f10-02:
-# у области логов появились ручки `logs_*` — временное исключение f10-01 снято).
+# The areas of the registry and their agent surface coincide without favours (f10-02:
+# the logs area got the `logs_*` handles — the temporary exception of f10-01 is lifted).
 _CORE_TOOLS = frozenset(
     {
         "memory_search",
@@ -158,7 +158,7 @@ _CORE_TOOLS = frozenset(
 
 
 def _areas_in_surface(names: set[str]) -> set[str]:
-    """Области, чьи ручки фактически зарегистрированы (определяем по префиксу)."""
+    """The areas whose handles are actually registered (we determine them by the prefix)."""
     return {
         spec.name
         for spec in ALL_AREAS
@@ -167,18 +167,18 @@ def _areas_in_surface(names: set[str]) -> set[str]:
 
 
 def test_surface_consistency(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FR-4.1/FR-4.2: состав агентской поверхности детерминированно выводится из флагов.
+    """FR-4.1/FR-4.2: the composition of the agent surface is derived deterministically from the flags.
 
-    Для ВСЕХ комбинаций флагов: области, чьи ручки зарегистрированы, совпадают
-    с реестром `enabled_areas` (ни лишних, ни пропавших), ядро неизменно,
-    сервисы областей собраны всегда (решение 2026-10-08 — сборка от флага не
-    зависит), а та же конфигурация даёт тот же состав.
+    For ALL the combinations of the flags: the areas whose handles are registered coincide
+    with the registry `enabled_areas` (neither extra nor missing), the core is unchanged,
+    the area services are always assembled (the decision 2026-10-08 — the assembly does not
+    depend on the flag), and the same configuration gives the same composition.
     """
     for combo in itertools.product(("true", "false"), repeat=len(_FLAG_NAMES)):
         flags = dict(zip(_FLAG_NAMES, combo))
         settings = _settings(monkeypatch, **flags)
         services = build_services(settings)
-        # Сервис собран всегда: операторский REST и история данных не теряют.
+        # The service is always assembled: the operator's REST and the data history do not lose.
         assert services.skills is not None
         assert services.terms is not None
         assert services.user_facts is not None
@@ -187,9 +187,9 @@ def test_surface_consistency(monkeypatch: pytest.MonkeyPatch) -> None:
         enabled = {spec.name for spec in enabled_areas(settings)}
         assert _areas_in_surface(names) == enabled, flags
         assert _CORE_TOOLS <= names, flags
-        # Лишних ручек нет: всё вне ядра принадлежит ВКЛЮЧЁННОЙ области.
+        # No extra handles: everything outside the core belongs to the ENABLED area.
         prefixes = tuple(f"{area}_" for area in enabled)
         assert all(name.startswith(prefixes) for name in names - _CORE_TOOLS), flags
-        # Детерминизм: та же конфигурация → тот же состав поверхности.
+        # Determinism: the same configuration → the same composition of the surface.
         rebuilt = _tool_names(build_mcp(settings, build_services(settings)))
         assert rebuilt == names, flags

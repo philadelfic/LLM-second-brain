@@ -1,44 +1,44 @@
-"""Тест-сторож «цены осведомлённости» (LSBN-S-2, релиз 3.4.0).
+""The guard test of the "cost of awareness" (LSBN-S-2, release 3.4.0).
 
-Метрика: **(фиксированный блок + выдача за шаг) × число шагов** (бриф 3.4.0:
-кэш чтения нулевой — фикс OWUI 15.10.2026, фиксированный блок платится на
-каждом шаге). Считает `scripts/measure_awareness_cost.py` поверх мест A/B/C
-замера LSBN-F-11; энкодер один на проект — `injection_budget`.
+The metric: **(the fixed block + the output per step) × the number of steps** (the 3.4.0 brief:
+the read cache is zero — the OWUI fix 15.10.2026, the fixed block is paid for on
+every step). It is computed by `scripts/measure_awareness_cost.py` over the A/B/C places
+of the LSBN-F-11 measurement; one encoder per project — `injection_budget`.
 
-Сторож 1 (состав и формула, без I/O): три части присутствуют и согласованы —
-фиксированный блок = A + B + embedded; среднее шага = сумма образцов вызовов;
-итог = (фикс + среднее) × шаги.
+Guard 1 (the composition and the formula, no I/O): the three parts are present and consistent —
+the fixed block = A + B + embedded; the average of a step = the sum of the call samples;
+the total = (the fixed part + the average) × the steps.
 
-Сторож 2 (регресс): итог «до» на эталонном окружении (временная пустая БД,
-встроенные образцы приёмки) не растёт сверх допуска 2 %. Потолок
-перебазирован на финале 3.4.0 (26.10.2026, DEF-1): сокращение выдачи
-(F-13/F-16) должно его СНИЗИТЬ — улучшение проходит свободно; сознательное
-повышение (новое правило в инструкциях) — правкой константы с записью
-причины в progress-журнале релиза, а не тихо.
+Guard 2 (a regression): the "before" total on the reference environment (a temporary empty DB,
+the built-in acceptance samples) does not grow beyond the 2 % tolerance. The ceiling
+was rebased at the 3.4.0 final (26.10.2026, DEF-1): a reduction of the output
+(F-13/F-16) must LOWER it — an improvement passes freely; a deliberate
+increase (a new rule in the instructions) — by editing the constant with a record
+of the reason in the release progress journal, not silently.
 """
 
 from __future__ import annotations
 
 from scripts.measure_awareness_cost import compute_awareness_cost, totals
 
-#: Потолок (эталонное окружение, steps=10). ИСТОРИЯ: «до» 79100T (25.10.2026,
-#: старт релиза; фикс 7383T + 527T) → финал 3.4.0 82530T (26.10.2026:
-#: +фикс-блок от схем/инструкций F-13/F-16/F-34, выдача на парных позициях
-#: упала — см. development-docs releases/3.4.0/reports/awareness-after) →
-#: 26.10 (поздно), кластер 3.4.0 (S-1 описания+note_chars_limit в /health;
-#: M2 notes-параметр, split, очередь migration): 82530→84260 — второй
-#: пересмотр, состав релиза менялся → следующий пересмотр не раньше 3.5.0.
-#: 31.10.2026 (3.5.0, LSBN-F-26): 84260→88500 — третья перебазировка,
-#: причина — ручка logs_export (описание+схема в месте B, замер 88080T);
-#: решение «фичу берём в волну, место — 3.5.0» — О. 18.10.2026. Дальнейший
-#: рост фиксированного блока — только через BL-6 («ужать фиксированный блок»).
-#: Допуск +2 % — шумы сериализации.
+#: The ceiling (the reference environment, steps=10). HISTORY: "before" 79100T (25.10.2026,
+#: the release start; the fix 7383T + 527T) → the 3.4.0 final 82530T (26.10.2026:
+#: +the fixed block from the schemas/instructions F-13/F-16/F-34, the output on the paired positions
+#: fell — see development-docs releases/3.4.0/reports/awareness-after) →
+#: 26.10 (late), the 3.4.0 cluster (S-1 the description+note_chars_limit in /health;
+#: M2 the notes parameter, split, the migration queue): 82530→84260 — the second
+#: revision, the release composition changed → the next revision is not before 3.5.0.
+#: 31.10.2026 (3.5.0, LSBN-F-26): 84260→88500 — the third rebasing,
+#: the reason — the logs_export handle (the description+schema in place B, the measurement 88080T);
+#: the decision "we take the feature into the wave, the place — 3.5.0" — the author 18.10.2026. Any further
+#: growth of the fixed block — only through BL-6 ("squeeze the fixed block").
+#: The tolerance +2 % — the serialization noise.
 GUARD_TOTAL_STEPS_10 = 88500
 GUARD_TOLERANCE = 1.02
 
 
 def _fake_measurement() -> dict:
-    """Минимальный замер мест A/B/C для проверки формулы (без MCP/БД)."""
+    """A minimal measurement of the A/B/C places to check the formula (no MCP/DB)."""
     return {
         "phase": "before",
         "place_a": {"total": {"tokens": 1000}},
@@ -56,14 +56,14 @@ def _fake_measurement() -> dict:
 
 
 def test_formula_three_parts() -> None:
-    """Состав: фиксированный блок = A + B + embedded; среднее и итог сходятся."""
+    """The composition: the fixed block = A + B + embedded; the average and the total agree."""
     cost = compute_awareness_cost(_fake_measurement())
     fixed = cost["fixed_block"]
     assert fixed["instructions_tokens"] == 1000
     assert fixed["tool_surface_tokens"] == 2000
     assert fixed["embedded_tokens"] == 400
     assert fixed["total_tokens"] == 3400
-    # Выдача за шаг — только образцы вызовов (embedded в неё не входит).
+    # The output per step — only the call samples (embedded is not included in it).
     assert [row["tool"] for row in cost["per_call"]] == [
         "memory_search", "memory_list"
     ]
@@ -74,7 +74,7 @@ def test_formula_three_parts() -> None:
 
 
 def test_guard_regression_ceiling() -> None:
-    """Регресс: итог «до» (steps=10, эталон) не выше потолка с допуском 2 %."""
+    """A regression: the "before" total (steps=10, the reference) is not above the ceiling with a 2 % tolerance."""
     from scripts.measure_injected_text import collect_measurement
 
     cost = compute_awareness_cost(collect_measurement(phase="before"))

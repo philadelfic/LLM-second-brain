@@ -1,12 +1,12 @@
-"""BackupService (Фаза 5, NFR-3): онлайн-снапшоты, ротация, петля в lifespan.
+"""BackupService (Phase 5, NFR-3): the online snapshots, the rotation, the loop in the lifespan.
 
-Юнит: копия консистентна (обычный sqlite3 без расширений читает `notes`),
-имя сортируемо (UTC до секунды), каталог создаётся автоматически, ротация
-держит BACKUP_KEEP свежайших и не трогает чужие файлы, событие в JSON-логе.
-Асинхронная петля — снимает по интервалу до stop(). E2E: приложение
-(TestClient) снапшотит сразу после старта и далее по BACKUP_INTERVAL_SEC,
-ротация по BACKUP_KEEP; отказ BACKUP_DIR не убивает сервис (NFR-3) —
-событие `backup_failed` в логе, /health жив.
+A unit: the copy is consistent (a plain sqlite3 without the extensions reads `notes`),
+the name is sortable (UTC to the second), the directory is created automatically, the rotation
+keeps the latest BACKUP_KEEP and does not touch the foreign files, an event in the JSON log.
+The asynchronous loop — it takes a snapshot by the interval until stop(). E2E: the application
+(TestClient) snapshots right after the start and then by BACKUP_INTERVAL_SEC,
+the rotation by BACKUP_KEEP; a failure of BACKUP_DIR does not kill the service (NFR-3) —
+the event `backup_failed` in the log, /health is alive.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ SNAPSHOT_PATTERN = rf"^{IMAGE_PREFIX}\d{{8}}T\d{{6}}Z{IMAGE_SUFFIX}$"
 
 
 def _seed_notes(settings: Settings, count: int) -> None:
-    """Прямые INSERT в notes (без сервисов: чистый юнит копии БД)."""
+    """Direct INSERTs into notes (without the services: a pure unit of the DB copy)."""
     conn = sqlite3.connect(settings.db_path)
     try:
         for index in range(count):
@@ -50,7 +50,7 @@ def _seed_notes(settings: Settings, count: int) -> None:
 
 
 def _count_active(path: Path) -> int:
-    """Число активных заметок в произвольном SQLite-файле (без vec-расширения)."""
+    """The number of the active notes in an arbitrary SQLite file (without the vec extension)."""
     conn = sqlite3.connect(path)
     try:
         return int(
@@ -63,7 +63,7 @@ def _count_active(path: Path) -> int:
 
 
 def _with_event(caplog: pytest.LogCaptureFixture, event: str) -> list[Any]:
-    """Записи caplog с данным event (чужие записи без extra не терпят AttributeError)."""
+    """The caplog records with a given event (the foreign records without extra do not tolerate an AttributeError)."""
     return [
         record
         for record in caplog.records
@@ -73,11 +73,11 @@ def _with_event(caplog: pytest.LogCaptureFixture, event: str) -> list[Any]:
 
 @pytest.fixture
 def backup_service(tmp_path: Path):
-    """BackupService поверх инициализированной БД; копии — в tmp/backups (создан)."""
+    """A BackupService over an initialized DB; the copies — in tmp/backups (created)."""
     settings = get_settings()
     init_db(settings)
     backup_dir = tmp_path / "backups"
-    backup_dir.mkdir(parents=True)  # в юнитах ротации файлы пишутся ДО snapshot
+    backup_dir.mkdir(parents=True)  # in the rotation units the files are written BEFORE the snapshot
     adjusted = settings.model_copy(update={"backup_dir": str(backup_dir)})
     return BackupService(adjusted), backup_dir
 
@@ -102,7 +102,7 @@ class TestSnapshot:
     def test_copy_is_consistent_after_write(
         self, backup_service: tuple[BackupService, Path]
     ) -> None:
-        """Запись ПОСЛЕ снапшота не меняет уже снятую копию."""
+        """A record AFTER the snapshot does not change the copy already taken."""
         service, _ = backup_service
         _seed_notes(get_settings(), 2)
         first = service.snapshot()
@@ -136,22 +136,22 @@ class TestSnapshot:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Отказ копирования: частичный target убирается, старые снапшоты целы.
+        """A copy failure: the partial target is removed, the old snapshots are intact.
 
-        Петля ловит отказ (событие `backup_failed`); частичный файл не
-        остаётся в каталоге, ранее созданный снапшот на месте, ротация
-        ничего лишнего не удалила.
+        The loop catches the failure (the event `backup_failed`); the partial file does not
+        stay in the directory, the previously created snapshot is in place, the rotation
+        did not delete anything extra.
         """
         service, backup_dir = backup_service
-        # Ранее созданный валидный снапшот — должен пережить отказ.
+        # A previously created valid snapshot — must survive the failure.
         previous = service.snapshot()
         assert previous.exists()
-        # Имена снапшотов — с точностью до секунды: ждём смены секунды, чтобы
-        # снапшоты петли не перезаписали `previous` (тот же таймстамп в имени).
+        # The snapshot names — with an accuracy to the second: we wait for the second to change, so that
+        # the loop snapshots do not overwrite `previous` (the same timestamp in the name).
         time.sleep(1.1)
 
         def _boom(source_path: str, target_path: Path) -> None:
-            # Имитируем частичную запись: файл создан, но копия не завершилась.
+            # We imitate a partial write: the file is created, but the copy did not finish.
             target_path.write_bytes(b"partial")
             raise OSError("disk full")
 
@@ -172,7 +172,7 @@ class TestSnapshot:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-        # Частичного файла нет; старый снапшот на месте; ротация ничего не тронула.
+        # There is no partial file; the old snapshot is in place; the rotation touched nothing.
         snapshots = list(backup_dir.glob(f"{IMAGE_PREFIX}*{IMAGE_SUFFIX}"))
         assert snapshots == [previous]
         assert previous.exists()
@@ -185,14 +185,14 @@ class TestRotation:
     ) -> None:
         service, backup_dir = backup_service
         keep = service._settings.backup_keep
-        # 10 «старых» файлов с именами раньше текущей даты: имя — UTC-таймштамп,
-        # лексикография = хронология, ротация отсекает ровно старьё.
+        # 10 «old» files with the names earlier than the current date: the name — a UTC timestamp,
+        # the lexicography = the chronology, the rotation cuts off exactly the old ones.
         for index in range(10):
             (backup_dir / f"{IMAGE_PREFIX}2026010{index}T000000Z{IMAGE_SUFFIX}").write_bytes(b"x")
         service.snapshot()
         files = sorted(backup_dir.glob(f"{IMAGE_PREFIX}*{IMAGE_SUFFIX}"))
-        assert len(files) == keep  # 11 файлов → остаётся 7 (BACKUP_KEEP по умолчанию)
-        # Свежайший — настоящий снапшот, не один из фейков.
+        assert len(files) == keep  # 11 files → 7 stay (BACKUP_KEEP by default)
+        # The freshest one — a real snapshot, not one of the fakes.
         assert re.match(SNAPSHOT_PATTERN, files[-1].name)
 
     def test_ignores_foreign_files(
@@ -220,8 +220,8 @@ class TestLoop:
         monkeypatch.setattr(service, "_settings", patched)
         task = asyncio.create_task(service.run())
         try:
-            # Детерминированное ожидание: поллинг каталога, а не слепой sleep
-            # (под нагрузкой полный прогона to_thread стартует не мгновенно).
+            # A deterministic wait: the polling of the directory, not a blind sleep
+            # (under the load of a full run the to_thread does not start instantly).
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 if len(list(backup_dir.glob(f"{IMAGE_PREFIX}*{IMAGE_SUFFIX}"))) >= 2:
@@ -229,11 +229,11 @@ class TestLoop:
                 await asyncio.sleep(0.05)
         finally:
             service.stop()
-            task.cancel()  # если петля спит на интервале — прерываем досрочно
+            task.cancel()  # if the loop sleeps on the interval — we interrupt it early
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         snapshots = list(backup_dir.glob(f"{IMAGE_PREFIX}*{IMAGE_SUFFIX}"))
-        assert len(snapshots) >= 2  # петля гарантированно сняла несколько
+        assert len(snapshots) >= 2  # the loop has surely taken several
 
 
 class TestAppIntegration:
@@ -243,7 +243,7 @@ class TestAppIntegration:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Lifespan поднимает петлю: сразу снапшот + далее по интервалу."""
+        """The lifespan starts the loop: a snapshot right away + then by the interval."""
         backup_dir = tmp_path / "app-backups"
         monkeypatch.setenv("BACKUP_INTERVAL_SEC", "1")
         monkeypatch.setenv("BACKUP_KEEP", "2")
@@ -258,7 +258,7 @@ class TestAppIntegration:
                         break
                     time.sleep(0.2)
             files = list(backup_dir.glob(f"{IMAGE_PREFIX}*{IMAGE_SUFFIX}"))
-            assert len(files) == 2  # ротация держит BACKUP_KEEP
+            assert len(files) == 2  # the rotation keeps BACKUP_KEEP
             assert _with_event(caplog, "backup_created")
         finally:
             get_settings.cache_clear()
@@ -269,7 +269,7 @@ class TestAppIntegration:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """BACKUP_DIR — файл вместо каталога: mkdir падает, сервис живёт."""
+        """BACKUP_DIR is a file instead of a directory: the mkdir fails, the service lives."""
         blocked = tmp_path / "blocked-backups"
         blocked.write_text("не каталог", encoding="utf-8")
         monkeypatch.setenv("BACKUP_DIR", str(blocked))
