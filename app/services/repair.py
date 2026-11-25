@@ -29,6 +29,7 @@ NOT continue, the round trace goes to the journal and the caller gets
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
@@ -307,9 +308,15 @@ def answer_record(meta: ChatMeta | None, answer: str) -> dict[str, Any]:
 def _empty_verdict(kind: str, meta: ChatMeta | None) -> Verdict:
     """The violation of an empty client answer (D-3: the client still raises)."""
     detail = "empty content"
+    got: int | None = None
     if kind == "empty_with_thinking":
         detail = "empty content with thinking"
-    return Verdict((Violation(kind, detail=detail),), None, "")
+        # The claim of this kind names the number of reasoning characters; the
+        # number comes from the metadata of the call (a false "None" in the
+        # claim is the same defect class as the lying measure, lot B M-2).
+        if meta is not None:
+            got = meta.thinking_chars
+    return Verdict((Violation(kind, detail=detail, got=got),), None, "")
 
 
 # --- the loop ------------------------------------------------------------------
@@ -446,14 +453,34 @@ def repair(
                         journal, job, slot, rounds, meta, content, None,
                         claim=None, progress=None,
                     )
+                    # M-1: the round is in the journal AND in the outcome
+                    # history - the same as on the exception path.
+                    history.append(
+                        _history_entry(rounds, meta, content, None, None, None)
+                    )
                     break
                 try:
                     verdict = validator(content, ctx)
                 except Exception as exc:  # noqa: BLE001 - off_contract (NFR-11)
                     stop_reason = OFF_CONTRACT
+                    # NFR-11: the journal keeps the TYPE, the MESSAGE and the
+                    # TRACEBACK of the failure - the operator sees the cause, not
+                    # only the fact (the chain would otherwise live only in the
+                    # raised RepairError and be lost if the caller does not log).
+                    validator_error = {
+                        "validator_error": {
+                            "type": type(exc).__name__,
+                            "message": str(exc),
+                            "traceback": "".join(
+                                traceback.format_exception(
+                                    type(exc), exc, exc.__traceback__
+                                )
+                            ),
+                        }
+                    }
                     _write_round(
                         journal, job, slot, rounds, meta, content,
-                        "validator_error", claim=None, progress=None,
+                        validator_error, claim=None, progress=None,
                     )
                     raise RepairError(
                         f"валидатор операции {operation} упал: {exc}",
@@ -575,8 +602,17 @@ def _write_round(
 ) -> None:
     """One `repair_round` record with the typed request/answer builders."""
     verdict_payload: Any = verdict
+    part_numbers: tuple[int, ...] = ()
     if isinstance(verdict, Verdict):
         verdict_payload = list(verdict.violations) if verdict.violations else "ok"
+        # M-2: the numbers of the violated parts are derivable from the
+        # verdict already (spec 6.10); they were always empty.
+        numbers: set[int] = set()
+        for violation in verdict.violations:
+            if violation.part:
+                numbers.add(int(violation.part))
+            numbers.update(int(part) for part in violation.parts)
+        part_numbers = tuple(sorted(numbers))
     journal.round(
         job=job,
         slot=slot,
@@ -585,7 +621,7 @@ def _write_round(
         answer=answer_record(meta, answer),
         verdict=verdict_payload,
         claim=claim,
-        part_numbers=(),
+        part_numbers=part_numbers,
         progress=progress,
         untouched_changed=(),
     )
