@@ -155,6 +155,11 @@ import threading
 import time
 
 from app.config import TITLE_MAX_WORDS, Settings
+from app.observability import (
+    OPERATION_API_KEY_FIELDS,
+    mask_secrets,
+    secret_values,
+)
 from app.services import history
 from app.services import jobs
 from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
@@ -315,15 +320,10 @@ _OPERATION_JOB_NAMES = {
 _DECISION_BLOCKED_OPERATIONS = ("judge", "classify")
 
 # The secrets of the OPERATIONS that must never reach a journal text (LSBN-S-21,
-# 3.10.0). The group keys (`embedding_api_key`, `summary_api_key`) are GONE with
-# the group layer — the keys that act are the keys of the operations, so the
-# mask covers EVERY `<OP>_API_KEY`. A key that leaks into an error text is a
-# leaked credential: the mask is the last line before the journal.
-# The list is built from the REGISTRY: a new operation is masked automatically
-# (a hand-written list would miss it — the key would reach the journal).
-_OPERATION_API_KEY_FIELDS: tuple[str, ...] = tuple(
-    f"{name}_api_key" for name in OPERATION_REGISTRY
-)
+# 3.10.0). The list itself lives in `observability` (the mask is a pure function
+# there); the NAME stays here — the modules that imported it from the worker
+# keep working.
+_OPERATION_API_KEY_FIELDS: tuple[str, ...] = OPERATION_API_KEY_FIELDS
 
 # A task row → the operation that owns it (release 3.9.0, LSBN-S-7): the
 # attention state is counted and reset per OPERATION in the `operation` mode
@@ -1975,18 +1975,17 @@ class BackgroundWorker:
                     journal in any form. LSBN-S-21 (3.10.0): the mask covers every
                     `<OP>_API_KEY` — the group keys are gone with the group layer,
                     and the keys that act are the keys of the operations.
+
+                    Release 3.10.0 (P-24): the mask itself is the pure function
+                    `observability.mask_secrets` (the journal of the rounds needs
+                    the whole text — only the secret is cut there); the worker
+                    keeps the cut to the 160 characters.
         """
         if detail is None:
             return None
-        fragment = " ".join(str(detail).split())[:160]
-        secrets = tuple(
-            getattr(self._settings, field, None) or ""
-            for field in _OPERATION_API_KEY_FIELDS
-        ) + (self._settings.mcp_auth_token,)
-        for secret in secrets:
-            if secret and secret.strip() and secret.strip() in fragment:
-                fragment = fragment.replace(secret.strip(), secret.strip()[:4] + "***")
-        return fragment
+        fragment = " ".join(str(detail).split())
+        masked = mask_secrets(fragment, secret_values(self._settings))
+        return masked[:160]
 
     # --- the pair attempt counter and "needs attention" (#39, arch §6.8) ------
 

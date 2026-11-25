@@ -1,0 +1,226 @@
+"""The journal of the rounds (release 3.10.0, P-24, LSBN-F-42).
+
+The channel `app.rounds` (spec 6.10): the records of the repair loop — the
+start of the job, one record per round, the result of the job. The channel is
+SEPARATE: its records do not go into the main stream of the application.
+
+Checked here:
+
+  1. a job of two rounds gives 1 `repair_job`, 2 `repair_round`, 1 `repair_result`;
+  2. the key of an operation inside the text of the answer is masked (`abcd***`);
+  3. in the main stream there are no records of the channel;
+  4. with `LOG_FILE` the channel writes into a rotating file next to it;
+  5. the mask of the worker cuts the fragment to 160 characters (the mask of the
+     journal does not cut).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import pytest
+from fakes import HashEmbedder
+
+from app.config import get_settings
+from app.observability import (
+    OPERATION_API_KEY_FIELDS,
+    ROUNDS_LOGGER,
+    mask_secrets,
+    secret_values,
+    setup_logging,
+)
+from app.services.round_journal import RoundJournal
+from app.services.worker import BackgroundWorker
+
+#: The secret of the operation — the key of the merge.
+API_KEY = "abcdef1234567890"
+
+
+class Capture(logging.Handler):
+    """The collector of the records of the channel."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+@pytest.fixture
+def rounds_channel():
+    """The channel `app.rounds` — clean: the handlers of the logger are
+    restored after the test (the logger of the process is global)."""
+    logger = logging.getLogger(ROUNDS_LOGGER)
+    saved_handlers = list(logger.handlers)
+    saved_level = logger.level
+    saved_propagate = logger.propagate
+    saved_guard = getattr(logger, "_second_brain_rounds_handler", False)
+    logger.handlers.clear()
+    if hasattr(logger, "_second_brain_rounds_handler"):
+        del logger._second_brain_rounds_handler
+    capture = Capture()
+    logger.addHandler(capture)
+    yield capture
+    logger.handlers.clear()
+    for handler in saved_handlers:
+        logger.addHandler(handler)
+    logger.setLevel(saved_level)
+    logger.propagate = saved_propagate
+    logger._second_brain_rounds_handler = saved_guard  # type: ignore[attr-defined]
+
+
+def _events(capture: Capture) -> list[str]:
+    return [getattr(record, "event", None) for record in capture.records]
+
+
+def test_two_rounds_give_one_job_two_rounds_one_result(rounds_channel) -> None:
+    """The job of two rounds: 1 `repair_job`, 2 `repair_round`, 1 `repair_result`."""
+    setup_logging("INFO")
+    journal = RoundJournal(secrets=(API_KEY,))
+    journal.job(
+        job="summarize:1",
+        slot="summarize",
+        model="model-a",
+        provider="ollama",
+        model_type="generative",
+        budget_mode="unlimited",
+        budget_mode_reason="the operation is unlimited",
+        max_rounds=3,
+        sources=("первый исходник", "второй исходник"),
+        note_id=7,
+    )
+    journal.round(
+        job="summarize:1",
+        slot="summarize",
+        number=1,
+        request={"prompt_tokens": 120, "sent_budget": 1000, "num_predict_sent": 512},
+        answer={"done_reason": "stop", "answer_text": "черновик"},
+        verdict="ok",
+    )
+    journal.round(
+        job="summarize:1",
+        slot="summarize",
+        number=2,
+        request={"prompt_tokens": 180, "sent_budget": 1000},
+        answer={"done_reason": "stop", "answer_text": "черновик подлиннее"},
+        verdict=[{"kind": "too_long", "need": 150, "got": 213, "detail": "длиннее"}],
+        claim="сократи текст",
+        part_numbers=(1,),
+        progress={"progress": True},
+    )
+    journal.result(
+        job="summarize:1",
+        slot="summarize",
+        rounds=2,
+        outcome="quarantine",
+        stop_reason="no_progress",
+        violation={"kind": "too_long", "need": 150, "got": 213},
+        watchdog="soft_wall",
+        saved=False,
+        carrier="worker_jobs",
+    )
+
+    assert _events(rounds_channel) == [
+        "repair_job",
+        "repair_round",
+        "repair_round",
+        "repair_result",
+    ]
+    job_record = rounds_channel.records[0]
+    assert job_record.job == "summarize:1"
+    assert job_record.slot == "summarize"
+    assert job_record.note_id == 7
+    # The sources: the number of the characters, the digest and the text.
+    assert [source["chars"] for source in job_record.sources] == [15, 15]
+    assert all(len(source["sha256"]) == 64 for source in job_record.sources)
+    assert job_record.sources[0]["text"] == "первый исходник"
+    # The result: the numbers of the rounds, the reason of the stop, the carrier.
+    result_record = rounds_channel.records[-1]
+    assert result_record.rounds == 2
+    assert result_record.outcome == "quarantine"
+    assert result_record.stop_reason == "no_progress"
+    assert result_record.violation["kind"] == "too_long"
+    assert result_record.violation["need"] == 150
+    assert result_record.violation["got"] == 213
+    assert result_record.carrier == "worker_jobs"
+    assert result_record.saved is False
+
+
+def test_the_operation_key_in_the_answer_is_masked(rounds_channel) -> None:
+    """The key of an operation inside the text of the answer: `abcd***`."""
+    setup_logging("INFO")
+    journal = RoundJournal(secrets=(API_KEY,))
+    journal.round(
+        job="merge:2",
+        slot="merge",
+        number=1,
+        answer={"answer_text": f"the answer with the key {API_KEY} inside"},
+    )
+    record = rounds_channel.records[0]
+    assert API_KEY not in record.answer["answer_text"]
+    assert record.answer["answer_text"] == "the answer with the key abcd*** inside"
+
+
+def test_the_channel_does_not_feed_the_main_stream(rounds_channel) -> None:
+    """In the main stream (the root logger) there are no records of the channel."""
+    setup_logging("INFO")
+    root_capture = Capture()
+    root = logging.getLogger()
+    root.addHandler(root_capture)
+    try:
+        journal = RoundJournal(secrets=(API_KEY,))
+        journal.job(job="summarize:1", slot="summarize", sources=("исходник",))
+    finally:
+        root.removeHandler(root_capture)
+    assert _events(rounds_channel) == ["repair_job"]
+    # The root handler of the application sees nothing of the channel.
+    assert root_capture.records == []
+    assert logging.getLogger(ROUNDS_LOGGER).propagate is False
+
+
+def test_with_a_log_file_the_channel_writes_next_to_it(rounds_channel, tmp_path) -> None:
+    """With `LOG_FILE` the channel writes into a rotating file next to it."""
+    log_file = tmp_path / "app.log"
+    setup_logging("INFO", log_file=str(log_file))
+    rounds_file = tmp_path / "app.rounds.log"
+    assert rounds_file.parent == log_file.parent
+
+    journal = RoundJournal(secrets=(API_KEY,))
+    journal.job(job="summarize:1", slot="summarize", sources=("исходник",))
+
+    lines = rounds_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    record = json.loads(lines[0])
+    assert record["event"] == "repair_job"
+    assert record["logger"] == ROUNDS_LOGGER
+    # The main file does not carry the records of the channel.
+    assert "repair_job" not in log_file.read_text(encoding="utf-8")
+
+
+def test_the_mask_of_the_worker_cuts_the_fragment(monkeypatch) -> None:
+    """The mask of the worker: the secret is masked and the fragment is cut."""
+    monkeypatch.setenv("MERGE_API_KEY", API_KEY)
+    get_settings.cache_clear()
+    settings = get_settings()
+    worker = BackgroundWorker(settings, HashEmbedder(8))
+    detail = f"the failure with the key {API_KEY} inside " + "хвост" * 100
+    masked = worker._mask_detail(detail)
+    assert masked is not None
+    assert API_KEY not in masked
+    assert "abcd***" in masked
+    assert len(masked) <= 160
+    # The mask of the journal does not cut: the whole text is there.
+    assert len(mask_secrets(detail, secret_values(settings))) > 160
+
+
+def test_the_mask_covers_the_keys_of_every_operation(monkeypatch) -> None:
+    """The list of the fields is built from the registry: every operation."""
+    assert "merge_api_key" in OPERATION_API_KEY_FIELDS
+    assert "summarize_api_key" in OPERATION_API_KEY_FIELDS
+    monkeypatch.setenv("MERGE_API_KEY", API_KEY)
+    get_settings.cache_clear()
+    secrets = secret_values(get_settings())
+    assert API_KEY in secrets
+    assert mask_secrets("the key " + API_KEY, secrets) == "the key abcd***"
