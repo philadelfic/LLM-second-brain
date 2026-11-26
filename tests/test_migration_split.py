@@ -1,9 +1,9 @@
-"""Самомиграция, фаза 4 — джоба нарезки (LSBN-F-22, M2).
+"""Self-migration, phase 4 — the split job (LSBN-F-22, M2).
 
-Фейки (FixedSummarizer.split), без сети. Полнота 1.0 и дозапрос — на живом
-SummaryService через httpx.MockTransport (паттерн test_summary_service);
-статусы/карантин/TTL/рестарт — на MigrationService поверх перелитой базы
-(M1: create_new_base+swap). SPLIT_* в /health.operations — F-34.
+Fakes (FixedSummarizer.split), no network. Coverage 1.0 and the follow-up — on the live
+SummaryService over httpx.MockTransport (the test_summary_service pattern);
+statuses/quarantine/TTL/restart — on MigrationService over the poured base
+(M1: create_new_base+swap). SPLIT_* in /health.operations — F-34.
 """
 
 from __future__ import annotations
@@ -35,11 +35,11 @@ _LONG = "длинная заметка про миграцию хранилищ�
 
 
 class _SplitJudge:
-    """Фейк-судья нарезки (12.11.2026): verify_split по сценарию.
+    """A split judge fake (12.11.2026): verify_split by scenario.
 
-    `fail_times` — столько первых вызовов падают транзиентом (UNAVAILABLE);
-    дальше вердикты вычерпываются из `verdicts` (str — MISSING с причиной,
-    None — COMPLETE), пустая очередь = `default`.
+    `fail_times` — that many first calls fail transiently (UNAVAILABLE);
+    then the verdicts are drained from `verdicts` (a str — MISSING with a reason,
+    None — COMPLETE), an empty queue = `default`.
     """
 
     def __init__(
@@ -67,8 +67,8 @@ def _env(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
 
 
 def _seed_legacy(settings) -> None:
-    """Прежняя база (CHECK 20000): 1 короткая + 2/3/4 длинные (3 — TTL истёк,
-    4 — TTL в будущем); после перелива 2/3/4 → 'ожидает'."""
+    """The former base (CHECK 20000): 1 short + 2/3/4 long (3 — TTL expired,
+    4 — TTL in the future); after the pour 2/3/4 -> "waiting"."""
     init_db(settings, note_chars=20000)
     with session(settings) as conn, transaction(conn):
         conn.execute("INSERT INTO notes(id, text) VALUES (1, 'короткая заметка')")
@@ -84,7 +84,7 @@ def _seed_legacy(settings) -> None:
 
 
 def _migrate_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Полный спуск 20000 → 1500 (storage M1): активная база + 'ожидает'."""
+    """The full descent 20000 -> 1500 (storage M1): the active base + the "waiting" ones."""
     settings = get_settings()
     _seed_legacy(settings)
     _env(monkeypatch, 1500)
@@ -94,7 +94,7 @@ def _migrate_down(monkeypatch: pytest.MonkeyPatch) -> None:
 def _service(
     summarizer, warnings=None, judge=None
 ) -> MigrationService:
-    """MigrationService на текущих настройках (notes — настоящий, без модели)."""
+    """MigrationService on the current settings (notes — the real one, no model)."""
     settings = get_settings()
     return MigrationService(
         settings,
@@ -115,25 +115,25 @@ def _statuses() -> dict[int, tuple[str, str | None, str | None]]:
         }
 
 
-# --- джоба нарезки: счастливый путь, статусы ---------------------------------
+# --- the split job: the happy path, statuses ---------------------------------
 
 
 class TestSplitJob:
     def test_split_creates_parts_with_own_titles(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Нарезка: части — новые заметки со своим title/namespace исходника,
-        история source='migration_split', статус 'нарезана'+new_ids."""
+        """Split: the parts are new notes with their own title/namespace of the source,
+        history source='migration_split', status "split"+new_ids."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         with caplog.at_level(logging.INFO, logger="app"):
             processed = _service(summarizer).process_batch()
-        assert processed == 3  # 2 — нарезана, 3 — expired, 4 — нарезана
+        assert processed == 3  # 2 — split, 3 — expired, 4 — split
         statuses = _statuses()
-        assert statuses[3][0] == "expired"  # TTL-истекла — без модели
+        assert statuses[3][0] == "expired"  # TTL expired — without a model
         assert statuses[2][0] == "нарезана"
         assert statuses[4][0] == "нарезана"
-        # new_ids — JSON-массив id частей.
+        # new_ids — a JSON array of part ids.
         new_ids_2 = json.loads(statuses[2][1])
         assert isinstance(new_ids_2, list) and len(new_ids_2) == 2
         with session(get_settings()) as conn:
@@ -148,8 +148,8 @@ class TestSplitJob:
             assert len(parts) == 2
             for title, ns, status in parts.values():
                 assert title and status == "pending"
-                assert ns == "default"  # namespace исходника из прежней базы
-            # 3.6.2: у ВСЕХ частей нарезки origin_note_id — id своего исходника
+                assert ns == "default"  # the namespace of the source from the former base
+            # 3.6.2: EVERY split part carries origin_note_id — the id of its own source
             for old_id, entry in statuses.items():
                 if entry[0] != 'нарезана':
                     continue
@@ -160,9 +160,9 @@ class TestSplitJob:
                     part_ids,
                 ).fetchall()
                 assert [row[0] for row in rows] == [old_id] * len(part_ids)
-            # Модель звали ДВАЖДЫ (3 — expired, до модели дело не дошло).
+            # The model was called TWICE (3 is expired, it never reached the model).
             assert summarizer.split_calls == [_LONG, _LONG]
-        # Журнал: событие нарезки с моделью, раундами и числом частей.
+        # The log: a split event with the model, the rounds and the number of parts.
         events = [r for r in caplog.records if r.event == "migration_split"]
         assert len(events) == 2
         assert events[0].old_id == 2
@@ -173,19 +173,19 @@ class TestSplitJob:
     def test_ttl_expired_skips_model(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """TTL-истекла → 'expired' БЕЗ вызова модели (design §4)."""
+        """TTL expired -> "expired" WITHOUT a model call (design §4)."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         _service(summarizer).process_batch()
-        assert len(summarizer.split_calls) == 2  # 2 и 4; 3 — expired молча
+        assert len(summarizer.split_calls) == 2  # 2 and 4; 3 — expired silently
         assert _statuses()[3][0] == "expired"
 
     def test_incomplete_attention_immediately(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """MergeIncompleteError (3.10.0, OQ-5): attention СРАЗУ — 'карантин'
-        + warnings; замороженная заметка повторно НЕ берётся (решает
-        человек), сколько бы цикл ни пытался."""
+        """MergeIncompleteError (3.10.0, OQ-5): attention RIGHT AWAY — "quarantine"
+        + warnings; the frozen note is NOT taken again (a human decides),
+        no matter how many times the loop tries."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         summarizer.split_mode = "incomplete"
@@ -195,11 +195,11 @@ class TestSplitJob:
         statuses = _statuses()
         assert statuses[2][0] == "карантин"
         assert statuses[4][0] == "карантин"
-        assert statuses[2][2]  # причина записана
+        assert statuses[2][2]  # the reason is recorded
         events = [
             r for r in caplog.records if r.event == "migration_split_attention"
         ]
-        assert len(events) == 2  # attention в первый же проход (FR-40.15)
+        assert len(events) == 2  # attention on the very first pass (FR-40.15)
         with session(get_settings()) as conn:
             flags = {
                 int(r["old_id"]): int(r["attention"])
@@ -212,24 +212,24 @@ class TestSplitJob:
         for old_id in quarantined:
             rows = warnings.list(subject_type="note", subject_id=old_id)["warnings"]
             assert any(row["kind"] == "split_deferred" for row in rows)
-        # Повтор: замороженные не берутся (attention = 0 в выборке) —
-        # донарезка только по решению оператора.
+        # A repeat: frozen notes are not taken (attention = 0 in the selection) —
+        # re-splitting only by an operator decision.
         assert _service(summarizer, warnings).process_batch() == 0
-        assert len(summarizer.split_calls) == 2  # новая нарезки не было
+        assert len(summarizer.split_calls) == 2  # there was no new splitting
         assert _statuses()[2][0] == "карантин"
         assert _statuses()[4][0] == "карантин"
 
     def test_transient_keeps_pending_without_eating_attempts(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Транзиент (#39, 12.11.2026): статус 'ожидает', попытка НЕ тратится
-        (ожидание — норма, бэк-офф джобы задаёт ритм), партия снимается."""
+        """A transient (#39, 12.11.2026): the status stays "waiting", the attempt is NOT spent
+        (waiting is normal, the job back-off sets the rhythm), the batch is dropped."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         summarizer.split_mode = "transient"
         assert _service(summarizer).process_batch() == 0
         statuses = _statuses()
-        assert statuses[2][0] == "ожидает"  # минимальный id снял партию
+        assert statuses[2][0] == "ожидает"  # the lowest id dropped the batch
         assert statuses[3][0] == "ожидает"
         with session(get_settings()) as conn:
             attempts = {
@@ -238,21 +238,21 @@ class TestSplitJob:
                     f"SELECT old_id, attempts FROM {MIGRATION_NOTES_TABLE}"
                 )
             }
-        assert attempts[2] == 0  # транзиент не ест бюджет попыток
+        assert attempts[2] == 0  # a transient does not eat the attempt budget
 
     def test_off_contract_quarantines_and_counts_attempt(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Нетранзиент (off_contract): карантин + попытка съедается (#39);
-        на потолке SLOT_MAX_ATTEMPTS — attention, джоба заметку не берёт."""
+        """A non-transient (off_contract): quarantine + the attempt is eaten (#39);
+        at the SLOT_MAX_ATTEMPTS ceiling — attention, the job does not take the note."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         summarizer.split_mode = "off_contract"
-        # 2/4 — карантин (модель молчит), 3 — expired (TTL, без модели).
+        # 2/4 — quarantine (the model is silent), 3 — expired (TTL, no model).
         assert _service(summarizer).process_batch() == 3
         statuses = _statuses()
         assert statuses[2][0] == "карантин"
-        assert statuses[3][0] == "expired"  # истёк TTL — дизайн §4, без модели
+        assert statuses[3][0] == "expired"  # the TTL expired — design §4, no model
         with session(get_settings()) as conn:
             attempts = {
                 int(r["old_id"]): int(r["attempts"])
@@ -260,8 +260,8 @@ class TestSplitJob:
                     f"SELECT old_id, attempts FROM {MIGRATION_NOTES_TABLE}"
                 )
             }
-        assert attempts[2] == 1  # off_contract ест бюджет попыток
-        # Семь повторов: карантин берётся по back-off, каждый раз +1 попытка.
+        assert attempts[2] == 1  # off_contract eats the attempt budget
+        # Seven repeats: the quarantine is taken by back-off, +1 attempt each time.
         for _ in range(7):
             assert _service(summarizer).process_batch() == 2
         with session(get_settings()) as conn:
@@ -269,14 +269,14 @@ class TestSplitJob:
                 f"SELECT attention, attempts FROM {MIGRATION_NOTES_TABLE} "
                 f"WHERE old_id = 2"
             ).fetchone()
-        assert row["attention"] == 1  # потолок: заморожена
+        assert row["attention"] == 1  # the ceiling: frozen
         assert row["attempts"] == 8
-        # Attention не берётся: прогон пуст, вызовов модели нет.
+        # Attention is not taken: the run is empty, there are no model calls.
         calls_before = len(summarizer.split_calls)
         assert _service(summarizer).process_batch() == 0
         assert len(summarizer.split_calls) == calls_before
-        # Attention видна в очереди и НЕ даёт считать её пустой (фаза открыта).
-        # 2 и 4 шли симметрично: обе на потолке, обе видны оператору.
+        # Attention is visible in the queue and does NOT let it be considered empty (the phase stays open).
+        # 2 and 4 went symmetrically: both are at the ceiling, both are visible to the operator.
         stat = _service(summarizer).queue_stat()
         assert stat["pending"] == 0
         assert stat["attention"] == 2
@@ -285,27 +285,27 @@ class TestSplitJob:
     def test_nested_title_quarantine_attends_immediately(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """I-2 (ревью 3.10.0; OQ-5, FR-40.15): карантин ВЛОЖЕННОГО title
-        (SummaryError от split с stop_reason из QUARANTINE_STOPS) — неудача
-        всей нарезки: attention СРАЗУ, на первом проходе, а не лестница из
-        8 попыток; запись несёт числа нарушения и ФАКТИЧЕСКОЕ число попыток
-        (M-3). Настоящий SummaryService: части валидны с первого раунда,
-        заголовок части дважды невалиден (TITLE_MAX_ROUNDS=2)."""
+        """I-2 (3.10.0 review; OQ-5, FR-40.15): the quarantine of a NESTED title
+        (a SummaryError from split with a stop_reason from QUARANTINE_STOPS) is a failure
+        of the whole splitting: attention RIGHT AWAY, on the first pass, not a ladder of
+        8 attempts; the record carries the numbers of the violation and the ACTUAL attempt count
+        (M-3). The real SummaryService: the parts are valid from the first round,
+        the part title is invalid twice (TITLE_MAX_ROUNDS=2)."""
         _split_settings(monkeypatch, TITLE_MAX_ROUNDS="2")
-        # Свой источник: части обязаны НАКРЫВАТЬ исход (порог фактов), иначе
-        # нарезка уйдёт в карантин по low_coverage, не дойдя до заголовков.
+        # An own source: the parts must COVER the source (the facts threshold), otherwise
+        # splitting goes into quarantine by low_coverage, never reaching the titles.
         settings = get_settings()
         sentence = (
             "Заметка про миграцию: бэкап кластера завершён в 03:00, "
             "хост db.internal:5432, релиз 3.6.3 проверен. "
         )
-        source = sentence * 20  # ~2000 знаков > 1500 — кандидат нарезки
+        source = sentence * 20  # ~2000 chars > 1500 — a split candidate
         init_db(settings, note_chars=20000)
         with session(settings) as conn, transaction(conn):
             conn.execute("INSERT INTO notes(id, text) VALUES (2, ?)", (source,))
         _env(monkeypatch, 1500)
         run_startup_migration(get_settings(), startup_plan(get_settings()))
-        half = sentence * 10  # ~1000 знаков — обе части в лимите, накрытие 1.0
+        half = sentence * 10  # ~1000 chars — both parts fit the limit, coverage 1.0
         bad_title = _title_body("Слишком длинный заголовок части из шести слов")
         recorder = _Recorder(
             [
@@ -318,17 +318,17 @@ class TestSplitJob:
             get_settings(), transport=httpx.MockTransport(recorder.handler)
         )
         with caplog.at_level(logging.INFO, logger="app"):
-            assert _service(service).process_batch() == 1  # только заметка 2
+            assert _service(service).process_batch() == 1  # only note 2
 
-        assert recorder.calls == 3  # нарезка + 2 раунда заголовка части
+        assert recorder.calls == 3  # splitting + 2 rounds of the part title
         assert _statuses()[2][0] == "карантин"
         events = [
             r
             for r in caplog.records
             if getattr(r, "event", None) == "migration_split_attention"
         ]
-        assert len(events) == 1  # attention на ПЕРВОМ проходе (FR-40.15)
-        assert getattr(events[0], "attempts") == 1  # фактическое число (M-3)
+        assert len(events) == 1  # attention on the FIRST pass (FR-40.15)
+        assert getattr(events[0], "attempts") == 1  # the actual number (M-3)
         assert getattr(events[0], "violation_kind") == "too_many_words"
         assert getattr(events[0], "need") is not None
         assert getattr(events[0], "got") is not None
@@ -337,49 +337,49 @@ class TestSplitJob:
                 f"SELECT attention FROM {MIGRATION_NOTES_TABLE} WHERE old_id = 2"
             ).fetchone()
         assert int(row["attention"]) == 1
-        # Повторный проход не берёт ничего и НЕ зовёт модель.
+        # A repeated pass takes nothing and does NOT call the model.
         assert _service(service).process_batch() == 0
         assert recorder.calls == 3
 
     def test_judge_transient_reuses_cached_parts(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Транзиент судьи: кэш parts_json — повтор верифицирует те же части,
-        модель нарезки второй раз не вызывается."""
+        """A judge transient: the parts_json cache — the repeat verifies the same parts,
+        the split model is not called a second time."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         judge = _SplitJudge(fail_times=1)
-        # Первый прогон: нарезка id 2 ок, судья отказал (транзиент) — партия
-        # снята до касания id 3/4, заметка 'ожидает', кэш частей сохранён.
+        # The first run: splitting of id 2 is ok, the judge refused (a transient) — the batch
+        # is dropped before touching id 3/4, the note stays "waiting", the parts cache is kept.
         assert _service(summarizer, judge=judge).process_batch() == 0
         assert _statuses()[2][0] == "ожидает"
-        # Второй прогон: нарезки НЕТ (кэш), судья подтвердил — сохранено.
+        # The second run: NO splitting (the cache), the judge confirmed — saved.
         assert _service(summarizer, judge=judge).process_batch() == 3
-        assert len(summarizer.split_calls) == 2  # id 2 и id 4 по одному разу
-        assert len(judge.calls) == 3  # id 2 (отказ) + id 2 и id 4 (подтверждение)
+        assert len(summarizer.split_calls) == 2  # id 2 and id 4 once each
+        assert len(judge.calls) == 3  # id 2 (a refusal) + id 2 and id 4 (a confirmation)
         assert _statuses()[2][0] == "нарезана"
         assert _statuses()[4][0] == "нарезана"
 
     def test_judge_refusal_quarantines_and_resplits(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Вердикт MISSING — карантин, кэш сброшен: повтор нарезает заново."""
+        """A MISSING verdict — quarantine, the cache is dropped: a repeat splits again."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         judge = _SplitJudge(verdicts=["MISSING: потерян таймаут 3600"])
         assert _service(summarizer, judge=judge).process_batch() == 3
         assert _statuses()[2][0] == "карантин"
         assert "судья" in (_statuses()[2][2] or "")
-        # Повтор: карантин берётся по back-off, кэша нет — нарезка заново,
-        # судья подтверждает (default None).
+        # A repeat: the quarantine is taken by back-off, there is no cache — splitting again,
+        # the judge confirms (default None).
         assert _service(summarizer, judge=judge).process_batch() == 1
         assert _statuses()[2][0] == "нарезана"
-        assert len(summarizer.split_calls) == 3  # id 2 дважды + id 4
+        assert len(summarizer.split_calls) == 3  # id 2 twice + id 4
 
     def test_garbage_floor_quarantines_without_judge(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Покрытие фактов < SPLIT_FACTS_FLOOR — карантин БЕЗ вызова судьи."""
+        """Facts coverage < SPLIT_FACTS_FLOOR — quarantine WITHOUT a judge call."""
         settings = get_settings()
         facts = "таймаут 3600 секунд, релиз 3.6.3, хост db.internal:5432; "
         long_facts = facts * 60  # > 1500 знаков
@@ -388,10 +388,10 @@ class TestSplitJob:
             conn.execute("INSERT INTO notes(id, text) VALUES (2, ?)", (long_facts,))
         _env(monkeypatch, 1500)
         run_startup_migration(get_settings(), startup_plan(get_settings()))
-        summarizer = FixedSummarizer()  # части без единого факта источника
+        summarizer = FixedSummarizer()  # parts without a single fact of the source
         judge = _SplitJudge()
         assert _service(summarizer, judge=judge).process_batch() == 1
-        assert judge.calls == []  # судью не жгли: мусор отсечён арифметикой
+        assert judge.calls == []  # the judge was not wasted: the garbage is cut by arithmetic
         status = _statuses()[2]
         assert status[0] == "карантин"
         assert "покрытие фактов" in (status[2] or "")
@@ -399,25 +399,25 @@ class TestSplitJob:
     def test_restart_continues_from_migration_notes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Рестарт продолжает с migration_notes, а не с нуля (постановка п. 6)."""
+        """A restart continues from migration_notes, not from scratch (spec item 6)."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
-        assert _service(summarizer).process_batch(limit=1) == 1  # только id 2
+        assert _service(summarizer).process_batch(limit=1) == 1  # only id 2
         assert _statuses()[3][0] == "ожидает"
         assert len(summarizer.split_calls) == 1
-        # «Новый процесс»: свежий сервис/фейк — остаток очереди донарезан.
+        # A "new process": a fresh service/fake — the rest of the queue is split.
         summarizer2 = FixedSummarizer()
-        assert _service(summarizer2).process_batch() == 2  # 3 expired + 4 нарезана
+        assert _service(summarizer2).process_batch() == 2  # 3 expired + 4 split
         assert summarizer2.split_calls == [_LONG]
         final = {old_id: status for old_id, (status, _, _) in _statuses().items()}
         assert final == {2: "нарезана", 3: "expired", 4: "нарезана"}
-        # Повторный прогон пуст — очередь выработана (рестарт после обнуления).
+        # A repeated run is empty — the queue is drained (a restart after the drain).
         assert _service(summarizer2).process_batch() == 0
 
     def test_no_migration_state_is_noop(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Нет миграции (свежая база) — джоба дешёвая и молчаливая."""
+        """No migration (a fresh base) — the job is cheap and silent."""
         _env(monkeypatch, 1500)
         init_db(get_settings())
         summarizer = FixedSummarizer()
@@ -426,14 +426,14 @@ class TestSplitJob:
         assert _service(summarizer).queue_empty() is True
 
     def test_worker_registers_migration_job(self) -> None:
-        """Сборка воркера с суммаризатором содержит джобу migration."""
+        """The worker assembly with a summarizer contains the migration job."""
         from app.services.worker import BackgroundWorker, build_job_specs
 
         settings = get_settings()
         worker = BackgroundWorker(settings, embedding=None, summarizer=FixedSummarizer())
         names = [spec.name for spec in build_job_specs(worker, settings)]
         assert MIGRATION_JOB in names
-        # Без суммаризатора (DI-сборка) джоба неприменима.
+        # Without a summarizer (the DI assembly) the job is not applicable.
         worker2 = BackgroundWorker(settings, embedding=None, summarizer=None)
         assert MIGRATION_JOB not in [
             spec.name for spec in build_job_specs(worker2, settings)
@@ -455,7 +455,7 @@ def _active_note_ids() -> set[int]:
         }
 
 
-# --- SummaryService.split: контракт частей (паттерн test_summary_service) ----
+# --- SummaryService.split: the parts contract (the test_summary_service pattern) ----
 
 
 # The env of the OPERATIONS (the mode of the slot layer is one — 3.10.0): the
@@ -506,8 +506,8 @@ def _split_service(settings, actions: list) -> tuple[SummaryService, _Recorder]:
 
 def _title_body(content: str = "Сводка") -> httpx.Response:
     """A valid answer of the nested `title` operation (release 3.10.0, P-18:
-    заголовок части идёт тем же ремонтным циклом и должен быть валидным —
-    ≤ 5 слов, без markdown/кавычек)."""
+    the part title goes through the same repair cycle and must be valid —
+    ≤ 5 words, no markdown/quotes)."""
     return httpx.Response(
         200,
         json={
@@ -522,8 +522,8 @@ def _title_body(content: str = "Сводка") -> httpx.Response:
 def _parts_body(parts: list[dict]) -> httpx.Response:
     """The answer of the model: the free text with the delimiter.
 
-    LSBN-S-21 (3.10.0): контракт операции `split` — разделитель (свободный
-    текст); заголовки частей приходят отдельным вызовом операции `title`.
+    LSBN-S-21 (3.10.0): the contract of the `split` operation — the delimiter (free
+    text); the part titles come in a separate call of the `title` operation.
     """
     content = f"\n{SPLIT_PARTS_DELIMITER}\n".join(
         part["text"] for part in parts
@@ -549,19 +549,19 @@ class TestSummarySplit:
     def test_split_full_coverage_single_round(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Полнота 1.0 с первого ответа — rounds=1, дозапроса нет."""
+        """Coverage 1.0 from the first response — rounds=1, no follow-up."""
         settings = _split_settings(monkeypatch)
         service, recorder = _split_service(
             settings,
-            # нарезка + валидный заголовок части (тем же циклом, P-18)
+            # splitting + a valid part title (through the same cycle, P-18)
             [_parts_body([{"text": SOURCE}]), _title_body()],
         )
         result = service.split(SOURCE)
         assert result.rounds == 1
         assert [part.text for part in result.parts] == [SOURCE]
-        # Вызовы: нарезка + заголовок части (операция `title`).
+        # The calls: splitting + the part title (the `title` operation).
         assert recorder.calls == 2
-        # Промпт — split-реестр: system split, user c исходником.
+        # The prompt is the split registry: system split, user with the source.
         payload = json.loads(recorder.requests[0].read().decode())
         assert SOURCE in str(payload["messages"][-1]["content"])
         service.close()
@@ -569,9 +569,9 @@ class TestSummarySplit:
     def test_split_long_part_triggers_followup(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Дозапрос на длинную часть: 2 раунда, второй ответ принимается."""
+        """A follow-up for a long part: 2 rounds, the second response is accepted."""
         settings = _split_settings(monkeypatch)
-        long_part = SOURCE + "x" * (settings.max_note_chars + 1)  # > мягкий лимит
+        long_part = SOURCE + "x" * (settings.max_note_chars + 1)  # > the soft limit
         service, recorder = _split_service(
             settings,
             [
@@ -582,10 +582,10 @@ class TestSummarySplit:
         )
         result = service.split(SOURCE)
         assert result.rounds == 2
-        # Вызовы: нарезка, дозапрос и заголовок части.
+        # The calls: splitting, the follow-up and the part title.
         assert recorder.calls == 3
-        # Дозапрос — тот же тред (FR-40.1): 4 сообщения, претензия валидатора
-        # называет часть и её лимит.
+        # The follow-up is the same thread (FR-40.1): 4 messages, the validator claim
+        # names the part and its limit.
         followup = json.loads(recorder.requests[1].read().decode())
         assert len(followup["messages"]) == 4
         claim = str(followup["messages"][-1]["content"])
@@ -595,10 +595,10 @@ class TestSummarySplit:
     def test_split_fragment_ceiling_triggers_followup(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Фрагментация сверх minimum+SPLIT_PARTS_SLACK — дозапрос, потом отказ.
+        """Fragmentation above minimum+SPLIT_PARTS_SLACK — a follow-up, then a refusal.
 
-        Живой случай 11.11.2026: хинт «one part per fact» нарезал заметку
-        на 75 крошек; потолок требует уплотнить части.
+        The live case of 11.11.2026: the "one part per fact" hint split the note
+        into 75 crumbs; the ceiling requires compacting the parts.
         """
         settings = _split_settings(monkeypatch)
         fragments = [{"text": "крошка"} for _i in range(1, 5)]
@@ -611,8 +611,8 @@ class TestSummarySplit:
         with pytest.raises(MergeIncompleteError):
             service.split(SOURCE)
         assert recorder.calls == 2
-        # Второй вызов — дозапрос (в режиме операций его текст может быть обрезан
-        # потолком `max_note_chars` — важно, что вызов состоялся).
+        # The second call is a follow-up (in the operations mode its text may be truncated
+        # by the `max_note_chars` ceiling — what matters is that the call happened).
         followup = json.loads(recorder.requests[1].read().decode())
         assert followup["messages"], followup
         service.close()
@@ -620,11 +620,11 @@ class TestSummarySplit:
     def test_split_coverage_does_not_block_the_judge(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Низкое покрытие фактов — дозапрос, а не тихий ответ (3.10.0).
+        """Low facts coverage — a follow-up, not a silent answer (3.10.0).
 
-        В единственном режиме контракт держит полноту в коде (порог
-        `SPLIT_FACTS_FLOOR`): нарезка, потерявшая факты, получает второй раунд;
-        решение по фактам принимает судья (3.5.8, решение О. 11.11.2026).
+        In the single mode the contract keeps the completeness in the code (the
+        `SPLIT_FACTS_FLOOR` threshold): a splitting that lost facts gets a second round;
+        the facts decision is made by the judge (3.5.8, O. decision 11.11.2026).
         """
         settings = _split_settings(monkeypatch)
         service, recorder = _split_service(
@@ -638,13 +638,13 @@ class TestSummarySplit:
         result = service.split(SOURCE)
         assert result.rounds == 2
         assert [part.text for part in result.parts] == [SOURCE]
-        assert recorder.calls == 3  # нарезка, дозапрос, заголовок части
+        assert recorder.calls == 3  # splitting, follow-up, part title
         service.close()
 
     def test_split_long_part_still_triggers_followup_and_fails(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Лимит длины части — по-прежнему жёсткий: две длинные части → отказ."""
+        """The part length limit is still hard: two long parts -> a refusal."""
         settings = _split_settings(monkeypatch)
         long_text = "x" * (settings.max_note_chars + 10)
         service, _ = _split_service(
@@ -663,7 +663,7 @@ class TestSummarySplit:
     def test_split_empty_content_is_off_contract(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Пустой content — отказ (lsbdef-0008), не тихий пустой список."""
+        """An empty content is a refusal (lsbdef-0008), not a silent empty list."""
         settings = _split_settings(monkeypatch)
         service, _ = _split_service(
             settings,
@@ -693,14 +693,14 @@ class TestSummarySplit:
         service.close()
 
 
-# --- F-34: слот нарезки виден в /health.operations ---------------------------
+# --- F-34: the split slot is visible in /health.operations -------------------
 
 
 class TestSplitOperationHealth:
     def test_split_model_visible_in_health_operations(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """SPLIT_MODEL переопределяет слот: /health.operations показывает."""
+        """SPLIT_MODEL overrides the slot: /health.operations shows it."""
         _env(monkeypatch, 1500)
         monkeypatch.setenv("SPLIT_MODEL", "splitter-7b")
         get_settings.cache_clear()
@@ -710,17 +710,17 @@ class TestSplitOperationHealth:
         operations = body["operations"]
         assert "split" in operations
         assert operations["split"]["model"] == "splitter-7b"
-        assert operations["split"]["source"] == "op"  # переопределён операцией
+        assert operations["split"]["source"] == "op"  # overridden by the operation
 
     def test_split_takes_its_own_model(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Без SPLIT_* у нарезки — умолчание операции (режим один, 3.10.0).
+        """Without SPLIT_* the splitting takes the operation default (there is one mode, 3.10.0).
 
-        Слой слота вне цепочки: значение группы `summary` операции `split` не
-        достаётся — источник `default`.
+        The slot layer is out of the chain: the value of the `summary` group does not
+        reach the `split` operation — the source is `default`.
         """
         _env(monkeypatch, 1500)
-        # Общее тестовое окружение ставит имена операций — здесь `SPLIT_*`
-        # не заданы (слой слота вне цепочки, LSBN-S-21).
+        # The general test environment sets the operation names — here `SPLIT_*`
+        # are not set (the slot layer is out of the chain, LSBN-S-21).
         monkeypatch.delenv("SPLIT_MODEL", raising=False)
         monkeypatch.delenv("SPLIT_BASE_URL", raising=False)
         get_settings.cache_clear()
@@ -732,22 +732,22 @@ class TestSplitOperationHealth:
         assert split["source"] == "default"
 
 
-# --- save_migration_parts: защита лимита -------------------------------------
+# --- save_migration_parts: the limit guard -------------------------------------
 
 
 class TestSaveMigrationPartsGuard:
     def test_oversized_part_rolls_back(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Часть длиннее 1500 — отказ валидации, транзакция откатита цело."""
+        """A part longer than 1500 — a validation refusal, the transaction rolls back whole."""
         _migrate_down(monkeypatch)
         from app.services.notes import NoteValidationError
 
         service = NoteService(get_settings())
         with pytest.raises(NoteValidationError):
             service.save_migration_parts(
-                2, "default", [("Часть", _LONG)]  # длиннее целевого лимита
+                2, "default", [("Часть", _LONG)]  # longer than the target limit
             )
-        assert _statuses()[2][0] == "ожидает"  # статус не тронут
+        assert _statuses()[2][0] == "ожидает"  # the status is untouched
         with session(get_settings()) as conn:
             assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1

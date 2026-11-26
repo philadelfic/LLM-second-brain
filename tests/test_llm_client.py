@@ -1,15 +1,15 @@
-"""Тесты LLMClient (Фаза 11, пул 2 «LLM-адаптер»).
+"""Tests for LLMClient (Phase 11, pool 2 "LLM adapter").
 
-Юнит через httpx.MockTransport — без сети. Покрывается: payload-контракты
-обоих провайдеров (точный набор ключей), Bearer только при заданном
-ключе, 401/403 — LLMAuthError с hint без ретрая, 429/5xx — transient-флаг
-(ретрай решает вызывающий), reasoning-поля отброшены, check() — все
-четыре исхода + модель не в /api/tags, параметры таймаутов.
+Unit over httpx.MockTransport — no network. Covered: the payload contracts of
+both providers (the exact key set), Bearer only with a key set,
+401/403 — LLMAuthError with a hint and no retry, 429/5xx — the transient flag
+(the caller decides on the retry), reasoning fields dropped, check() — all
+four outcomes + a model missing from /api/tags, the timeout parameters.
 
-LSBN-S-21 (3.10.0): у клиента один источник конфигурации — операция.
-Фабрики слотов-групп (`for_summary`/`for_judge`/`for_embedding`) вырезаны
-из кода, поэтому каждый тест берёт спецификацию операции
-(`SlotSpec.for_operation`): адрес, модель и ключ — из env операции
+LSBN-S-21 (3.10.0): the client has a single source of configuration — the
+operation. The group-slot factories (`for_summary`/`for_judge`/`for_embedding`)
+are cut out of the code, so every test takes the spec of an operation
+(`SlotSpec.for_operation`): address, model and key — from the operation env
 (`SUMMARIZE_*`, `JUDGE_*`, `EMBED_*`).
 """
 
@@ -47,17 +47,17 @@ SYSTEM = "Системный промпт теста."
 USER = "Пользовательский текст теста."
 
 
-# --- вспомогательное ---------------------------------------------------------
+# --- helpers ---------------------------------------------------------------
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
-    """Settings с переопределённым окружением (по умолчанию — тестовое).
+    """Settings with the environment overridden (the test one by default).
 
-    Релиз 3.10.0 (LSBN-E-2, P-03): режим бюджета операций по умолчанию —
-    `unlimited` (лимит генерации не отправляется), поэтому тесты этого
-    модуля, проверяющие СТАРЫЙ контракт тела запроса (`num_predict` /
-    `max_tokens`), включают режим `capped` явно. Контракт режима
-    `unlimited` проверяет tests/test_budget_unlimited.py.
+    Release 3.10.0 (LSBN-E-2, P-03): the default budget mode of the operations is
+    `unlimited` (no generation limit is sent), so the tests of this
+    module that check the OLD request body contract (`num_predict` /
+    `max_tokens`) turn on the `capped` mode explicitly. The `unlimited` mode
+    contract is checked by tests/test_budget_unlimited.py.
     """
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -85,10 +85,10 @@ def op_spec(operation: str, settings: Settings) -> SlotSpec:
 
 
 class Recorder:
-    """Транспорт-лог: считает запросы, раздаёт scripted-ответы по очереди."""
+    """Transport log: counts the requests and hands out scripted responses in order."""
 
     def __init__(self, actions: list) -> None:
-        self.actions = actions  # httpx.Response | Exception, по одной на вызов
+        self.actions = actions  # httpx.Response | Exception, one per call
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -114,7 +114,7 @@ def last_payload(recorder: Recorder) -> dict:
 
 
 def ollama_chat_ok(content: str = "Ответ модели.") -> httpx.Response:
-    """Штатный ответ /api/chat (поле thinking присутствует — отбрасывается)."""
+    """The normal /api/chat response (the thinking field is present — it is dropped)."""
     return httpx.Response(
         200,
         json={
@@ -131,7 +131,7 @@ def ollama_chat_ok(content: str = "Ответ модели.") -> httpx.Response:
 
 
 def openai_chat_ok(content: str = "Ответ модели.") -> httpx.Response:
-    """Штатный ответ /v1/chat/completions (reasoning-поля присутствуют)."""
+    """The normal /v1/chat/completions response (the reasoning fields are present)."""
     return httpx.Response(
         200,
         json={
@@ -163,13 +163,13 @@ def models_body(*ids: str) -> httpx.Response:
     return httpx.Response(200, json={"object": "list", "data": [{"id": i} for i in ids]})
 
 
-# --- ollama chat: payload-контракт --------------------------------------------
+# --- ollama chat: the payload contract ----------------------------------------
 
 
 class TestOllamaChatPayload:
     def test_payload_exact_contract(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Байт-в-байт: model, messages system+user, stream:false,
-        num_predict, temperature; БЕЗ keep_alive и без think при флаге true."""
+        """Byte-for-byte: model, system+user messages, stream:false,
+        num_predict, temperature; NO keep_alive and no think when the flag is true."""
         settings = make_settings(
             monkeypatch, SUMMARIZE_THINK="true", SUMMARIZE_NUM_PREDICT="777"
         )
@@ -191,8 +191,8 @@ class TestOllamaChatPayload:
                 {"role": "user", "content": USER},
             ],
             "stream": False,
-            # Релиз 3.10.0 (LSBN-E-2, P-04): окно модели объявлено ВСЕГДА —
-            # здесь умолчание кода (32768), контекст операции не задан.
+            # Release 3.10.0 (LSBN-E-2, P-04): the model window is declared ALWAYS —
+            # here it is the code default (32768), the operation context is unset.
             "options": {
                 "num_predict": 777,
                 "temperature": TEMPERATURE,
@@ -201,7 +201,7 @@ class TestOllamaChatPayload:
         }
 
     def test_think_false_sends_explicit_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """SUMMARIZE_THINK=false → в теле явный «think»: false (как в v2.0)."""
+        """SUMMARIZE_THINK=false -> an explicit "think": false in the body (as in v2.0)."""
         settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
         client, recorder = make_client(
             op_spec("summarize", settings), [ollama_chat_ok()]
@@ -212,22 +212,22 @@ class TestOllamaChatPayload:
         assert "keep_alive" not in payload
 
     def test_judge_slot_think_false_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Слот judge: дефолт JUDGE_THINK=false → явный запрет рассуждений."""
+        """The judge slot: the default JUDGE_THINK=false -> reasoning is explicitly forbidden."""
         settings = make_settings(monkeypatch)
         client, recorder = make_client(op_spec("judge", settings), [ollama_chat_ok()])
         client.chat(SYSTEM, USER, num_predict=256)
         assert last_payload(recorder)["think"] is False
 
     def test_think_override_for_structural_judge(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """think=bool в вызове переопределяет флаг слота (судья структуры:
-        NAMESPACE_JUDGE_THINK поверх JUDGE_THINK)."""
+        """think=bool in the call overrides the slot flag (the structure judge:
+        NAMESPACE_JUDGE_THINK on top of JUDGE_THINK)."""
         settings = make_settings(monkeypatch, JUDGE_THINK="true", JUDGE_NUM_PREDICT="4096")
         client, recorder = make_client(op_spec("judge", settings), [ollama_chat_ok()])
         client.chat(SYSTEM, USER, num_predict=8, think=False)
         assert last_payload(recorder)["think"] is False
 
     def test_keep_alive_never_sent(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Решение №6: keep_alive не уходит никому (в v2.0 слался «15m»)."""
+        """Decision №6: keep_alive is never sent (in v2.0 "15m" was sent)."""
         settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
         client, recorder = make_client(
             op_spec("summarize", settings), [ollama_chat_ok()]
@@ -236,7 +236,7 @@ class TestOllamaChatPayload:
         assert "keep_alive" not in last_payload(recorder)
 
 
-# --- openai chat: payload-контракт + Bearer -----------------------------------
+# --- openai chat: payload contract + Bearer -----------------------------------
 
 
 class TestOpenaiChatPayload:
@@ -247,8 +247,8 @@ class TestOpenaiChatPayload:
         return op_spec("summarize", settings)
 
     def test_payload_exact_contract_with_bearer(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Байт-в-байт: max_tokens = num_predict, temperature, Bearer-заголовок;
-        без ollama-полей (stream/num_predict/think)."""
+        """Byte-for-byte: max_tokens = num_predict, temperature, the Bearer header;
+        no ollama fields (stream/num_predict/think)."""
         client, recorder = make_client(
             self.make_openai_summary(monkeypatch, "sk-test-key"), [openai_chat_ok()]
         )
@@ -271,7 +271,7 @@ class TestOpenaiChatPayload:
         }
 
     def test_empty_key_request_has_no_authorization(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Пустой ключ → запрос БЕЗ Authorization (решение №4)."""
+        """An empty key -> the request WITHOUT Authorization (decision №4)."""
         client, recorder = make_client(
             self.make_openai_summary(monkeypatch, ""), [openai_chat_ok()]
         )
@@ -279,7 +279,7 @@ class TestOpenaiChatPayload:
         assert "Authorization" not in recorder.requests[0].headers
 
     def test_judge_slot_openai_bearer(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Любой слот: openai с ключом шлёт Bearer своего {SLOT}_API_KEY."""
+        """Any slot: openai with a key sends the Bearer of its own {SLOT}_API_KEY."""
         settings = make_settings(
             monkeypatch, JUDGE_PROVIDER="openai", JUDGE_API_KEY="sk-judge"
         )
@@ -289,13 +289,13 @@ class TestOpenaiChatPayload:
         assert last_payload(recorder)["max_tokens"] == 256
 
 
-# --- 401/403: auth-ошибки с hint, без ретрая ----------------------------------
+# --- 401/403: auth errors with a hint, no retry --------------------------------
 
 
 class TestAuthErrors:
     def test_401_empty_key_hint_and_no_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """401 с пустым ключом: LLMAuthError с hint «задай {OP}_API_KEY…»,
-        одна попытка — ретрая нет."""
+        """401 with an empty key: LLMAuthError with the hint "set {OP}_API_KEY…",
+        one attempt — no retry."""
         settings = make_settings(
             monkeypatch, SUMMARIZE_PROVIDER="openai", SUMMARIZE_API_KEY=""
         )
@@ -315,7 +315,7 @@ class TestAuthErrors:
         assert recorder.calls == 1
 
     def test_403_bad_key_hint(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """403 при заданном (неверном) ключе: hint «ключ отклонён API»."""
+        """403 with a key set (but wrong): the hint that the API rejected the key."""
         settings = make_settings(
             monkeypatch, JUDGE_PROVIDER="openai", JUDGE_API_KEY="sk-wrong"
         )
@@ -330,7 +330,7 @@ class TestAuthErrors:
         assert recorder.calls == 1
 
     def test_401_embedding_slot_hint_names_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Hint использует имя слота: EMBED_API_KEY."""
+        """The hint uses the slot name: EMBED_API_KEY."""
         settings = make_settings(
             monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY=""
         )
@@ -346,10 +346,10 @@ class TestAuthErrors:
     def test_401_ollama_is_plain_error_without_key_hint(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ollama Bearer не шлёт — его 401 не про ключ: обычный LLMError
-        БЕЗ hint про {SLOT}_API_KEY, но с признаком `auth`: исход вызова —
-        AUTH (arch §6.1 «401/403 — ждать бессмысленно»; приёмка 13.10.2026,
-        ветвь auth сценария 3).
+        """Ollama sends no Bearer — its 401 is not about the key: a plain LLMError
+        WITHOUT a hint about {SLOT}_API_KEY, but with the `auth` flag: the call outcome is
+        AUTH (arch §6.1 "401/403 — waiting is pointless"; acceptance 13.10.2026,
+        the auth branch of scenario 3).
         """
         settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="ollama")
         client, recorder = make_client(
@@ -367,8 +367,8 @@ class TestAuthErrors:
     def test_403_ollama_is_plain_error_with_auth_flag(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """403 у ollama-слота: тот же признак `auth` (отказ доступа — не
-        «ответ не по контракту»); одна попытка, без ретрая.
+        """403 on an ollama slot: the same `auth` flag (an access refusal is not
+        "an off-contract response"); one attempt, no retry.
         """
         settings = make_settings(monkeypatch, JUDGE_PROVIDER="ollama")
         client, recorder = make_client(
@@ -382,13 +382,13 @@ class TestAuthErrors:
         assert recorder.calls == 1
 
 
-# --- 429/5xx/транспорт: transient-флаг, клиент сам не ретраит -----------------
+# --- 429/5xx/transport: the transient flag, the client does not retry --------
 
 
 class TestTransientErrors:
     @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
     def test_transient_statuses_marked(self, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
-        """429 (перегрузка) и 5xx — transient: сигнал для ретрая эмбеддера."""
+        """429 (overload) and 5xx — transient: the signal for the embedder retry."""
         settings = make_settings(monkeypatch)
         client, recorder = make_client(
             op_spec("summarize", settings), [httpx.Response(status, text="busy")]
@@ -401,7 +401,7 @@ class TestTransientErrors:
 
     @pytest.mark.parametrize("status", [400, 404, 422])
     def test_client_errors_not_transient(self, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
-        """Прочие 4xx — не транзиент (ошибка запроса/конфига)."""
+        """Other 4xx — not transient (a request/config error)."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
             op_spec("summarize", settings), [httpx.Response(status, text="bad")]
@@ -411,7 +411,7 @@ class TestTransientErrors:
         assert exc_info.value.transient is False
 
     def test_timeout_and_transport_transient(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Таймаут/транспорт — transient (как в v2.0: кандидаты на ретрай)."""
+        """Timeout/transport — transient (as in v2.0: retry candidates)."""
         settings = make_settings(monkeypatch)
         for exc in (
             httpx.ConnectError("connection refused"),
@@ -425,8 +425,8 @@ class TestTransientErrors:
             assert recorder.calls == 1
 
     def test_timeout_flag_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Отдельный признак таймаута (№39 §6.3): транспортный таймаут помечен
-        и timeout, и transient — исход различается на границе клиента."""
+        """A separate timeout flag (№39 §6.3): a transport timeout is marked
+        as both timeout and transient — the outcome differs at the client boundary."""
         settings = make_settings(monkeypatch)
         client, recorder = make_client(
             op_spec("summarize", settings), [httpx.ReadTimeout("timed out")]
@@ -439,7 +439,7 @@ class TestTransientErrors:
         assert recorder.calls == 1
 
     def test_openai_429_transient_no_retry(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """429 у openai — транзиент (эмбеддер ретраит), ретрая в клиенте нет."""
+        """429 from openai — transient (the embedder retries), no retry inside the client."""
         settings = make_settings(
             monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY="sk-e"
         )
@@ -452,12 +452,12 @@ class TestTransientErrors:
         assert recorder.calls == 1
 
 
-# --- парсинг ответа чата: reasoning прочь, пустой content — отказ --------------
+# --- chat response parsing: reasoning away, empty content is a refusal ----------
 
 
 class TestChatParsing:
     def test_ollama_thinking_dropped_content_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Поле `thinking` отбрасывается: читается только message.content."""
+        """The `thinking` field is dropped: only message.content is read."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
             op_spec("summarize", settings), [ollama_chat_ok("**ДУБЛЬ**")]
@@ -465,8 +465,8 @@ class TestChatParsing:
         assert client.chat(SYSTEM, USER, num_predict=10) == "**ДУБЛЬ**"
 
     def test_openai_reasoning_fields_dropped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """`reasoning_content`/`reasoning` игнорируются: читается только
-        choices[0].message.content."""
+        """`reasoning_content`/`reasoning` are ignored: only
+        choices[0].message.content is read."""
         settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         client, _ = make_client(
             op_spec("summarize", settings), [openai_chat_ok("Итоговый ответ")]
@@ -476,8 +476,8 @@ class TestChatParsing:
     def test_openai_content_none_with_reasoning_is_empty(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Ответ из одних рассуждений при `stop` — пустой ответ `empty`
-        (spec 6.7, P-13): бюджет не съеден, ремонт идёт в треде."""
+        """A response of pure reasoning with `stop` is the empty outcome `empty`
+        (spec 6.7, P-13): the budget is not consumed, the repair runs in the thread."""
         settings = make_settings(monkeypatch, SUMMARIZE_PROVIDER="openai")
         body = {
             "choices": [
@@ -503,8 +503,8 @@ class TestChatParsing:
     def test_empty_content_with_thinking_is_empty(
         self, monkeypatch: pytest.MonkeyPatch, content: str
     ) -> None:
-        """Пустой content при непустом thinking и `stop` — `empty`
-        (spec 6.7, P-13): нарушение `empty_with_thinking`, не budget-error."""
+        """An empty content with a non-empty thinking and `stop` — `empty`
+        (spec 6.7, P-13): the `empty_with_thinking` violation, not a budget error."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
             op_spec("summarize", settings), [ollama_chat_ok(content)]
@@ -517,8 +517,8 @@ class TestChatParsing:
     def test_empty_content_without_thinking_is_empty(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Пустой content БЕЗ рассуждения — прежний отказ empty (№39 §6.3):
-        «пусто» ≠ «недоступность», тип не смешивается с budget-error."""
+        """An empty content WITHOUT reasoning — the former refusal empty (№39 §6.3):
+        "empty" is not "unavailability", the type is not mixed with a budget error."""
         settings = make_settings(monkeypatch)
         body = {
             "model": "test-model",
@@ -536,7 +536,7 @@ class TestChatParsing:
 
     def test_budget_error_flags(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """LLMReasoningBudgetError: truncated=True, empty=False, transient=False
-        → исход TRUNCATED (задание ждёт внимания, не back-off)."""
+        -> the outcome TRUNCATED (the task waits for attention, not a back-off)."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
             op_spec("summarize", settings), [ollama_chat_thinking_empty()]
@@ -572,11 +572,11 @@ class TestChatParsing:
             client.chat(SYSTEM, USER, num_predict=10)
 
 
-# --- раздельные бюджеты ответа/рассуждения (LSBN-T-33) -------------------------
+# --- separate answer/reasoning budgets (LSBN-T-33) ------------------------------
 
 
 def ollama_chat_thinking_empty() -> httpx.Response:
-    """Ответ «flint-класса»: done_reason=length, thinking непуст, content пуст."""
+    """A "flint-class" response: done_reason=length, thinking non-empty, content empty."""
     return httpx.Response(
         200,
         json={
@@ -589,14 +589,14 @@ def ollama_chat_thinking_empty() -> httpx.Response:
 
 
 class TestSplitBudgets:
-    """Бюджет ответа не делится с рассуждением: sent = answer + reasoning
-    (окно контекста), пустой content при thinking — один авто-ретрай ×2."""
+    """The answer budget is not shared with reasoning: sent = answer + reasoning
+    (the context window), an empty content with thinking — one auto-retry ×2."""
 
     def test_sent_covers_answer_plus_reasoning(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Явный ответ 12000 при контексте 32768: в num_predict уходит всё окно
-        (ответ + резерв рассуждения), а не только ответ."""
+        """An explicit answer of 12000 with a context of 32768: the whole window goes
+        into num_predict (the answer + the reasoning reserve), not just the answer."""
         settings = make_settings(
             monkeypatch,
             SUMMARIZE_CONTEXT_TOKENS="32768",
@@ -621,7 +621,7 @@ class TestSplitBudgets:
     def test_think_false_sends_answer_only(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """think=false: рассуждение не резервируется, sent = ответ."""
+        """think=false: no reasoning is reserved, sent = the answer."""
         settings = make_settings(
             monkeypatch,
             SUMMARIZE_CONTEXT_TOKENS="32768",
@@ -635,7 +635,7 @@ class TestSplitBudgets:
         assert last_payload(recorder)["options"]["num_predict"] == 12000
 
     def test_unknown_context_degrades(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Контекст неизвестен: деградация — sent = ответ, reasoning = 0."""
+        """The context is unknown: degradation — sent = the answer, reasoning = 0."""
         settings = make_settings(
             monkeypatch, SUMMARIZE_THINK="true", SUMMARIZE_NUM_PREDICT="12000"
         )
@@ -650,8 +650,8 @@ class TestSplitBudgets:
     def test_escalation_retries_with_doubled_budget(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Первый вызов: content пуст, thinking был → авто-ретрай с удвоенным
-        sent (до окна); в meta — escalated_from и бюджеты ВТОРОГО вызова."""
+        """The first call: the content is empty, thinking was present -> an auto-retry with
+        a doubled sent (up to the window); meta carries escalated_from and the budgets of the SECOND call."""
         settings = make_settings(
             monkeypatch,
             SUMMARIZE_CONTEXT_TOKENS="32768",
@@ -666,9 +666,9 @@ class TestSplitBudgets:
         result = client.chat_result(SYSTEM, USER)
         assert result.content == "спасённый ответ"
         assert recorder.calls == 2
-        assert last_payload(recorder)["options"]["num_predict"] == 16000  # первый вызов: 12000+4000
+        assert last_payload(recorder)["options"]["num_predict"] == 16000  # first call: 12000+4000
         second_payload = json.loads(recorder.requests[1].read().decode())
-        # Ретрай: ×2 = 32000 (потолок окна не достигнут — окно ещё шире).
+        # The retry: ×2 = 32000 (the window ceiling is not reached — the window is even wider).
         assert second_payload["options"]["num_predict"] == 32000
         assert result.meta.escalated_from == 16000
         assert result.meta.sent_budget == 32000
@@ -676,9 +676,9 @@ class TestSplitBudgets:
     def test_escalation_exhausted_raises_budget_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Окно исчерпано первым вызовом (sent = окно, рассуждение не
-        резервировалось) — ретрая нет, отказ LLMReasoningBudgetError уходит
-        наверх (задание ждёт внимания, не back-off)."""
+        """The window is exhausted by the first call (sent = the window, the reasoning was
+        not reserved) — no retry, the LLMReasoningBudgetError refusal goes
+        up (the task waits for attention, not a back-off)."""
         settings = make_settings(
             monkeypatch,
             SUMMARIZE_CONTEXT_TOKENS="32768",
@@ -694,8 +694,8 @@ class TestSplitBudgets:
     def test_no_escalation_without_context(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Контекст неизвестен: деградация (reasoning=0) — ретрая нет, одна
-        попытка, отказ «съедено рассуждением»."""
+        """The context is unknown: degradation (reasoning=0) — no retry, one
+        attempt, the "eaten by reasoning" refusal."""
         settings = make_settings(monkeypatch, SUMMARIZE_THINK="true")
         client, recorder = make_client(
             op_spec("summarize", settings), [ollama_chat_thinking_empty()]
@@ -705,13 +705,13 @@ class TestSplitBudgets:
         assert recorder.calls == 1
 
 
-# --- embed: payload-контракты + разбор ответа ---------------------------------
+# --- embed: payload contracts + response parsing --------------------------------
 
 
 class TestEmbed:
     def test_ollama_embed_payload_and_result(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """POST /api/embed: model + input:[...]; вектора возвращаются как есть
-        (число/размерность проверяет EmbeddingService — не клиент)."""
+        """POST /api/embed: model + input:[...]; the vectors are returned as is
+        (the count/dimension is checked by EmbeddingService — not the client)."""
         settings = make_settings(monkeypatch)
         vectors = [[0.1, 0.2], [0.3, 0.4]]
         client, recorder = make_client(
@@ -731,8 +731,8 @@ class TestEmbed:
     def test_openai_embed_payload_bearer_and_ordering(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """POST /v1/embeddings: model + input, Bearer; элементы ответа
-        упорядочиваются по index (порядок результата = порядку входа)."""
+        """POST /v1/embeddings: model + input, Bearer; the response items
+        are ordered by index (the result order = the input order)."""
         settings = make_settings(
             monkeypatch, EMBED_PROVIDER="openai", EMBED_API_KEY="sk-e"
         )
@@ -791,7 +791,7 @@ class TestEmbed:
             client.embed([])
 
 
-# --- check(): четыре исхода, одна попытка, ~5 с --------------------------------
+# --- check(): four outcomes, one attempt, ~5 s ---------------------------------
 
 
 class TestCheck:
@@ -807,7 +807,7 @@ class TestCheck:
         assert recorder.calls == 1
 
     def test_ollama_model_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Модели слота нет в /api/tags → model_missing."""
+        """The slot model is not in /api/tags -> model_missing."""
         settings = make_settings(monkeypatch, JUDGE_MODEL="lfm2.5:latest")
         client, _ = make_client(
             op_spec("judge", settings), [tags_body("qwen3:32b", "llama3:8b")]
@@ -827,7 +827,7 @@ class TestCheck:
     def test_ollama_unreachable_on_bad_status(
         self, monkeypatch: pytest.MonkeyPatch, status: int
     ) -> None:
-        """5xx/404 — unreachable (WARN + деградация), не бросает."""
+        """5xx/404 — unreachable (WARN + degradation), it does not raise."""
         settings = make_settings(monkeypatch)
         client, _ = make_client(
             op_spec("summarize", settings), [httpx.Response(status, text="oops")]
@@ -864,7 +864,7 @@ class TestCheck:
         assert client.check() == CHECK_MODEL_MISSING
 
     def test_openai_auth_failed_on_401(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """401 у openai-check → auth_failed: фатальность решает main.py."""
+        """401 on the openai check -> auth_failed: fatality is decided by main.py."""
         settings = make_settings(monkeypatch, JUDGE_PROVIDER="openai", JUDGE_API_KEY="sk-wrong")
         client, _ = make_client(
             op_spec("judge", settings), [httpx.Response(401, json={"error": "bad key"})]
@@ -882,7 +882,7 @@ class TestCheck:
         assert "Authorization" not in recorder.requests[0].headers
 
 
-# --- конфигурация слотов и таймауты --------------------------------------------
+# --- slot configuration and timeouts --------------------------------------------
 
 
 class TestSlotsAndTimeouts:
@@ -912,11 +912,11 @@ class TestSlotsAndTimeouts:
         settings = make_settings(monkeypatch, JUDGE_TIMEOUT_SEC="300")
         spec = op_spec("judge", settings)
         assert spec.read_timeout == 300.0
-        assert spec.think is False  # дефолт JUDGE_THINK
+        assert spec.think is False  # the JUDGE_THINK default
 
     def test_the_operation_env_is_the_only_source(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """LSBN-S-21 (3.10.0): у операции нет слота-группы — адрес и модель
-        берутся из env операции; групповое имя не читается вовсе."""
+        """LSBN-S-21 (3.10.0): an operation has no slot group — the address and the model
+        come from the operation env; the group name is not read at all."""
         settings = make_settings(
             monkeypatch,
             SUMMARY_BASE_URL="http://legacy.test:9",
@@ -931,7 +931,7 @@ class TestSlotsAndTimeouts:
         assert "summary_model" not in type(settings).model_fields
 
     def test_connect_timeout_per_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """connect: ollama 2 с (LAN), openai 10 с (облако); read — операции."""
+        """connect: ollama 2 s (LAN), openai 10 s (cloud); read — per operation."""
         ollama_client, _ = make_client(
             op_spec("summarize", make_settings(monkeypatch)), []
         )
@@ -948,30 +948,30 @@ class TestSlotsAndTimeouts:
     def test_close_is_idempotent_enough(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client, _ = make_client(op_spec("summarize", make_settings(monkeypatch)), [])
         client.close()
-        client.close()  # повторный close не падает
+        client.close()  # a repeated close does not crash
 
 
 def test_options_carry_num_ctx_from_declared_context(monkeypatch) -> None:
-    """LSBN-D-14: заявленный контекст уходит в запрос как num_ctx.
+    """LSBN-D-14: the declared context goes into the request as num_ctx.
 
-    Без него сервер берёт свой дефолт (262 144 на ИИ-сервере), модель не влезает
-    в видеопамять и генерация проседает в разы — живой случай 11.11.2026.
+    Without it the server takes its own default (262 144 on the AI server), the model does not fit
+    into the video memory and generation drops several times over — the live case of 11.11.2026.
     """
     settings = make_settings(monkeypatch, SUMMARIZE_CONTEXT_TOKENS="32768")
     client, recorder = make_client(op_spec("summarize", settings), [ollama_chat_ok()])
     client.chat(SYSTEM, USER, num_predict=100)
     options = last_payload(recorder)["options"]
     assert options["num_ctx"] == 32768
-    # при заявленном контексте отправляемое = ответ + рассуждение (остаток окна)
+    # with a declared context the sent budget = the answer + the reasoning (the rest of the window)
     assert options["num_predict"] > 100
 
 
 def test_num_ctx_is_the_code_default_when_context_unknown(monkeypatch) -> None:
-    """Контекст не заявлен (0) — num_ctx равен умолчанию кода (сторож D-14).
+    """The context is not declared (0) — num_ctx equals the code default (the D-14 guard).
 
-    Релиз 3.10.0 (LSBN-E-2, P-04): окно модели задаётся ВСЕГДА — заявленный
-    `<OP>_CONTEXT_TOKENS` или умолчание кода (32768); сервер решает сам больше
-    не выбирает.
+    Release 3.10.0 (LSBN-E-2, P-04): the model window is ALWAYS set — the declared
+    `<OP>_CONTEXT_TOKENS` or the code default (32768); the server no longer
+    chooses on its own.
     """
     settings = make_settings(monkeypatch, SUMMARIZE_CONTEXT_TOKENS="0")
     client, recorder = make_client(op_spec("summarize", settings), [ollama_chat_ok()])
@@ -980,8 +980,8 @@ def test_num_ctx_is_the_code_default_when_context_unknown(monkeypatch) -> None:
 
 
 def test_no_output_limits_is_not_an_operation_env(monkeypatch) -> None:
-    """LSBN-S-21 (3.10.0): флаг `*_NO_OUTPUT_LIMITS` жил в слотах-группах — а
-    группы вырезаны: у операции такого env нет, и запрос несёт свои лимиты."""
+    """LSBN-S-21 (3.10.0): the `*_NO_OUTPUT_LIMITS` flag lived in the group slots — and
+    the groups are cut out: an operation has no such env, and the request carries its own limits."""
     settings = make_settings(
         monkeypatch, SUMMARIZE_NO_OUTPUT_LIMITS="true", SUMMARIZE_CONTEXT_TOKENS="65536"
     )
@@ -991,14 +991,14 @@ def test_no_output_limits_is_not_an_operation_env(monkeypatch) -> None:
     client, recorder = make_client(spec, [ollama_chat_ok()])
     client.chat(SYSTEM, USER, num_predict=100)
     payload = last_payload(recorder)
-    assert payload["options"]["num_predict"] > 0  # лимит ответа на месте
-    assert payload.get("options", {}).get("num_ctx") == 65536  # окно осталось
+    assert payload["options"]["num_predict"] > 0  # the answer limit is in place
+    assert payload.get("options", {}).get("num_ctx") == 65536  # the window is intact
     assert payload["stream"] is False
 
 
 def test_the_client_honours_the_flag_on_a_spec(monkeypatch) -> None:
-    """Сам клиент (не конфигурация) умеет снять лимиты: 12.11.2026 — облачные
-    модели ollama.com их не принимают. Спецификация собирается вручную."""
+    """The client itself (not the configuration) can drop the limits: 12.11.2026 — the cloud
+    models at ollama.com do not accept them. The spec is built by hand."""
     settings = make_settings(monkeypatch)
     spec = op_spec("summarize", settings)
     client, recorder = make_client(
@@ -1007,18 +1007,18 @@ def test_the_client_honours_the_flag_on_a_spec(monkeypatch) -> None:
     )
     client.chat(SYSTEM, USER, num_predict=100)
     payload = last_payload(recorder)
-    assert "num_predict" not in payload  # лимита ответа нет
+    assert "num_predict" not in payload  # no answer limit
     assert payload["stream"] is False
 
 
-# --- сторож: слой групп вырезан из кода (LSBN-S-21) ------------------------
+# --- guard: the group layer is cut out of the code (LSBN-S-21) --------------------
 
 
 def test_there_is_no_group_factory_or_client_in_the_code() -> None:
-    """Сторож П3: в `app/` нет ни одной фабрики и ни одного клиента слота-ГРУППЫ.
+    """Guard P3: there is not a single factory and not a single client of a GROUP slot in `app/`.
 
     `for_summary` / `for_judge` / `for_embedding` / `llm_summary` / `llm_judge`
-    / `llm_embedding` — ноль вхождений в коде приложения.
+    / `llm_embedding` — zero occurrences in the application code.
     """
     app_root = Path(__file__).resolve().parents[1] / "app"
     forbidden = (
@@ -1039,7 +1039,7 @@ def test_there_is_no_group_factory_or_client_in_the_code() -> None:
 
 
 def test_the_services_hold_the_client_of_every_operation(monkeypatch) -> None:
-    """`Services.operation_clients` заполнен для всех операций реестра."""
+    """`Services.operation_clients` is filled for every operation of the registry."""
     settings = make_settings(monkeypatch)
     services = build_services(settings)
     assert set(services.operation_clients) == set(OPERATION_REGISTRY) - {"decision"}
