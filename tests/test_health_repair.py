@@ -14,6 +14,7 @@ and the assembly of the health calls no model.
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -22,7 +23,7 @@ from fakes import clear_seeded_skills
 
 from app.config import get_settings
 from app.main import create_app
-from app.services import llm_client, operations, repair_stats
+from app.services import llm_client, repair_stats
 from app.services.operations import GENERATIVE_OPERATIONS, operations_health
 from app.services.round_journal import RoundJournal
 from app.services.worker import ensure_worker_jobs_schema
@@ -77,12 +78,10 @@ def _clean_counters():
     after the test (I-1, nit 3).
     """
     repair_stats.reset()
-    operations._repair_mirror().reset()
     llm_client.reset_budget_degradation()
     llm_client.reset_watchdog()
     yield
     repair_stats.reset()
-    operations._repair_mirror().reset()
     llm_client.reset_budget_degradation()
     llm_client.reset_watchdog()
 
@@ -301,6 +300,62 @@ def test_a_valid_answer_has_no_reason(settings):
     assert entry["last_repair_reason"] is None
     assert entry["last_repair_detail"] is None
     assert entry["rounds_last"] == 1
+
+
+# --- M-2 (P-23): the last job comes from the writer-side state ---------------
+
+
+def test_the_last_job_is_read_from_the_state_not_from_the_log(settings):
+    """M-2 (P-23): the three fields of the last job come from the state of the
+    counters, NOT from the channel of the rounds.
+
+    The channel `app.rounds` inherits LOG_LEVEL: above INFO its records do not
+    reach the reader, and the fields of the health froze. The writer-side
+    state is written by the writer of the terminal record (the journal), so
+    the fields are the same in a quiet process.
+    """
+    logger = logging.getLogger("app.rounds")
+    previous = logger.level
+    logger.setLevel(logging.WARNING)  # the channel is quiet - no record at all
+    try:
+        journal = RoundJournal(())
+        journal.result(
+            job="job-quiet",
+            slot="summarize",
+            rounds=2,
+            outcome=repair_stats.OUTCOME_REPAIR_OK,
+            violation=SimpleNamespace(kind="too_long", need=150, got=213, part=None),
+        )
+        repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 2)
+        entry = operations_health(settings)["summarize"]
+    finally:
+        logger.setLevel(previous)
+    assert entry["rounds_last"] == 2
+    assert entry["last_repair_reason"] == "too_long"
+    assert entry["last_repair_detail"] == {
+        "kind": "too_long",
+        "need": 150,
+        "got": 213,
+        "part": None,
+    }
+
+def test_the_transport_outcome_is_the_same_in_the_counter_and_the_mirror(settings):
+    """The transport failure: the counter of the state and the reason of the
+    health name the SAME outcome (release 3.10.0: the transport is its own
+    counter - NOT the runaway).
+    """
+    journal = RoundJournal(())
+    journal.result(
+        job="job-transport",
+        slot="summarize",
+        rounds=1,
+        outcome=repair_stats.OUTCOME_QUARANTINE,
+        stop_reason=None,
+    )
+    repair_stats.finish_job(repair_stats.OUTCOME_QUARANTINE, 1, stop_reason=None)
+    entry = operations_health(settings)["summarize"]
+    assert entry["counters"]["transport"] == 1
+    assert entry["last_repair_reason"] == "transport"
 
 
 # --- criterion 4: the health answers without a token -------------------------

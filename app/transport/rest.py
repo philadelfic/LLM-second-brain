@@ -751,7 +751,12 @@ def build_rest_router(settings: Settings) -> APIRouter:
             slots=slots,
             # LSBN-F-34: the operations block — from the registry and settings, no I/O
             # and no model calls (model/provider/source per operation).
-            operations=operations_health(settings),
+            # LSBN-D-33: the decision channel is in the block too — its pause is
+            # the state of the breaker of the decision service (`/health.slots`).
+            operations=operations_health(
+                settings,
+                decision_paused=slots.get("decision", {}).get("state") == "paused",
+            ),
             areas=areas,
             warnings=warnings,
             decision=decision,

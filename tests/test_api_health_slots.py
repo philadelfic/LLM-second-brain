@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.services.llm_client import ChatMeta, ChatResult
 from app.services.slot_outcome import SlotOutcome
+from fakes import _expected_fields
 
 # The keys of `/health.slots` in the one mode (LSBN-S-21): the OPERATIONS only
 # — the deprecated aggregates of the old slot groups are gone with the groups.
@@ -160,6 +161,8 @@ OPERATIONS = (
     "judge",
     "structure_judge",
     "embed",
+    # LSBN-D-33: the decision channel - the reserve slot (F-12).
+    "decision",
 )
 
 
@@ -221,40 +224,3 @@ def test_operations_block_has_no_addresses(
     assert "merge-private" not in raw
     assert "sk-merge-test" not in raw
     assert "base_url" not in raw
-
-
-def _expected_fields(name: str) -> set[str]:
-    """The fields of the entry of the operation (spec 6.9, design 4.7).
-
-    The repair part belongs to the eight generative operations; `embed` has no
-    repair cycle (design 4.7); the defects belong to the summary alone.
-    """
-    from app.services.operations import GENERATIVE_OPERATIONS
-
-    fields = {
-        "model",
-        "provider",
-        "source",
-        "answer_budget",
-        "reasoning_budget",
-        "sent_budget",
-        "answer_source",
-        "reasoning_source",
-        "budget_mode",
-        "budget_mode_reason",
-        "context_tokens",
-        "context_source",
-    }
-    if name in GENERATIVE_OPERATIONS:
-        fields |= {
-            "max_rounds",
-            "watchdog_sec",
-            "rounds_last",
-            "rounds_avg",
-            "last_repair_reason",
-            "last_repair_detail",
-            "counters",
-        }
-    if name == "summarize":
-        fields |= {"defects"}
-    return fields

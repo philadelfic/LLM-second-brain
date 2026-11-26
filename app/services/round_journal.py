@@ -36,6 +36,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from app.observability import _RESERVED_FIELDS, ROUNDS_LOGGER, mask_secrets
+from app.services import repair_stats
 
 #: The events of the journal (spec 6.10).
 JOB_EVENT = "repair_job"
@@ -216,6 +217,13 @@ class RoundJournal:
             "carrier": carrier,
         }
         self._write(RESULT_EVENT, payload)
+        # M-2 (P-23): the writer hands the violation of the job over to the
+        # counters' state - the health reads the fields of the last job from
+        # there, NOT from this channel (the channel inherits LOG_LEVEL: above
+        # INFO its records do not reach the reader and the fields freeze).
+        repair_stats.note_detail(
+            rounds, outcome, stop_reason, payload["violation"]
+        )
 
     # --- the writing ---------------------------------------------------------
 

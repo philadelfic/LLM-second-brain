@@ -105,3 +105,75 @@ def test_snapshot_has_the_average_rounds_and_the_spec_keys() -> None:
         "off_contract",
         "transport",
     }
+
+
+def test_the_last_job_is_in_the_state_of_the_counters() -> None:
+    """M-2 (P-23): the writer-side state of the last job - the health reads the
+    fields of the last job from here, NOT from the journal of the rounds (the
+    channel inherits LOG_LEVEL: above INFO the fields of the health freeze).
+    """
+    repair_stats.note_detail(
+        3,
+        repair_stats.OUTCOME_QUARANTINE,
+        "rounds_exhausted",
+        {"kind": "too_long", "need": 150, "got": 213, "part": None},
+    )
+    repair_stats.finish_job(
+        repair_stats.OUTCOME_QUARANTINE, 3, stop_reason="rounds_exhausted"
+    )
+    last = repair_stats.snapshot()["last_job"]
+    assert last is not None
+    assert last["rounds"] == 3
+    assert last["outcome"] == repair_stats.OUTCOME_QUARANTINE
+    assert last["stop_reason"] == "rounds_exhausted"
+    assert last["detail"] == {
+        "kind": "too_long",
+        "need": 150,
+        "got": 213,
+        "part": None,
+    }
+
+
+def test_the_detail_of_another_job_is_not_inherited() -> None:
+    """The detail belongs to its job: a job without a violation does not
+    inherit the violation of the previous one (the handoff is named with the
+    job it belongs to).
+    """
+    repair_stats.note_detail(
+        2,
+        repair_stats.OUTCOME_REPAIR_OK,
+        None,
+        {"kind": "too_long", "need": 150, "got": 213, "part": None},
+    )
+    repair_stats.finish_job(repair_stats.OUTCOME_QUARANTINE, 1, stop_reason="timeout")
+    last = repair_stats.snapshot()["last_job"]
+    assert last is not None
+    assert last["detail"] is None
+
+
+def test_the_last_job_detail_keeps_only_the_four_fields() -> None:
+    """The detail of the state - the four fields of the health (the parts and
+    the detail of the violation are the journal's business, not the state's).
+    """
+    repair_stats.note_detail(
+        1,
+        repair_stats.OUTCOME_REPAIR_OK,
+        None,
+        {
+            "kind": "too_long",
+            "need": 150,
+            "got": 213,
+            "part": None,
+            "parts": [1],
+            "detail": "the whole text of the violation",
+        },
+    )
+    repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 1)
+    last = repair_stats.snapshot()["last_job"]
+    assert last is not None
+    assert last["detail"] == {
+        "kind": "too_long",
+        "need": 150,
+        "got": 213,
+        "part": None,
+    }

@@ -14,7 +14,7 @@ from app.services.notes import NoteService
 from app.services.worker import BackgroundWorker, build_judge_job
 from app.storage.db import init_db, session, transaction
 from app.transport.auth import BearerAuthMiddleware
-from fakes import HashEmbedder, RecordingDedup, clear_seeded_skills
+from fakes import HashEmbedder, RecordingDedup, _expected_fields, clear_seeded_skills
 
 
 class TestHealth:
@@ -54,6 +54,8 @@ class TestHealth:
             "judge",
             "structure_judge",
             "embed",
+            # LSBN-D-33: the decision channel - the reserve slot (F-12).
+            "decision",
         }
         for name, snapshot in operations.items():
             # LSBN-T-33: next to the model — the separate budgets of the operation.
@@ -239,6 +241,11 @@ class TestHealth:
                 "last_reasoning_budget",
                 "last_sent_budget",
             } | ({"nested_calls"} if name == "split" else set())
+        # LSBN-D-33: the decision channel is in the operations block - the
+        # reserve slot (F-12) with its own env and its own gate.
+        decision = body["operations"]["decision"]
+        assert set(decision) == {"model", "provider", "source", "paused"}
+        assert decision["source"] in ("op", "default")
         # №40 (FR-4.3): /health.areas — for all the areas {enabled, pending}.
         assert set(body["areas"]) == {"skills", "terms", "user", "logs"}
         for stat in body["areas"].values():
@@ -503,40 +510,3 @@ class TestNonAsciiBearerMiddleware:
         middleware = BearerAuthMiddleware(self._app, "correct-token", frozenset())
         scope = self._scope([(b"authorization", b"Bearer")])
         assert await self._status(middleware, scope) == 401
-
-
-def _expected_fields(name: str) -> set[str]:
-    """The fields of the entry of the operation (spec 6.9, design 4.7).
-
-    The repair part belongs to the eight generative operations; `embed` has no
-    repair cycle (design 4.7); the defects belong to the summary alone.
-    """
-    from app.services.operations import GENERATIVE_OPERATIONS
-
-    fields = {
-        "model",
-        "provider",
-        "source",
-        "answer_budget",
-        "reasoning_budget",
-        "sent_budget",
-        "answer_source",
-        "reasoning_source",
-        "budget_mode",
-        "budget_mode_reason",
-        "context_tokens",
-        "context_source",
-    }
-    if name in GENERATIVE_OPERATIONS:
-        fields |= {
-            "max_rounds",
-            "watchdog_sec",
-            "rounds_last",
-            "rounds_avg",
-            "last_repair_reason",
-            "last_repair_detail",
-            "counters",
-        }
-    if name == "summarize":
-        fields |= {"defects"}
-    return fields
