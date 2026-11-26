@@ -471,3 +471,25 @@ def test_the_hooks_change_nothing_without_an_explicit_action() -> None:
     assert proc.returncode == 0, proc.stderr
     for verb in ("docker stop", "docker start", "docker pause", "iptables"):
         assert verb not in proc.stdout
+
+
+def test_the_outage_branches_find_their_probe_notes() -> None:
+    """Scenario 2 looks its probe notes up BY THE OPERATION (LSBN-D-30).
+
+    The registry of the runner names the notes of the outage branches by the
+    operation (`note_outage_summarize`, `note_outage_embed`,
+    `note_outage_judge`): the branch used to look up `note_outage_<group>`
+    (`note_outage_summarize` was built from the group `summary`) and the
+    runner died with a KeyError on scenario 2 — the scenarios 2..9 never ran.
+    """
+    from scripts import e2e_release32 as acceptance
+
+    acceptance.CFG.setdefault("prefix", "e2e32")
+    acceptance.configure_probe_data("2601151200", 1)
+    for group in acceptance.SLOT_OUTAGE_ORDER:
+        operation = acceptance.slot_names(group)["health"]
+        assert acceptance.RUN[f"note_outage_{operation}"]
+
+    # The names of the GROUPS are not registered any more.
+    for group in ("embedding", "summary"):
+        assert f"note_outage_{group}" not in acceptance.RUN
