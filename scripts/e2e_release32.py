@@ -710,6 +710,45 @@ def slot_stat(snapshot: dict, slot: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+# The fields every entry of `/health.slots` must carry (the observability and
+# the diagnostics of the operation).
+SLOT_FIELDS = {"ok", "last_outcome", "paused_until", "attention",
+               "last_finish_reason", "last_budget", "last_budget_source",
+               "last_had_thinking"}
+
+
+def check_health_surface(snapshot: dict) -> None:
+    """The shape of `/health`: the queues and the OPERATIONS of the slots.
+
+    Release 3.10.0 (LSBN-S-21): the slot GROUPS are gone from
+    `/health.slots` — the surface is the operations (`summarize`, `title`,
+    `merge`, `judge`, `embed`, `classify`, `decision`).
+
+    The legacy quartet (`embedding`, `summary`, `judge`, `decision`) is NOT
+    checked here any more (LSBN-D-34): `judge` and `decision` are operations
+    and are checked in the operation block below — once, without a duplicate —
+    while `embedding` and `summary` are group names that the operation mode
+    does not report at all (the runner read them as two false reds).
+    """
+    for queue in HEALTH_QUEUES:
+        stat = queue_stat(snapshot, queue)
+        check(f"/health.queues reports {queue} with waiting/attention",
+              stat is not None and "waiting" in stat and "attention" in stat,
+              f"{stat}")
+    for queue in OPERATION_QUEUES:
+        stat = queue_stat(snapshot, queue)
+        check(f"/health.queues reports the operation queue {queue} "
+              "with waiting/attention",
+              stat is not None and "waiting" in stat and "attention" in stat,
+              f"{stat}")
+    for operation in OPERATION_SLOTS:
+        stat = slot_stat(snapshot, operation)
+        check(f"/health.slots reports the operation {operation} "
+              "(ok/last_outcome/paused_until/attention/diagnostics)",
+              stat is not None and SLOT_FIELDS <= set(stat),
+              f"{stat}")
+
+
 def queue_has_work(rest: httpx2.AsyncClient, queue: str,
                    *, min_age: float = 0.0) -> Callable[[], Awaitable[tuple[bool, str]]]:
     """Predicate: the queue shows work (pending OR waiting), age grown enough.
@@ -1599,36 +1638,9 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
         check(f"/health.version == {expected!r} (the source: {source})",
               actual == expected,
               f"expected={expected!r}, got {actual!r}")
-    for queue in HEALTH_QUEUES:
-        stat = queue_stat(snapshot, queue)
-        check(f"/health.queues reports {queue} with waiting/attention",
-              stat is not None and "waiting" in stat and "attention" in stat,
-              f"{stat}")
-    for slot in SLOTS:
-        stat = slot_stat(snapshot, slot)
-        check(f"/health.slots reports {slot} (ok/last_outcome/paused_until/attention/diagnostics)",
-              stat is not None
-              and {"ok", "last_outcome", "paused_until", "attention",
-                   "last_finish_reason", "last_budget",
-                   "last_budget_source", "last_had_thinking"} <= set(stat),
-              f"{stat}")
-    # The surface of the OPERATIONS is the primary one (release 3.10.0: the
-    # groups are gone) — the scenarios read the operations.
-    for queue in OPERATION_QUEUES:
-        stat = queue_stat(snapshot, queue)
-        check(f"/health.queues reports the operation queue {queue} "
-              "with waiting/attention",
-              stat is not None and "waiting" in stat and "attention" in stat,
-              f"{stat}")
-    for operation in OPERATION_SLOTS:
-        stat = slot_stat(snapshot, operation)
-        check(f"/health.slots reports the operation {operation} "
-              "(ok/last_outcome/paused_until/attention/diagnostics)",
-              stat is not None
-              and {"ok", "last_outcome", "paused_until", "attention",
-                   "last_finish_reason", "last_budget",
-                   "last_budget_source", "last_had_thinking"} <= set(stat),
-              f"{stat}")
+    # The shape of /health: the queues and the OPERATIONS of the slots (the
+    # legacy slot groups are gone — see `check_health_surface`, LSBN-D-34).
+    check_health_surface(snapshot)
     info(f"model slots at the start: embedding_ok={snapshot.get('embedding_ok')}, "
          f"summarizer_ok={snapshot.get('summarizer_ok')}, "
          f"judge_ok={snapshot.get('judge_ok')}")
