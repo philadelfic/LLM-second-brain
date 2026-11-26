@@ -134,12 +134,12 @@ def test_the_defects_are_only_of_the_summary(settings):
 def test_the_defects_are_the_kinds_of_the_violations(settings):
     """The composition of the defects is fixed (I-2, M-1/M4).
 
-    The counter of the kinds is global (it counts the violations of every
-    operation) - the delta from the canon is declared in the report of the
-    step.
+    Release 3.10.0 (Р-1): the counter of the kinds is counted per slot - the
+    block shows the violations of ITS operation, not the violations of the
+    whole process.
     """
-    repair_stats.note_defect("too_long")
-    repair_stats.note_defect("low_coverage")
+    repair_stats.note_defect("too_long", slot="summarize")
+    repair_stats.note_defect("low_coverage", slot="summarize")
     block = operations_health(settings)
     assert block["summarize"]["defects"] == {"too_long": 1, "low_coverage": 1}
     assert "cap_summary" not in block["summarize"]["defects"]
@@ -177,9 +177,12 @@ def test_the_budget_mode_and_its_reason_follow_the_configuration(
 
 def test_the_average_of_the_rounds_is_the_mean_of_the_jobs(settings):
     """M-1/M3: the average of the rounds is a number, not a zero."""
-    repair_stats.finish_job(repair_stats.OUTCOME_OK, 2)
+    repair_stats.finish_job(repair_stats.OUTCOME_OK, 2, slot="summarize")
     repair_stats.finish_job(
-        repair_stats.OUTCOME_QUARANTINE, 1, stop_reason="rounds_exhausted"
+        repair_stats.OUTCOME_QUARANTINE,
+        1,
+        stop_reason="rounds_exhausted",
+        slot="summarize",
     )
     entry = operations_health(settings)["summarize"]
     assert entry["rounds_avg"] == 1.5
@@ -224,9 +227,12 @@ def test_the_counters_are_the_seven_outcomes_of_the_code(settings):
 def test_every_outcome_increases_exactly_one_counter(settings):
     """One outcome - one counter (I-9): the counter of the health agrees."""
     repair_stats.finish_job(
-        repair_stats.OUTCOME_QUARANTINE, 2, stop_reason="rounds_exhausted"
+        repair_stats.OUTCOME_QUARANTINE,
+        2,
+        stop_reason="rounds_exhausted",
+        slot="summarize",
     )
-    repair_stats.finish_job(repair_stats.OUTCOME_OK, 1)
+    repair_stats.finish_job(repair_stats.OUTCOME_OK, 1, slot="summarize")
     counters = operations_health(settings)["summarize"]["counters"]
     assert counters["repair_quarantine"] == 1
     assert counters["repair_ok"] == 1
@@ -254,7 +260,7 @@ def test_the_last_job_comes_from_the_journal(settings):
         outcome=repair_stats.OUTCOME_REPAIR_OK,
         violation=SimpleNamespace(kind="too_long", need=150, got=213, part=None),
     )
-    repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 2)
+    repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 2, slot="summarize")
     entry = operations_health(settings)["summarize"]
     assert entry["rounds_last"] == 2
     assert entry["last_repair_reason"] == "too_long"
@@ -278,7 +284,10 @@ def test_the_stop_reason_of_the_last_job(settings):
         stop_reason="rounds_exhausted",
     )
     repair_stats.finish_job(
-        repair_stats.OUTCOME_QUARANTINE, 3, stop_reason="rounds_exhausted"
+        repair_stats.OUTCOME_QUARANTINE,
+        3,
+        stop_reason="rounds_exhausted",
+        slot="summarize",
     )
     entry = operations_health(settings)["summarize"]
     assert entry["last_repair_reason"] == "rounds_exhausted"
@@ -295,7 +304,7 @@ def test_a_valid_answer_has_no_reason(settings):
         rounds=1,
         outcome=repair_stats.OUTCOME_OK,
     )
-    repair_stats.finish_job(repair_stats.OUTCOME_OK, 1)
+    repair_stats.finish_job(repair_stats.OUTCOME_OK, 1, slot="summarize")
     entry = operations_health(settings)["summarize"]
     assert entry["last_repair_reason"] is None
     assert entry["last_repair_detail"] is None
@@ -326,7 +335,7 @@ def test_the_last_job_is_read_from_the_state_not_from_the_log(settings):
             outcome=repair_stats.OUTCOME_REPAIR_OK,
             violation=SimpleNamespace(kind="too_long", need=150, got=213, part=None),
         )
-        repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 2)
+        repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 2, slot="summarize")
         entry = operations_health(settings)["summarize"]
     finally:
         logger.setLevel(previous)
@@ -352,7 +361,9 @@ def test_the_transport_outcome_is_the_same_in_the_counter_and_the_mirror(setting
         outcome=repair_stats.OUTCOME_QUARANTINE,
         stop_reason=None,
     )
-    repair_stats.finish_job(repair_stats.OUTCOME_QUARANTINE, 1, stop_reason=None)
+    repair_stats.finish_job(
+        repair_stats.OUTCOME_QUARANTINE, 1, stop_reason=None, slot="summarize"
+    )
     entry = operations_health(settings)["summarize"]
     assert entry["counters"]["transport"] == 1
     assert entry["last_repair_reason"] == "transport"
