@@ -468,3 +468,49 @@ def test_verify_split_batch_garbage_raises(monkeypatch) -> None:
     with pytest.raises(JudgeError):
         service.verify_split("s" * 5000, ["p1"])
     service.close()
+
+
+# --- V-5 (release 3.10.0, P-23): the stop reason gates the split verdict -------
+
+
+def _runaway_body(content: str) -> dict:
+    """A runaway answer: done_reason="length" without a sent limit - the client
+    classifies it as stop_reason="runaway"; the text is cut anywhere."""
+    body = ok_body(content)
+    body["done_reason"] = "length"
+    return body
+
+
+def test_verify_split_runaway_is_not_parsed(monkeypatch) -> None:
+    """V-5: a truncated runaway answer is NOT parsed into verdict markers.
+
+    A runaway cuts the answer anywhere: the truncated text beginning with
+    COMPLETE must not pass as "nothing is lost" (a silent data loss). The
+    quarantine goes by the stop reason - the same route as `_judge_generative`
+    (`repair.QUARANTINE_STOPS`).
+    """
+    from app.services.slot_outcome import SlotOutcome
+
+    settings = make_settings(monkeypatch, SPLIT_VERIFY_SEGMENT_CHARS="2000")
+    service, _ = make_service(
+        settings, [httpx.Response(200, json=_runaway_body("COMPLETE"))]
+    )
+    with pytest.raises(JudgeError) as caught:
+        service.verify_split("s" * 5000, ["p1"])
+    error = caught.value
+    assert error.stop_reason == "runaway"
+    assert error.outcome == SlotOutcome.TIMEOUT
+    assert error.meta is not None and error.meta.stop_reason == "runaway"
+    assert service.last_attempt_ok is False
+    service.close()
+
+
+def test_verify_split_complete_stop_answer_is_none(monkeypatch) -> None:
+    """V-5 regression: a normal COMPLETE (done_reason="stop") - as before."""
+    settings = make_settings(monkeypatch, SPLIT_VERIFY_SEGMENT_CHARS="2000")
+    service, _ = make_service(
+        settings, [httpx.Response(200, json=ok_body("COMPLETE"))]
+    )
+    assert service.verify_split("s" * 5000, ["p1"]) is None
+    assert service.last_attempt_ok is True
+    service.close()

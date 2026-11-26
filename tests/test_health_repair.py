@@ -41,21 +41,6 @@ CODE_COUNTERS = {
     "transport",
 }
 
-#: The fields of the repair part (spec 6.9).
-REPAIR_FIELDS = {
-    "budget_mode",
-    "budget_mode_reason",
-    "context_tokens",
-    "context_source",
-    "max_rounds",
-    "watchdog_sec",
-    "rounds_last",
-    "rounds_avg",
-    "last_repair_reason",
-    "last_repair_detail",
-    "counters",
-}
-
 #: The default context window of an operation (`slot_budget`).
 DEFAULT_CONTEXT_TOKENS = 32768
 
@@ -113,10 +98,12 @@ def test_the_eight_generative_operations_carry_the_repair_fields(settings):
     probability) have no repair cycle.
     """
     assert len(GENERATIVE_OPERATIONS) == 8
+    from fakes import _expected_fields
+
     block = operations_health(settings)
     for operation in GENERATIVE_OPERATIONS:
         entry = block[operation]
-        missing = REPAIR_FIELDS - set(entry)
+        missing = _expected_fields(operation) - set(entry)
         assert not missing, f"{operation}: {sorted(missing)}"
         assert entry["budget_mode"] in ("unlimited", "capped")
         assert entry["sent_budget"] >= 0
@@ -329,3 +316,44 @@ def test_health_without_a_token_is_200(health_client):
         assert set(entry["counters"]) == CODE_COUNTERS
         assert entry["budget_mode"] in ("unlimited", "capped")
         assert "sent_budget" in entry
+
+# --- M-4/M-5 (release 3.10.0): the ceiling does not follow the mode; the read is pure
+
+
+def test_the_sent_budget_is_the_configured_ceiling(settings, monkeypatch):
+    """M-4: sent_budget is the operation's configured ceiling (spec 6.9).
+
+    budget_mode flips unlimited -> capped by the operator flag, and the
+    ceiling stays: in unlimited the limit is not sent to the provider at all
+    (the pair budget_mode + sent_budget must not read as "the limit of THIS
+    request" - the gate decision).
+    """
+    unlimited = operations_health(settings)["summarize"]
+    monkeypatch.setenv("SUMMARIZE_BUDGET_MODE", "capped")
+    get_settings.cache_clear()
+    capped = operations_health(get_settings())["summarize"]
+    assert unlimited["budget_mode"] == "unlimited"
+    assert capped["budget_mode"] == "capped"
+    assert capped["budget_mode_reason"] == "operator_flag"
+    assert unlimited["sent_budget"] == capped["sent_budget"] > 0
+
+
+def test_the_health_read_is_idempotent(settings):
+    """M-5: two consecutive /health reads give the identical snapshot."""
+    first = operations_health(settings)["summarize"]
+    second = operations_health(settings)["summarize"]
+    assert first == second
+
+
+def test_the_read_of_health_does_not_write_the_watchdog(settings, monkeypatch):
+    """M-5: the read is pure - the explicit base is not registered.
+
+    With <OP>_WATCHDOG_SEC the deadline is computed from the base (the value
+    is preserved), but the base does not appear in the process state: only a
+    real call registers it (watchdog_deadline(register_base=False)).
+    """
+    monkeypatch.setenv("SUMMARIZE_WATCHDOG_SEC", "1")
+    get_settings.cache_clear()
+    entry = operations_health(get_settings())["summarize"]
+    assert entry["watchdog_sec"] == 30.0
+    assert "summarize" not in llm_client.watchdog_snapshot()
