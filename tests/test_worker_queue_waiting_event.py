@@ -16,17 +16,25 @@ import pytest
 from app.services.jobs import BackoffState, JobSpec, _log_queue_waiting, run_loop
 
 
-def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """An instant `asyncio.sleep` recording the requested pauses (no back-off waiting)."""
-    real_sleep = asyncio.sleep
-    delays: list[float] = []
+def patch_wait(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """An instant timeout of the job loop's event wait (D-35).
 
-    async def spy(delay: float, *args: object, **kwargs: object) -> None:
-        delays.append(delay)
-        await real_sleep(0)
+    After D-35 the "on demand" grown wait is `wait_for(event, interval)`;
+    a test with no signal counts the ladder step as fully elapsed: the call
+    is recorded and `TimeoutError` is raised at once. Foreign `wait_for`
+    calls (the test's own guard) run for real.
+    """
+    real_wait_for = asyncio.wait_for
+    timeouts: list[float] = []
 
-    monkeypatch.setattr(asyncio, "sleep", spy)
-    return delays
+    async def spy(awaitable, timeout=None, *args: object, **kwargs: object):  # noqa: ANN001, ANN202
+        if getattr(awaitable, "__qualname__", "") == "Event.wait":
+            timeouts.append(float(timeout) if timeout is not None else -1.0)
+            raise asyncio.TimeoutError()
+        return await real_wait_for(awaitable, timeout, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", spy)
+    return timeouts
 
 
 async def _noop() -> int:
@@ -95,7 +103,7 @@ async def test_event_once_per_iteration_on_idle_run(monkeypatch, caplog) -> None
                 2026-10-12 (an event per run without sleep).
     """
     caplog.clear()
-    delays = patch_sleep(monkeypatch)
+    waits = patch_wait(monkeypatch)
     calls = {"runs": 0}
 
     async def process() -> int:
@@ -118,8 +126,10 @@ async def test_event_once_per_iteration_on_idle_run(monkeypatch, caplog) -> None
     )
     with caplog.at_level(logging.INFO, logger="app"):
         await asyncio.wait_for(
-            run_loop(spec, lambda: len(delays) >= 2, BackoffState(30)), timeout=1.0
+            run_loop(spec, lambda: len(waits) >= 2, BackoffState(30)), timeout=1.0
         )
-    # Two wait iterations: one event each (the runs — 2 × lost wakeup).
+    # Two wait iterations: one event each (the runs — 2 × lost wakeup); the
+    # wait itself is the D-35 interruptible one, with no signal it takes the
+    # full ladder step (the instant timeout of the patch).
     assert calls["runs"] == 4
     assert len(_waiting_records(caplog)) == 2

@@ -25,6 +25,18 @@
     back-off up to 15 min; the recheck does not cause storms with unavailable
     models — a failure is not progress, arch §3.2).
 
+    D-35 (the ruling of 2026-11-27, 3.10.0): the "on demand" wait over a
+    NON-EMPTY queue is interruptible by the job's own signal — a fresh note
+    gets its batch without waiting out the grown ladder (the bare sleep made
+    the QA-6 recovery note stay pending for the whole 600 s guard with the
+    channel already healthy). The no39-05 threshold keeps the signal-driven
+    cadence at ONE attempt per `interval_sec` per job whatever fired the
+    event (the judge event rides every vectorization run, idle ones
+    included): too-early wakes are swallowed and the rest of the cap is
+    slept out. A signal never resets the ladder — only a productive run
+    does; without signals the pacing is exactly the old one (a full wait,
+    then grow).
+
     A job with no queue and no event (a periodic sweep, `expiration`) is served by
     a **fixed** interval: `backoff_state.fixed=True` — the pause always equals
     `interval_sec`, the back-off does not grow (FR-1.5 — the behavior is preserved
@@ -57,6 +69,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -378,12 +391,26 @@ async def run_loop(
             progress (no39-05), the loop goes into `queue_waiting` + back-off; when the
             pause has expired the `gate` itself makes one probe knock and may lift the
             breaker (the batch goes in the same run).
+
+            The "on demand" wait over a non-empty queue is interruptible (D-35,
+            the ruling of 2026-11-27): a signal wakes the loop and buys ONE
+            attempt, granted no earlier than `interval_sec` after the job's
+            last attempt (the no39-05 threshold — a signal storm cannot pace
+            the job). The ladder is never reset by a signal; a full wait
+            (nothing woke the loop) still ends with the grow, as before.
     """
     if not spec.enabled:
         return
+    # The no39-05 threshold anchor (D-35, the ruling of 2026-11-27): the
+    # monotonic time of this loop's last attempt — the signal-driven
+    # iterations may start no earlier than `interval_sec` after it. Shared
+    # by every attempt source of the job (the ladder step, the lost-wakeup
+    # recheck, the signal wake), so a storm of events cannot pace the job.
+    last_attempt = 0.0
     while not stopping():
         try:
             processed = await _gated_process(spec)
+            last_attempt = time.monotonic()
             if backoff_state.fixed:
                 # A periodic sweep with a fixed schedule: the pause is the
                 # job interval, not the presence of work (nothing to drain).
@@ -418,6 +445,7 @@ async def run_loop(
             spec.wait_event.clear()
             if spec.queue_empty is not None and not await _call_hook(spec.queue_empty):
                 processed = await _gated_process(spec)
+                last_attempt = time.monotonic()
                 if processed > 0:
                     backoff_state.interval = float(spec.interval_sec)
                     continue
@@ -427,8 +455,43 @@ async def run_loop(
                 # a sleepless retry would become an idle storm (the live
                 # case of 2026-10-12: ≈11 calls/s).
                 await _log_queue_waiting(spec)
-                await asyncio.sleep(backoff_state.interval)
-                backoff_state.grow(spec.interval_sec)
+                # D-35 (the ruling of 2026-11-27): this wait is INTERRUPTIBLE
+                # by the job's own signal — the bare sleep here made a fresh
+                # note wait out the grown ladder (the QA-6 live case: the
+                # recovery note stayed pending for the whole 600 s guard with
+                # the channel already healthy), against the form's own
+                # contract ("the loop immediately leaves the wait"). The
+                # no39-05 threshold: at most ONE attempt per `interval_sec`
+                # per job, whatever fired the event — a wake that comes too
+                # early is swallowed (the event stays set, no signal is
+                # lost: the attempt happens once, when the cap elapses). A
+                # signal never resets the ladder; a full wait (no signal)
+                # still ends with the grow, as before.
+                while not stopping():
+                    try:
+                        await asyncio.wait_for(
+                            spec.wait_event.wait(), timeout=backoff_state.interval
+                        )
+                    except asyncio.TimeoutError:
+                        # The full ladder step elapsed with no signal — the
+                        # regular iteration at the top of the loop.
+                        backoff_state.grow(spec.interval_sec)
+                        break
+                    quiet = spec.interval_sec - (time.monotonic() - last_attempt)
+                    if quiet > 0:
+                        await asyncio.sleep(quiet)
+                        if stopping():
+                            break
+                    # The wake-batch is consumed: one attempt per signal, no
+                    # replay of the same event (a new signal during the cap
+                    # sets it again — the next attempt covers it the same way).
+                    spec.wait_event.clear()
+                    processed = await _gated_process(spec)
+                    last_attempt = time.monotonic()
+                    if processed > 0:
+                        backoff_state.interval = float(spec.interval_sec)
+                        break  # progress — the drain continues at the top
+                    await _log_queue_waiting(spec)
                 continue
             await _log_queue_waiting(spec)
             try:

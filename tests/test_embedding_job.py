@@ -108,24 +108,27 @@ class TransientFailEmbedder(FailingEmbedder):
         raise EmbeddingError(self.message, outcome=SlotOutcome.UNAVAILABLE)
 
 
-def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """An instant `asyncio.sleep` with the recording of the requested pauses.
+def patch_wait(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """An instant timeout of the embedding loop's event wait, with the recording.
 
     With the queue recheck (LSBN-T-30) the iteration with a non-empty queue
-    does not reach `wait_for` — the loop sleeps `asyncio.sleep(back-off)`: the
-    test would not survive the real pause (30 s) — the sleep is replaced by
-    an instant yield, the requested pause is recorded (like `patch_sleep` in
-    test_jobs).
+    ends in the event wait — after D-35 it is `wait_for(event, interval)`;
+    this test has no signal, so every ladder step counts as fully elapsed:
+    the call is recorded (the pause the loop would hold) and `TimeoutError`
+    is raised at once — the test would not survive the real pause. Foreign
+    `wait_for` calls (the test's own guard) run for real.
     """
-    real_sleep = asyncio.sleep
-    delays: list[float] = []
+    real_wait_for = asyncio.wait_for
+    timeouts: list[float] = []
 
-    async def spy(delay: float, *args: object, **kwargs: object) -> None:
-        delays.append(delay)
-        await real_sleep(0)
+    async def spy(awaitable, timeout=None, *args: object, **kwargs: object):  # noqa: ANN001, ANN202
+        if getattr(awaitable, "__qualname__", "") == "Event.wait":
+            timeouts.append(float(timeout) if timeout is not None else -1.0)
+            raise asyncio.TimeoutError()
+        return await real_wait_for(awaitable, timeout, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "sleep", spy)
-    return delays
+    monkeypatch.setattr(asyncio, "wait_for", spy)
+    return timeouts
 
 
 async def _wait_until(predicate, timeout: float = 1.0) -> None:
@@ -283,7 +286,7 @@ async def test_embedding_error_sends_no_signal_and_grows_backoff(
     worker = make_worker(settings, TransientFailEmbedder())
     spec = embedding_spec(worker, settings)
     real_wait_for = asyncio.wait_for
-    sleeps = patch_sleep(monkeypatch)
+    waits = patch_wait(monkeypatch)
     runs: list[int] = []
 
     def counting(self, limit=None) -> int:
@@ -293,11 +296,14 @@ async def test_embedding_error_sends_no_signal_and_grows_backoff(
     monkeypatch.setattr(BackgroundWorker, "process_pending", counting)
     with caplog.at_level(logging.INFO, logger="app"):
         await real_wait_for(
-            run_loop(spec, lambda: len(sleeps) >= 2, BackoffState(spec.interval_sec)),
+            run_loop(spec, lambda: len(waits) >= 2, BackoffState(spec.interval_sec)),
             timeout=2.0,
         )
     assert runs == [1, 1, 1, 1]  # two runs per iteration, not dozens (no storm)
-    assert sleeps == [30.0, 60.0]  # the back-off grows: the loop sleeps instead of spinning
+    # The back-off grows: each wait holds the full grown interval (D-35 made
+    # it interruptible — with no signal the step elapses whole), then the
+    # interval grows: 30 -> 60.
+    assert waits == [30.0, 60.0]
     assert worker._embedding_event.is_set() is False  # EmbeddingError — there is no signal
     assert spec.queue_stat()["pending"] == _vector_pending(settings) == 1
     # "There is a job, but it is not being done" (FR-2.3) — it is visible in the log.
