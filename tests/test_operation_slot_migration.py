@@ -1,9 +1,9 @@
 """The migration of `worker_jobs.slot` to the operation names (release 3.9.0, LSBN-S-14).
 
-    The `worker_jobs.slot` column carries the name of the SLOT GROUP today
-    (`summary`, `judge`, `nodes`); in the `operation` mode the row must carry
-    the name of the OPERATION (`merge`, `judge`, `classify`). The mapping is
-    by the PAIR (slot, kind) — the design, B5:
+    The `worker_jobs.slot` column carries the name of the SLOT GROUP on the live
+    base (`summary`, `judge`, `nodes`); the row must carry the name of the
+    OPERATION (`merge`, `judge`, `classify`). The mapping is by the PAIR
+    (slot, kind) — the design, B5:
 
         ('summary','merge') → 'merge'
         ('judge','dedup')   → 'judge'
@@ -17,23 +17,23 @@
          attention — the work is not lost silently;
       4. the reverse map restores the moved rows (the rows marked with
          attention are not touched);
-      5. the flag decides when the migration runs (in the `legacy` mode it
-         does not run at all; in the `operation` mode it runs on an explicit
-         call, never at the start);
+      5. the migration runs on an explicit call, never at the start;
       6. the schema of the columns does not change — the index
          `(slot, status, attention_at)` is added;
       7. the work is not lost: the rows, their statuses and their attention
          are the same after the migration, and the queues are readable.
 
-    The `legacy` contour snapshot (the last test) was taken on the base commit
-    `94b55cf` BEFORE this step — the `legacy` mode must not change in any
-    respect (the script that produced it: `/tmp/lsb-s14-legacy-snapshot.py`).
+    LSBN-S-21 (3.10.0): the mode of the slot layer is ONE — the migration is
+    not switched off any more: the old values of the live base are translated
+    into the operation names ALWAYS (the last test — the data of the live
+    base).
 
     A unit without a network: the models are fakes, the encoder — `HashEmbedder`.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import pytest
@@ -45,7 +45,10 @@ from fakes import (
 )
 
 from app.config import get_settings
+from app.services import worker as worker_mod
 from app.services.worker import (
+    NODES_JOB,
+    NODES_RECLASS_KIND,
     BackgroundWorker,
     ensure_worker_jobs_schema,
     migrate_slots,
@@ -111,18 +114,14 @@ LEGACY_SLOT_CONTOUR: dict = {
 def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mode: str = "operation",
 ):
     """The test settings: own database, the slot model of the case."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     monkeypatch.setenv("SLOT_PAUSE_AFTER", "1")
     monkeypatch.setenv("SLOT_PAUSE_SEC", "900")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -323,29 +322,11 @@ def test_the_reverse_does_not_touch_the_rows_that_were_not_moved(
     assert rows[later_id]["slot"] == "merge"
 
 
-# --- criterion 5: the flag decides when the migration runs --------------------
+# --- criterion 5: the migration runs on an explicit call ---------------------
 
 
-def test_in_the_legacy_mode_the_migration_does_not_run(
-    tmp_path, monkeypatch
-) -> None:
-    """The `legacy` mode: the values in the DB stay the old ones."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    _add_job(settings, "summary", "merge", 1)
-    _add_job(settings, "nodes", "reclass", 2)
-
-    counters = migrate_slots(settings)
-
-    assert counters["skipped"] is True
-    assert counters["reason"] == "legacy_mode"
-    assert counters["migrated"] == 0
-    assert [row["slot"] for row in _rows(settings)] == ["summary", "nodes"]
-
-
-def test_in_the_operation_mode_the_migration_runs_on_an_explicit_call(
-    tmp_path, monkeypatch
-) -> None:
-    """The `operation` mode: the migration runs on an explicit call only.
+def test_the_migration_runs_on_an_explicit_call(tmp_path, monkeypatch) -> None:
+    """The migration runs on an explicit call only.
 
     The worker starts (the schema of the table, the queues) — nothing migrates
     itself; the migration is called explicitly.
@@ -477,19 +458,6 @@ def test_a_new_task_carries_the_operation_name_in_the_operation_mode(
     assert slots == {"merge": "merge", "reclass": "classify", "dedup": "judge"}
 
 
-def test_a_new_task_carries_the_slot_group_in_the_legacy_mode(
-    tmp_path, monkeypatch
-) -> None:
-    """In the `legacy` mode the new row carries the slot group, as before."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    worker = _worker(settings)
-
-    worker._create_job("summary", "merge", 1)
-    worker._create_job("nodes", "reclass", 2)
-    worker._create_job("judge", "dedup", 3)
-
-    slots = {row["kind"]: row["slot"] for row in _rows(settings)}
-    assert slots == {"merge": "summary", "reclass": "nodes", "dedup": "judge"}
 
 
 def test_a_pair_that_is_not_in_the_map_keeps_the_previous_value(
@@ -508,82 +476,122 @@ def test_a_pair_that_is_not_in_the_map_keeps_the_previous_value(
     assert _rows(settings)[0]["slot"] == "weird"
 
 
-# --- the `legacy` contour did not change -------------------------------------
+# --- the data of the live base (LSBN-S-21) -----------------------------------
 
 
-def test_the_legacy_contour_is_unchanged(tmp_path, monkeypatch) -> None:
-    """The `legacy` contour: the snapshot of the base commit `94b55cf`.
+def test_the_live_base_values_are_migrated_into_the_operation_names(
+    tmp_path, monkeypatch
+) -> None:
+    """The rows of the live base: the old values become the operation names.
 
-    The values the worker writes, the queues it reads, the attention counters
-    and the schema of the table — the same as before the step.
+    LSBN-S-21 (3.10.0): the mode is one — the migration is not switched off:
+    the old values of the live base (`summary`/`judge`/`nodes`) are translated
+    ALWAYS. The reader covers both forms in any case (the design, B5), so the
+    work is not lost in the window of the migration.
     """
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
+    settings = _settings(tmp_path, monkeypatch)
+    # The rows as they are on the live base.
+    _add_job(settings, "summary", "merge", 1)
+    _add_job(settings, "judge", "dedup", 2)
+    _add_job(settings, "nodes", "reclass", 3)
+    _add_job(settings, "summary", "merge", 4, status="done")
+    _add_job(settings, "judge", "dedup", 5, attention="2026-01-01T00:00:00Z")
+
+    counters = migrate_slots(settings)
+
+    assert counters["skipped"] is False
+    # The two merge rows and the reclass row; the identity pair
+    # ('judge','dedup') moves nothing.
+    assert counters["migrated"] == 3
+    assert counters["unknown"] == 0
+    # The values are the operation names now.
+    assert [row["slot"] for row in _rows(settings)] == [
+        "merge",
+        "judge",
+        "classify",
+        "merge",
+        "judge",
+    ]
+
+
+def test_the_live_base_rows_are_read_as_their_operation(
+    tmp_path, monkeypatch
+) -> None:
+    """Before the migration the old values are read as their operation.
+
+    The reader knows the owner of a row (`_OPERATION_BY_TASK`): a merge pair of
+    the live base belongs to the `merge` operation, a reclass task — to the
+    `classify` one. The task is not orphaned by the old value.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    _add_job(settings, "summary", "merge", 1)
+    _add_job(settings, "nodes", "reclass", 2)
+    _add_job(settings, "judge", "dedup", 3)
     worker = _worker(settings)
 
-    worker._create_job("judge", "dedup", 1)
-    worker._create_job("summary", "merge", 2)
-    worker._ensure_job("nodes", "reclass", 3)
-    with session(settings) as conn, transaction(conn):
-        conn.execute(
-            "UPDATE worker_jobs SET attention_at = '2026-01-01T00:00:00Z' "
-            "WHERE kind = 'dedup'"
-        )
+    # The queues are read under both values (the old one and the operation).
+    assert [
+        int(job["note_id"]) for job in worker._pending_jobs("summary", "merge", 10)
+    ] == [1]
+    assert [
+        int(job["note_id"])
+        for job in worker._pending_jobs(NODES_JOB, NODES_RECLASS_KIND, 10)
+    ] == [2]
+    assert [
+        int(job["note_id"]) for job in worker._pending_jobs("judge", "dedup", 10)
+    ] == [3]
+    # The owner of a row is its operation.
+    assert worker._task_operation("summary", "merge") == "merge"
+    assert worker._task_operation(NODES_JOB, NODES_RECLASS_KIND) == "classify"
+    assert worker._task_operation("judge", "dedup") == "judge"
 
-    with session(settings) as conn:
-        columns = [
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(worker_jobs)").fetchall()
-        ]
-        indexes = sorted(
-            row["name"]
-            for row in conn.execute("PRAGMA index_list(worker_jobs)").fetchall()
-            if row["name"] != "idx_worker_jobs_slot_attention"
-        )
 
-    contour = {
-        "rows": [
-            {
-                "slot": row["slot"],
-                "kind": row["kind"],
-                "note_id": row["note_id"],
-                "status": row["status"],
-                "attention": row["attention_at"] is not None,
-            }
-            for row in _rows(settings)
-        ],
-        "queues": {
-            "judge_dedup": [
-                int(job["note_id"])
-                for job in worker._pending_jobs("judge", "dedup", 10)
-            ],
-            "summary_merge": [
-                int(job["note_id"])
-                for job in worker._pending_jobs("summary", "merge", 10)
-            ],
-            "nodes_reclass": [
-                int(job["note_id"])
-                for job in worker._pending_jobs("nodes", "reclass", 10)
-            ],
-        },
-        "queue_empty": {
-            "summary": worker._summary_queue_empty(),
-            "merge": worker._merge_queue_empty(),
-            "judge": worker._judge_queue_empty(),
-        },
-        "attention_by_slot": worker._attention_by_slot(),
-        "attention_count": worker.attention_count(),
-        "attention_jobs": [
-            {
-                "job": job["job"],
-                "slot": job["slot"],
-                "note_id": job["note_id"],
-                "outcome": job["outcome"],
-            }
-            for job in worker.attention_jobs()
-        ],
-        "columns": columns,
-        "indexes": indexes,
-        "jobs": sorted(worker.queues_health()),
-    }
+# --- the failure of the migration at the start --------------------------------
 
-    assert contour == LEGACY_SLOT_CONTOUR
+
+def test_the_failed_migration_is_reported_and_the_start_continues(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """A failed migration: a distinguishable WARN, the start continues.
+
+    LSBN-S-21 (3.10.0, S-19d9): the failure is NOT fatal — the reader of the
+    queue covers both forms (the work is not lost). The journal record of the
+    failure must be distinguishable from the record of the success.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    _add_job(settings, "summary", "merge", 1)
+    worker = _worker(settings)
+
+    def _boom(_settings):
+        raise RuntimeError("the migration is broken")
+
+    monkeypatch.setattr(worker_mod, "migrate_slots", _boom)
+    # The job specs are empty — the loops do not start (the migration does).
+    monkeypatch.setattr(
+        worker_mod, "build_job_specs", lambda *args, **kwargs: ()
+    )
+    caplog.set_level(logging.WARNING, logger="app")
+
+    # The start survives the failure of the migration.
+    asyncio.run(worker.run())
+
+    failures = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None)
+        == worker_mod.SLOT_MIGRATION_FAILED_EVENT
+    ]
+    assert len(failures) == 1
+    assert failures[0].levelno == logging.WARNING
+    assert failures[0].error
+    # The success record is NOT written — the failure is distinguishable.
+    assert not [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == worker_mod.SLOT_MIGRATION_EVENT
+    ]
+    # The counter is not zeroed — the legacy row is still waiting for the
+    # migration (the work is not lost).
+    assert worker.slot_migration_pending() == 1
+
+

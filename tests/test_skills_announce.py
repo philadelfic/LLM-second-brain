@@ -1,11 +1,11 @@
-"""Тесты анонса навыков в инструкциях MCP и сида skill-создателя (lsb-0007-04).
+"""The tests of the announcement of the skills in the MCP instructions and of the skill-creator seed (lsb-0007-04).
 
-ARCH lsb-0007 §3.5–§3.6, §3.8: блок анонса — ХВОСТ instructions (манифест,
-правила и карта неймспейсов не меняются); свежесть — ServerMiddleware
-(`InstructionsRefresher`), пересобирающий instructions на каждый initialize;
-сборка до init_db — деградация по паттерну карты (инструкции валидны); сид
-skill-создателя — идемпотентный, с маркером в `skills_meta` (удалённый не
-воскресает). Тексты сида сверяем дословными литералами канона §3.8.
+ARCH lsb-0007 §3.5–§3.6, §3.8: the announcement block — the TAIL of the instructions (the manifest,
+the rules and the namespace map do not change); the freshness — the ServerMiddleware
+(`InstructionsRefresher`), which rebuilds the instructions on every initialize;
+the assembly before init_db — a degradation by the pattern of the map (the instructions are valid); the seed
+of the skill-creator — idempotent, with a marker in `skills_meta` (a deleted one does not
+come back). We verify the texts of the seed with the verbatim literals of the canon §3.8.
 """
 
 from __future__ import annotations
@@ -34,14 +34,14 @@ from app.transport.mcp import (
 )
 
 
-# 3.4.1 (LSBN-T-26): тексты с числом лимита собираются функциями от
-# настроек — здесь сборка от значений тестового окружения (роль прежних
-# констант; число приходит из Settings, не литерал).
+# 3.4.1 (LSBN-T-26): the texts with the limit number are composed by the functions from
+# the settings — here the composition from the values of the test environment (the role of the previous
+# constants; the number comes from Settings, not a literal).
 SERVER_INSTRUCTIONS = server_instructions(get_settings().max_note_chars)
 
 DIM = 64
 
-# --- Дословный канон арх-доки §3.8 (сид skill-создателя; править только там) --
+# --- The verbatim canon of the arch doc §3.8 (the skill-creator seed; edit only there) --
 
 CANON_CREATOR = {
     "name": "Create skills",
@@ -75,7 +75,7 @@ DEGRADED = "loads at startup"
 
 
 def form(**overrides: object) -> dict[str, object]:
-    """Валидная форма навыка; overrides правят отдельные поля."""
+    """A valid skill form; the overrides edit the separate fields."""
     payload: dict[str, object] = {
         "name": "Rotate the keys",
         "description": "How to rotate the keys",
@@ -87,7 +87,7 @@ def form(**overrides: object) -> dict[str, object]:
 
 
 def _services(settings, embedding, skills: bool = True) -> Services:
-    """In-process сборка: область навыков + DI-эмбеддер (прочее — None)."""
+    """The in-process assembly: the skills area + a DI embedder (the rest — None)."""
     return Services(
         notes=None,
         search=None,
@@ -108,7 +108,7 @@ def _services(settings, embedding, skills: bool = True) -> Services:
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """Инициализированная БД (с сидом) + сервисы с детерминированным эмбеддером."""
+    """An initialized DB (with the seed) + the services with a deterministic embedder."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -117,7 +117,7 @@ def setup(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _creator_rows(settings) -> list:
-    """Активные записи `skills` с именем сида (для проверок идемпотентности)."""
+    """The active `skills` records with the name of the seed (for the idempotency checks)."""
     with session(settings) as conn:
         return conn.execute(
             "SELECT id, name, description, steps, text, extra, vector_status "
@@ -127,7 +127,7 @@ def _creator_rows(settings) -> list:
 
 
 def _seeded(settings) -> bool:
-    """Маркер сида skill-создателя в `skills_meta`."""
+    """The marker of the skill-creator seed in `skills_meta`."""
     with session(settings) as conn:
         return (
             conn.execute(
@@ -139,7 +139,7 @@ def _seeded(settings) -> bool:
 
 
 async def _initialize(mcp, refresher) -> str:
-    """Прогнать пересборку как на `initialize` и вернуть instructions сервера."""
+    """Run the rebuild as on `initialize` and return the instructions of the server."""
 
     async def call_next(ctx):
         return None
@@ -149,18 +149,18 @@ async def _initialize(mcp, refresher) -> str:
 
 
 class TestAnnounceBlock:
-    """Блок анонса — хвост инструкций: состав, бюджет, деградация (§3.5)."""
+    """The announcement block — the tail of the instructions: the composition, the budget, the degradation (§3.5)."""
 
     def test_block_is_tail_and_base_unchanged(self, setup) -> None:
         settings, services = setup
-        tail = _logs_section(services, settings)  # f10-04 §10: хвост области логов
-        # no46-02: САМЫМ последним хвостом — строка про lifetime заметки.
+        tail = _logs_section(services, settings)  # f10-04 §10: the tail of the logs area
+        # no46-02: as the VERY last tail — the line about the lifetime of the note.
         lifetime = _note_lifetime_section(services, settings)
         base = build_instructions(_services(settings, HashEmbedder(DIM), skills=False))
         full = build_instructions(services)
-        # Регресс: манифест и карта — те же, блок лишь дописан хвостом; после
-        # анонса идёт только статический раздел области логов (f10-04, §10)
-        # и строка про lifetime заметки (no46-02).
+        # A regression: the manifest and the map are the same, the block is only appended with a tail; after
+        # the announcement goes only the static section of the logs area (f10-04, §10)
+        # and the line about the lifetime of the note (no46-02).
         assert base.startswith(SERVER_INSTRUCTIONS)
         assert "Node map (path: description)" in base
         assert ANNOUNCE_HEAD not in base
@@ -192,8 +192,8 @@ class TestAnnounceBlock:
 
     def test_budget_and_overflow_line(self, setup) -> None:
         settings, services = setup
-        # Массовый реестр — прямыми INSERT'ами: цель теста — бюджет блока,
-        # а не путь записи (антисинонимия справедливо режет близкие описания).
+        # The mass registry — by direct INSERTs: the goal of the test is the budget of the block,
+        # and not the path of the record (the antisynonymy rightly cuts the close descriptions).
         with session(settings) as conn:
             for index in range(40):
                 conn.execute(
@@ -218,16 +218,16 @@ class TestAnnounceBlock:
                                            monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
         get_settings.cache_clear()
-        settings = get_settings()  # init_db не вызывался — БД пуста
+        settings = get_settings()  # init_db was not called — the DB is empty
         services = _services(settings, HashEmbedder(DIM))
-        text = build_instructions(services)  # без исключения
+        text = build_instructions(services)  # without an exception
         assert text.startswith(SERVER_INSTRUCTIONS)
         assert DEGRADED in text
         assert ANNOUNCE_HEAD not in text
 
 
 class TestInstructionsRefresher:
-    """Свежесть анонса: ServerMiddleware пересобирает instructions на initialize."""
+    """The freshness of the announcement: the ServerMiddleware rebuilds the instructions on initialize."""
 
     @pytest.mark.asyncio
     async def test_refresh_sees_new_and_deleted_skills(self, setup) -> None:
@@ -238,16 +238,16 @@ class TestInstructionsRefresher:
             for item in mcp.middleware
             if isinstance(item, InstructionsRefresher)
         )
-        # Сид виден первому подключению.
+        # The seed is visible to the first connection.
         first = await _initialize(mcp, refresher)
         assert ANNOUNCE_HEAD in first and CANON_CREATOR["name"] in first
-        # Навык создан между initialize — второй handshake его отдаёт.
+        # A skill created between the initialize — the second handshake returns it.
         services.skills.save(**form())
         second = await _initialize(mcp, refresher)
         assert ANNOUNCE_HEAD in second
         assert "Rotate the keys: How to rotate the keys" in second
         assert first != second
-        # Навыки удалены — из анонса исчезли (блока нет вовсе).
+        # The skills are deleted — they disappeared from the announcement (there is no block at all).
         for item in services.skills.announce_items():
             services.skills.delete(item["id"])
         third = await _initialize(mcp, refresher)
@@ -274,11 +274,11 @@ class TestInstructionsRefresher:
 
 
 class TestCreatorSeed:
-    """Сид skill-создателя: дословный канон, идемпотентность, невозврат (§3.6)."""
+    """The skill-creator seed: the verbatim canon, the idempotency, the non-return (§3.6)."""
 
     def test_seed_is_verbatim_and_idempotent(self, setup) -> None:
         settings, services = setup
-        init_db(settings)  # повторный старт сервиса
+        init_db(settings)  # a repeated start of the service
         rows = _creator_rows(settings)
         assert len(rows) == 1
         row = rows[0]
@@ -289,7 +289,7 @@ class TestCreatorSeed:
         assert row["extra"] is None
         assert row["vector_status"] == "pending"
         assert _seeded(settings)
-        # Анонс видит сид.
+        # The announcement sees the seed.
         assert CANON_CREATOR["name"] in _skills_announce(services)
 
     def test_deleted_seed_is_not_resurrected(self, setup) -> None:
@@ -297,15 +297,15 @@ class TestCreatorSeed:
         services.skills.delete(_creator_rows(settings)[0]["id"])
         init_db(settings)
         assert _creator_rows(settings) == []
-        assert _seeded(settings)  # маркер пережил удаление навыка
+        assert _seeded(settings)  # the marker survived the deletion of the skill
         assert ANNOUNCE_HEAD not in build_instructions(services)
 
     def test_existing_active_record_blocks_duplicate(self, setup) -> None:
         settings, _ = setup
-        with session(settings) as conn:  # маркера нет, запись с именем сида есть
+        with session(settings) as conn:  # there is no marker, the record with the name of the seed is there
             conn.execute(
                 "DELETE FROM skills_meta WHERE key = ?", (CREATOR_SKILL_SEED_KEY,)
             )
         init_db(settings)
-        assert len(_creator_rows(settings)) == 1  # копии не появилось
-        assert _seeded(settings)  # и удаление позже сид не воскресит
+        assert len(_creator_rows(settings)) == 1  # no copy appeared
+        assert _seeded(settings)  # and a later deletion does not resurrect the seed

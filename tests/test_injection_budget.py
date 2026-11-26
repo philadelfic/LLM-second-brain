@@ -1,24 +1,24 @@
-"""Тест-«сторож» бюджета вшитого текста (LSBN-F-11, постановка f11-03).
+"""The "guard" test of the injected text budget (LSBN-F-11, statement f11-03).
 
-Требование постановки: бюджет вшитого текста стоит ПОД СТОРОЖЕМ — обычным
-тестом общего прогона, который падает при превышении (FR-4.2). Числа бюджета —
-константы `app/services/injection_budget.py` (arch §13.17, канон §6), в env их
-нет: поднятие бюджета — осознанное изменение кода с записью причины (FR-4.4),
-а не тихая правка окружения. Этот файл ничего не сокращает и не «подгоняет»:
-он лишь фиксирует, что объём вшитого текста не вырос незаметно.
+The requirement of the statement: the injected text budget stands UNDER a guard — an ordinary
+test of the common run, which fails on an excess (FR-4.2). The budget numbers are
+the constants of `app/services/injection_budget.py` (arch §13.17, canon §6), in env there are
+none: raising the budget is a deliberate code change with a recorded reason (FR-4.4),
+and not a quiet edit of the environment. This file shortens nothing and does not "fit":
+it only records that the volume of the injected text has not grown unnoticed.
 
-Метрика — одна на релиз: `injection_budget.count_tokens` (`cl100k_base`), ею же
-меряет `scripts/measure_injected_text.py` (f11-01); образцы веса вызова берутся
-из ТОГО ЖЕ набора приёмки (`default_samples`), поэтому сторож и отчёт меряют
-одно и то же.
+The metric is one per release: `injection_budget.count_tokens` (`cl100k_base`), the same
+one measures `scripts/measure_injected_text.py` (f11-01); the samples of the call weight
+are taken from the SAME acceptance set (`default_samples`), so the guard and the report
+measure the same thing.
 
-Проверка «сторож действительно ловит превышение» — `test_guard_fails_on_oversized`:
-хелпер `assert_within` падает на искусственно завышенном измерении, так что
-«тихое» разрастание текста невозможно.
+The check "the guard really catches an excess" — `test_guard_fails_on_oversized`:
+the helper `assert_within` fails on an artificially inflated measurement, so that a
+"silent" growth of the text is impossible.
 
-Место C (вес вызова) в наборе приёмки не содержит перечня `links` (f11-01 его не
-меряет), поэтому образец связей строится здесь — по потолку `settings.link_top`
-и по белому списку полей `_LINK_ITEM` (`{id, title, namespace, chars}`).
+Place C (the call weight) in the acceptance set does not contain a list of `links` (f11-01 does not
+measure it), therefore the links sample is built here — by the cap `settings.link_top`
+and by the whitelist of the fields `_LINK_ITEM` (`{id, title, namespace, chars}`).
 """
 
 from __future__ import annotations
@@ -60,17 +60,17 @@ from app.transport.mcp import (
 from scripts.measure_injected_text import default_samples
 
 
-# 3.4.1 (LSBN-T-26): тексты с числом лимита собираются функциями от
-# настроек — здесь сборка от значений тестового окружения (роль прежних
-# констант; число приходит из Settings, не литерал).
+# 3.4.1 (LSBN-T-26): the texts with the char limit are collected by the functions from
+# the settings — here the collection from the values of the test environment (the role of
+# the former constants; the number comes from Settings, not from a literal).
 SERVER_INSTRUCTIONS = server_instructions(get_settings().max_note_chars)
 TOOL_DESCRIPTIONS = tool_descriptions(get_settings().max_note_chars)
 
 EXPECTED_TOOL_COUNT = 34
 
-#: Репрезентативная карта узлов — состояние реестра, а не «пустая» БД: карта и
-#: анонс навыков входят в `build_instructions` (нижняя граница замера — одна
-#: дефолтная строка). Пути/описания похожи на боевые по длине и форме.
+#: A representative map of the nodes — the state of the registry, not an "empty" DB: the map and
+#: the announcement of the skills are included in `build_instructions` (the lower bound of the measurement — one
+#: default line). The paths/descriptions are similar to the production ones in length and shape.
 REPRESENTATIVE_NODES = (
     ("projects", "Проекты: репозитории, релизы, деплой, приёмка."),
     ("projects/llmsecondbrain", "LSB: заметки, память, слоты, навыки."),
@@ -79,8 +79,8 @@ REPRESENTATIVE_NODES = (
     ("tools", "Инструменты: docker, серверы, замеры, документация."),
 )
 
-#: Образец элемента `links` (`_LINK_ITEM`: id, title, namespace, chars) — берётся
-#: по потолку `link_top`; длиной похож на боевые связи (см. место C в замере «до»).
+#: A sample of a `links` item (`_LINK_ITEM`: id, title, namespace, chars) — taken
+#: by the `link_top` cap; similar in length to the production links (see place C in the "before" measurement).
 LINK_SAMPLE = (
     ("LSB 3.2.0: injected-text budget under the guard", "tools", 1536),
     ("Docker backup and restore drill of the memory", "work", 1024),
@@ -89,22 +89,22 @@ LINK_SAMPLE = (
 
 
 def assert_within(measured: int, budget: int, label: str) -> None:
-    """Сторож: превышение бюджета — падение с понятным сообщением (FR-4.2).
+    """The guard: an excess of the budget — a failure with a clear message (FR-4.2).
 
-    Сообщение фиксированного вида `label: measured N > budget M`: по нему сразу
-    видно, ЧТО выросло и на сколько, и какой бюджет пересматривать (FR-4.4).
-    Ровно на бюджете проверка проходит: бюджет — это потолок, а не «меньше».
+    The message of a fixed kind `label: measured N > budget M`: by it one immediately
+    sees WHAT has grown and by how much, and which budget has to be reviewed (FR-4.4).
+    Exactly at the budget the check passes: the budget is a cap, not "less than".
     """
     assert measured <= budget, f"{label}: measured {measured} > budget {budget}"
 
 
 def _bytes(text: str) -> int:
-    """Байты UTF-8 — метрика веса вызова (3.1.0)."""
+    """The UTF-8 bytes — the metric of the call weight (3.1.0)."""
     return len(text.encode("utf-8"))
 
 
 def _sample(name: str) -> dict[str, str]:
-    """Образец приёмки по имени — тот же набор, что у замера f11-01."""
+    """An acceptance sample by name — the same set as the measurement f11-01."""
     for sample in default_samples():
         if sample["name"] == name:
             return sample
@@ -113,7 +113,7 @@ def _sample(name: str) -> dict[str, str]:
 
 @pytest.fixture
 def settings(test_env: dict[str, str]):
-    """Тестовые настройки + инициализированная БД (реестр узлов и навыков)."""
+    """The test settings + an initialized DB (the registry of the nodes and the skills)."""
     get_settings.cache_clear()
     resolved = get_settings()
     init_db(resolved)
@@ -122,7 +122,7 @@ def settings(test_env: dict[str, str]):
 
 @pytest.fixture
 def services(settings) -> Services:
-    """Полная in-process сборка сервисов с репрезентативным реестром узлов."""
+    """A full in-process build of the services with a representative registry of the nodes."""
     built = build_services(settings)
     for path, description in REPRESENTATIVE_NODES:
         built.namespaces.create(path, description)
@@ -130,20 +130,20 @@ def services(settings) -> Services:
 
 
 def test_instructions_within_budget(services: Services, settings) -> None:
-    """Место A: `build_instructions` с включёнными областями, картой и анонсом."""
+    """Place A: `build_instructions` with the areas enabled, the map and the announcement."""
     text = build_instructions(services, settings)
-    # Карта и анонс навыков реально попали в текст — иначе замер был бы вырожден.
+    # The map and the announcement of the skills really got into the text — otherwise the measurement would be degenerate.
     assert "projects/llmsecondbrain" in text
     assert_within(count_tokens(text), TOKENS_INSTRUCTIONS_MAX, "build_instructions")
 
 
 def test_core_within_budget() -> None:
-    """Место A: короткое ядро `SERVER_INSTRUCTIONS`."""
+    """Place A: the short core `SERVER_INSTRUCTIONS`."""
     assert_within(count_tokens(SERVER_INSTRUCTIONS), TOKENS_CORE_MAX, "SERVER_INSTRUCTIONS")
 
 
 def test_each_tool_description_within_budget() -> None:
-    """Место B: КАЖДОЕ описание инструмента — в своём потолке."""
+    """Place B: EVERY tool description — within its own cap."""
     for name in sorted(TOOL_DESCRIPTIONS):
         assert_within(
             count_tokens(TOOL_DESCRIPTIONS[name]),
@@ -153,18 +153,18 @@ def test_each_tool_description_within_budget() -> None:
 
 
 def test_tool_surface_within_budget() -> None:
-    """Место B: сумма всех описаний поверхности — в бюджет."""
+    """Place B: the sum of all the descriptions of the surface — within the budget."""
     total = sum(count_tokens(text) for text in TOOL_DESCRIPTIONS.values())
     assert_within(total, TOKENS_TOOL_SURFACE_MAX, "tool surface (sum of descriptions)")
 
 
 def test_call_weight_within_budget(settings) -> None:
-    """Место C: образцы веса вызова — в байтовых бюджетах.
+    """Place C: the samples of the call weight — within the byte budgets.
 
-    Элемент выдачи: `memory_search` (top_k=5) и `memory_list` (summaries/titles)
-    — на элемент (сумма образца / число элементов, округление вверх: обёртка
-    ответа отнесена к элементу, то есть оценка сверху); `links` — весь перечень
-    одиночного чтения по потолку `link_top`; ответ `memory_save` — целиком.
+    The output item: `memory_search` (top_k=5) and `memory_list` (summaries/titles)
+    — per item (the sum of the sample / the number of the items, rounded up: the wrapper
+    of the response is attributed to the item, that is an estimate from above); `links` — the whole list
+    of a single read by the `link_top` cap; the response of `memory_save` — as a whole.
     """
     search = _sample("memory_search top_k=5")
     assert_within(
@@ -208,11 +208,11 @@ def test_call_weight_within_budget(settings) -> None:
 
 
 def test_hints_within_char_budget(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """Хинты, подкладываемые к ответам ручек, — в символьных бюджетах."""
+    """The hints, added to the responses of the handles, — within the char budgets."""
     assert_within(len(HINT_SKILLS_BODY), CHARS_SKILLS_HINT_MAX, "HINT_SKILLS_BODY")
 
-    # Хинт обновления идёт по публичному пути `UpdateChecker.hint()`, а не по
-    # шаблону: бюджет держит именно выдача ручки (в том числе на длинных notes).
+    # The update hint goes through the public path `UpdateChecker.hint()`, and not through the
+    # template: the budget is held by the output of the handle (including for the long notes).
     monkeypatch.setenv("UPDATE_CHECK_ENABLED", "true")
     monkeypatch.setenv("UPDATE_CHECK_URL", "http://127.0.0.1:1/update.json")
     get_settings.cache_clear()
@@ -230,8 +230,8 @@ def test_hints_within_char_budget(test_env: dict[str, str], monkeypatch: pytest.
 
 
 def test_guard_fails_on_oversized() -> None:
-    """Сторож ЛОВИТ превышение: искусственно завышенное измерение падает."""
-    # Ровно на бюджете — проходит (бюджет это потолок, а не «строго меньше»).
+    """The guard CATCHES an excess: an artificially inflated measurement fails."""
+    # Exactly at the budget — passes (the budget is a cap, not "strictly less than").
     assert_within(TOKENS_CORE_MAX, TOKENS_CORE_MAX, "boundary")
     with pytest.raises(AssertionError) as excinfo:
         assert_within(TOKENS_CORE_MAX + 1, TOKENS_CORE_MAX, "SERVER_INSTRUCTIONS")
@@ -242,10 +242,10 @@ def test_guard_fails_on_oversized() -> None:
 
 
 def test_surface_tool_count_is_31() -> None:
-    """Число инструментов равно бюджетному (31): рост поверхности — пересмотр.
+    """The number of the tools equals the budgeted one (31): the growth of the surface — a review.
 
-    Расхождение означает, что поверхность выросла без пересмотра бюджета
-    `TOKENS_TOOL_SURFACE_MAX` — это сигнал, а не повод молча поднять число.
+    A mismatch means that the surface has grown without a review of the budget
+    `TOKENS_TOOL_SURFACE_MAX` — that is a signal, and not a reason to silently raise the number.
     """
     assert len(TOOL_NAMES) == EXPECTED_TOOL_COUNT, (
         f"TOOL_DESCRIPTIONS declares {len(TOOL_NAMES)} tools, "

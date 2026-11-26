@@ -1,10 +1,10 @@
-"""Выгрузка журнала работ за период (LSBN-F-26, релиз 3.5.0).
+"""Export of the work journal for a period (LSBN-F-26, release 3.5.0).
 
-`logs_export` — read-only слой чтения области логов: полный текст полей
-(не excerpt), порядок от старых к новым, группировка по дням, шапка с
-периодом/срезом/N/версией, файл в `<db_dir>/exports/` и короткая сводка в
-ответе. Граница периода обязательна (хотя бы одна из дат); запись в память,
-вектора и сам журнал не пишется.
+`logs_export` — a read-only layer over the logs area: full field text
+(not excerpt), order from old to new, grouping by day, a header with
+period/slice/N/version, the file in `<db_dir>/exports/` and a short summary in
+the answer. The period boundary is mandatory (at least one of the dates); no
+writing into memory, vectors or the journal itself.
 """
 
 from __future__ import annotations
@@ -47,10 +47,10 @@ def _save(
     created_at: str | None = None,
     **extra: object,
 ) -> None:
-    """Записать журнал; `created_at` подставляется в БД напрямую (фиксация дня)."""
+    """Write a journal entry; `created_at` is inserted into the DB directly (day pinning)."""
     result = logs.save(action=action, reason=reason, **extra)
     if created_at is not None:
-        with session(logs._settings) as conn:  # noqa: SLF001 — тестовая фиксация
+        with session(logs._settings) as conn:  # noqa: SLF001 — test pinning
             conn.execute(
                 "UPDATE assistant_logs SET created_at = ? WHERE id = ?",
                 (created_at, result["id"]),
@@ -59,21 +59,21 @@ def _save(
 
 class TestPeriodGate:
     def test_period_is_required(self, logs: LogsService) -> None:
-        """Без хотя бы одной даты — мягкий отказ: файл со всей историей
-        случайным вызовом не рождается."""
+        """Without at least one date — soft refusal: a file with the whole history
+        is not born by a random call."""
         with pytest.raises(LogValidationError) as exc:
             logs.export()
         assert str(exc.value) == HINT_EXPORT_PERIOD_REQUIRED
 
     def test_one_bound_is_enough(self, logs: LogsService, tmp_path: Path) -> None:
-        """Одна граница — валидный вызов; недостающая сторона — «all»."""
+        """One boundary is a valid call; the missing side is "all"."""
         result = logs.export(date_from="2026-10-01")
         assert result["date_from"] == "2026-10-01"
         assert result["date_to"] is None
         assert result["file"] == "logs-2026-10-01_all.md"
 
     def test_bad_dates_are_rejected(self, logs: LogsService) -> None:
-        """Срезы валидируются теми же правилами, что у search/list."""
+        """Slices are validated by the same rules as in search/list."""
         with pytest.raises(LogValidationError, match="swap the bounds"):
             logs.export(date_from="2026-10-31", date_to="2026-10-01")
 
@@ -82,9 +82,9 @@ class TestDigest:
     def test_full_text_and_order(
         self, logs: LogsService, settings: Settings
     ) -> None:
-        """Записи идут от старых к новым; поля — ПОЛНЫМ текстом (не excerpt)."""
-        long_action = "а" * 450  # > excerpt (~300), < лимита 500
-        self  # noqa: B018 — читаемость: два дня, порядок выше файла
+        """Entries go from old to new; fields are the FULL text (not excerpt)."""
+        long_action = "а" * 450  # > excerpt (~300), < limit 500
+        self  # noqa: B018 — readability: two days, order above the file
         _save(
             logs,
             "первая запись",
@@ -100,9 +100,9 @@ class TestDigest:
         result = logs.export(date_from="2026-10-01", date_to="2026-10-31")
         assert result["records"] == 2
         text = (Path(result["path"])).read_text(encoding="utf-8")
-        # Полный текст action не обрезан выжимкой.
+        # The full action text is not truncated by an excerpt.
         assert long_action in text
-        # Дни по возрастанию, заголовки дней на месте.
+        # Days in ascending order, day headers in place.
         assert text.index("## 2026-10-01") < text.index("## 2026-10-03")
         assert "# Журнал работ — выгрузка (logs_export)" in text
         assert "- Записей: 2" in text
@@ -112,7 +112,7 @@ class TestDigest:
     def test_object_and_missing_fields(
         self, logs: LogsService, settings: Settings
     ) -> None:
-        """Объект — `entity:id@version` либо `entity_ref`; пустые поля — «—»."""
+        """The object is `entity:id@version` or `entity_ref`; empty fields — "—"."""
         _save(
             logs,
             "правка заметки",
@@ -135,13 +135,13 @@ class TestDigest:
         )
         assert "note:45@3" in text
         assert "releases/3.5.0/plan.md" in text
-        # У второй записи entity нет → «—» в outcome/verified.
+        # The second entry has no entity → "—" in outcome/verified.
         assert "- outcome: —" in text
 
     def test_empty_period_is_header_only(
         self, logs: LogsService, settings: Settings
     ) -> None:
-        """Пустой период — пустая выжимка С ШАПКОЙ (гейт видит «0 записей»)."""
+        """Empty period — an empty summary WITH A HEADER (the gate sees "0 records")."""
         result = logs.export(date_from="2026-09-01", date_to="2026-09-30")
         assert result["records"] == 0
         text = Path(result["path"]).read_text(encoding="utf-8")
@@ -151,8 +151,8 @@ class TestDigest:
     def test_slices_limit_the_file(
         self, logs: LogsService, settings: Settings
     ) -> None:
-        """Срезы (entity/session/source) работают как в search/list; срез
-        описан в шапке."""
+        """Slices (entity/session/source) work as in search/list; the slice
+        is described in the header."""
         _save(
             logs,
             "запись mcp",
@@ -179,7 +179,7 @@ class TestDigest:
     def test_soft_deleted_rows_are_excluded(
         self, logs: LogsService, settings: Settings
     ) -> None:
-        """Мягко удалённые записи в выгрузку не попадают (как в list/search)."""
+        """Soft-deleted entries do not get into the export (as in list/search)."""
         saved = logs.save(action="временная", reason="уберём")
         logs.delete(saved["id"])
         result = logs.export(date_from="2026-01-01")
@@ -188,7 +188,7 @@ class TestDigest:
     def test_read_only_journal_untouched(
         self, logs: LogsService, settings: Settings
     ) -> None:
-        """Read-only: выгрузка не пишет в память, вектора и сам журнал."""
+        """Read-only: the export writes neither memory, vectors nor the journal itself."""
         _save(logs, "запись", "причина", created_at="2026-10-12T08:00:00Z")
         with session(settings) as conn:
             before = len(conn.execute("SELECT * FROM assistant_logs").fetchall())
@@ -207,7 +207,7 @@ class TestMcpTool:
         return build_mcp(settings, _services(settings, HashEmbedder(DIM)))
 
     def test_tool_registered(self, settings: Settings) -> None:
-        """Ручка `logs_export` в реестре включённой области."""
+        """The `logs_export` handler in the registry of an enabled area."""
         from tests.test_mcp_logs import _tool_names
 
         assert "logs_export" in _tool_names(self._mcp(settings))
@@ -216,7 +216,7 @@ class TestMcpTool:
     async def test_tool_compact_summary_and_refusal(
         self, settings: Settings
     ) -> None:
-        """Компактная сводка: файл/путь/N/срез; отказ без периода — {hint}."""
+        """Compact summary: file/path/N/slice; refusal without a period — {hint}."""
         from tests.test_mcp_logs import _call
 
         mcp = self._mcp(settings)

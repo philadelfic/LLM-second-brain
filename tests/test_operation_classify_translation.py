@@ -62,7 +62,6 @@ from app.services.worker import (
     NODES_JOB,
     NODES_RECLASS_KIND,
     BackgroundWorker,
-    build_summary_job,
 )
 from app.storage.db import init_db, session, transaction
 
@@ -71,29 +70,11 @@ DIM = 8
 #: `operation` mode, the slot's env in the `legacy` mode).
 MODEL = "test-classify-model"
 
-#: The `legacy` contour snapshot — taken on the base commit `94a13d1` BEFORE
-#: this step (the `legacy` mode must not change in any respect): the breaker
-#: keys, the blocked slots, the `warnings` job's slot and its gate with an
-#: open breaker, the breakers that the three failure paths of the classifier
-#: pause and the attention counters.
-LEGACY_CLASSIFY_CONTOUR: dict = {
-    "breakers": ["embedding", "judge", "summary"],
-    "slot_blocked": {"embedding": False, "judge": False, "summary": False},
-    "warnings_slot": "summary",
-    "warnings_gate_open_breaker": False,
-    "warnings_is_gated_open_breaker": True,
-    "paused_after_grooming_failure": ["summary"],
-    "paused_after_reclass_failure": ["summary"],
-    "paused_after_warnings_failure": [],
-    "attention_by_slot": {"nodes": 1},
-}
-
 
 def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    mode: str,
     decision_fallback: str | None = None,
 ):
     """The test settings: own database, the slot model, a one-failure pause."""
@@ -115,10 +96,8 @@ def _settings(
     monkeypatch.setenv("DECISION_MODEL", "decision-test")
     if decision_fallback is not None:
         monkeypatch.setenv("DECISION_FALLBACK", decision_fallback)
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -126,22 +105,16 @@ def _settings(
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 @pytest.fixture
 def blocked_decision_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode with the decision slot down and the fallback off."""
     return _settings(
-        tmp_path, monkeypatch, mode="operation", decision_fallback="false"
+        tmp_path, monkeypatch, decision_fallback="false"
     )
 
 
@@ -312,28 +285,6 @@ def test_the_warnings_failure_opens_the_classify_breaker(operation_settings) -> 
     assert _paused(worker, "title") is False
 
 
-def test_the_warnings_job_keeps_the_summary_slot_in_legacy(legacy_settings) -> None:
-    """The `legacy` mode: the `warnings` job stays on the `summary` slot."""
-    worker = _worker(
-        legacy_settings, classifier=FixedClassifier(Classification("work", 0.9))
-    )
-    spec = build_warnings_job(worker, legacy_settings)
-
-    assert spec is not None
-    assert spec.slot == "summary"
-
-
-def test_the_warnings_failure_touches_no_breaker_in_legacy(legacy_settings) -> None:
-    """The `legacy` mode: the failure of the `warnings` job stays in the journal."""
-    worker = _worker(legacy_settings, classifier=FixedClassifier(fail=True))
-    spec = build_warnings_job(worker, legacy_settings)
-    _placed_note(legacy_settings)
-
-    assert asyncio.run(spec.process()) == 0
-
-    assert _paused_breakers(worker) == []
-
-
 def test_the_warnings_failure_keeps_the_note_a_candidate(
     operation_settings,
 ) -> None:
@@ -411,7 +362,7 @@ def test_the_probe_goes_to_the_decision_service(
 ) -> None:
     """The decision path: the knock goes to the decision slot."""
     settings = _settings(
-        tmp_path, monkeypatch, mode="operation", decision_fallback="false"
+        tmp_path, monkeypatch, decision_fallback="false"
     )
     requests: list[httpx.Request] = []
 
@@ -506,12 +457,14 @@ def test_the_attention_counters_carry_the_operations_only(operation_settings) ->
     assert counts["classify"] == 1  # the known pair
 
 
-def test_the_legacy_attention_counts_the_slot_groups(legacy_settings) -> None:
-    """The `legacy` mode: the counters are the slot groups, as before."""
-    worker = _worker(legacy_settings)
+def test_the_attention_counts_the_operation_of_the_pair(operation_settings) -> None:
+    """The counters are the operations — the old group values are read too."""
+    worker = _worker(operation_settings)
     _attention_row(worker, NODES_JOB, NODES_RECLASS_KIND)
 
-    assert worker._attention_by_slot() == {"nodes": 1}
+    # The row carries the OLD value of the slot ('nodes') — the reader knows
+    # its owner (the `classify` operation) and counts it there.
+    assert worker._attention_by_operation() == {"classify": 1}
 
 
 def test_the_attention_event_names_a_real_job(operation_settings, caplog) -> None:
@@ -675,85 +628,7 @@ def test_the_paused_classify_stops_the_warnings_call(
     assert classifier.calls == [], "the classifier was called on the pause"
 
 
-def test_the_legacy_classify_failure_stops_the_summary_job(legacy_settings) -> None:
-    """The `legacy` mode: the classifier's failure stops the `summary` job.
-
-    The shared breaker of the `summary` slot group is read by the gate of the
-    job — the pause stops the job as a whole (as before). The `operation` mode
-    has its own pause of the operation: the check is inside the path.
-    """
-    worker = _worker(legacy_settings, classifier=FixedClassifier(fail=True))
-    _default_note(legacy_settings)
-    worker.process_summary_pending()
-    assert _paused(worker, "summary") is True
-
-    spec = build_summary_job(worker, legacy_settings)
-    assert spec is not None
-    assert spec.gate is not None and spec.gate() is False
-    assert spec.is_gated is not None and spec.is_gated() is True
 
 
-def test_the_legacy_grooming_calls_the_classifier_on_the_pause(
-    legacy_settings,
-) -> None:
-    """The `legacy` mode: the pause of the slot is NOT a path-level check.
-
-    The gate of the job is the mechanism there (the whole job stops); the
-    path itself is not gated by the operation (as before).
-    """
-    classifier = FixedClassifier(fail=True)
-    worker = _worker(legacy_settings, classifier=classifier)
-    _default_note(legacy_settings)
-    worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
-
-    worker.process_summary_pending()
-
-    assert classifier.calls, "the legacy path is not gated by the operation"
 
 
-# --- criterion 7: the legacy mode did not change -----------------------------
-
-
-def _legacy_contour(settings) -> dict:
-    """The `legacy` contour: the snapshot of the behaviour (the base commit)."""
-    worker = _worker(settings, classifier=FixedClassifier(fail=True))
-    snapshot = {
-        "breakers": sorted(worker._breakers),
-        "slot_blocked": {
-            name: worker._slot_blocked(name)
-            for name in ("embedding", "summary", "judge")
-        },
-    }
-    # The `warnings` job: its slot and its gate with an open breaker.
-    spec = build_warnings_job(worker, settings)
-    snapshot["warnings_slot"] = spec.slot if spec else None
-    worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
-    snapshot["warnings_gate_open_breaker"] = spec.gate() if spec and spec.gate else None
-    snapshot["warnings_is_gated_open_breaker"] = (
-        spec.is_gated() if spec and spec.is_gated else None
-    )
-    worker._breakers["summary"].note_success()
-    # The failure path of the grooming (the summary slot group is shared).
-    _default_note(settings)
-    worker.process_summary_pending()
-    snapshot["paused_after_grooming_failure"] = _paused_breakers(worker)
-    # The failure path of the reclass task (the same slot group).
-    worker._breakers["summary"].note_success()
-    note_id = _placed_note(settings, 2)
-    worker._ensure_job(NODES_JOB, NODES_RECLASS_KIND, note_id)
-    worker.process_nodes()
-    snapshot["paused_after_reclass_failure"] = _paused_breakers(worker)
-    # The failure path of the `warnings` job (no breaker at all in the legacy).
-    worker._breakers["summary"].note_success()
-    warnings_spec = build_warnings_job(worker, settings)
-    asyncio.run(warnings_spec.process())
-    snapshot["paused_after_warnings_failure"] = _paused_breakers(worker)
-    # The attention counters (the legacy form: the slot groups).
-    _attention_row(worker, NODES_JOB, NODES_RECLASS_KIND, note_id=3)
-    snapshot["attention_by_slot"] = worker._attention_by_slot()
-    return snapshot
-
-
-def test_legacy_classify_contour_snapshot_is_unchanged(legacy_settings) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    assert _legacy_contour(legacy_settings) == LEGACY_CLASSIFY_CONTOUR

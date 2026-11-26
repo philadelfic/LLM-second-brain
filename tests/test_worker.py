@@ -29,9 +29,10 @@ from fakes import (
 
 from app.config import get_settings
 from app.services.classifier import Classification
+from app.services.jobs import MAX_INTERVAL_SEC, next_interval
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
-from app.services.worker import MAX_INTERVAL_SEC, BackgroundWorker, next_interval
+from app.services.worker import BackgroundWorker
 from app.storage import vectors
 from app.storage.db import init_db, session, transaction
 
@@ -640,7 +641,8 @@ async def test_backoff_independent_per_queue(slow) -> None:
     worker._summarizer = FixedSummarizer("Позднее, но успешное суммари.")
     # №39: отказы суммаризации открыли паузу слота summary (потолок back-off) —
     # «починив» слот, снимаем разрыв так же, как это делает успешный стук.
-    worker._breakers["summary"].note_success()
+    # LSBN-S-21: breaker'ы — по операциям: у выжимки операция `summarize`.
+    worker._breakers["summarize"].note_success()
     status = None
     deadline = time.monotonic() + 6.0
     while time.monotonic() < deadline:
@@ -715,21 +717,23 @@ def test_judge_interval_starts_at_configured(settings) -> None:
 
 def test_title_dogen_generates_and_truncates(settings) -> None:
     """Title-догенерация (решение №9): миграционная заметка (title IS NULL) →
-    думающий вызов слота summary → результат обрезан до TITLE_MAX_WORDS слов,
-    запись title."""
+    думающий вызов слота summary → валидный результат записан дословно.
+    3.10.0 (P-16): механической обрезки больше нет — форму заголовка
+    (≤5 слов, без markdown/кавычек) держит валидатор и ремонт в том же
+    треде (tests/test_title_repair.py); воркер пишет только валидный."""
     notes = NoteService(settings, FailingEmbedder())
     saved = notes.save("заметка без названия")  # легаси-путь → title=NULL
     worker = make_worker(
         settings,
         HashEmbedder(8),
-        FixedSummarizer("один два три четыре пять шесть семь"),
+        FixedSummarizer("один два три четыре пять"),
     )
     assert worker.process_title_pending() == 1
     with session(settings) as conn:
         row = conn.execute(
             "SELECT title FROM notes WHERE id = ?", (saved["id"],)
         ).fetchone()
-    assert row["title"] == "один два три четыре пять"  # ≤5 слов
+    assert row["title"] == "один два три четыре пять"  # валидный — дословно
     assert len(row["title"].split()) == 5
 
 
@@ -1179,7 +1183,11 @@ def test_process_pending_respects_embedding_batch_size(
 async def test_summary_loop_rechecks_queue_before_sleep(slow) -> None:
     """Пул 6 (lost wakeup): notify, пришедший ВО ВРЕМЯ обработки партии, не
     теряется — перед `clear()+wait` петля перепроверяет очередь
-    (_summary_queue_empty) и продолжает без ожидания интервала."""
+    (_summarize_queue_empty) и продолжает без ожидания интервала.
+
+    LSBN-S-21: в единственном режиме цикл выжимки нарезан — у петли
+    выжимки своя джоба `summarize` (свой сигнал и своя очередь).
+    """
     worker = make_worker(slow, FailingEmbedder(), FixedSummarizer("Суммари цикла."))
     real_batch = worker.process_summary_pending
     inserted = False
@@ -1205,8 +1213,7 @@ async def test_summary_loop_rechecks_queue_before_sleep(slow) -> None:
         # Петля не должна спать, пока в очереди есть необработанная работа.
         with session(slow) as conn:
             pending = conn.execute(
-                "SELECT 1 FROM notes WHERE id = 1 AND "
-                "(title IS NULL OR summary_status = 'pending')"
+                "SELECT 1 FROM notes WHERE id = 1 AND summary_status = 'pending'"
             ).fetchone()
         if pending:
             raise AssertionError("summary loop slept with pending work (lost wakeup)")
@@ -1214,7 +1221,7 @@ async def test_summary_loop_rechecks_queue_before_sleep(slow) -> None:
 
     asyncio.wait_for = spy_wait_for
     try:
-        task = asyncio.create_task(worker._run_summary())
+        task = asyncio.create_task(worker._run_summarize())
         status = None
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -1387,7 +1394,8 @@ def test_summary_failed_event_carries_job_summary(settings, caplog) -> None:
         for record in caplog.records
         if getattr(record, "event", None) == "summary_failed"
     ]
-    assert [record.job for record in failed] == ["summary"]
+    # LSBN-S-21: поле job несёт имя ОПЕРАЦИИ (`summarize`).
+    assert [record.job for record in failed] == ["summarize"]
 
 
 def test_fresh_worker_instance_picks_up_pending(settings) -> None:

@@ -5,11 +5,12 @@
     encoded (notes and search queries), not summaries (REQUIREMENTS §5.3).
 
     Phase 11: the HTTP transport moved into `LLMClient` (app/services/llm_client.py):
-    one client per embedding slot - the provider `ollama` | `openai`, the per-slot
-    address/model/key from Settings (SlotSpec.for_embedding). The service no
+    one client per embedding operation - the provider `ollama` | `openai`, the
+    address/model/key from the env of the `embed` operation
+    (SlotSpec.for_operation). The service no
     longer keeps httpx nor assembles payloads itself: the F1 queue (ollama_slot -
     the ollama provider only), Bearer with a key set, the timeouts (connect 2 s
-    LAN / 10 s cloud, read 720 s) and the response parse live inside the client.
+    LAN / 10 s cloud, read - `<OP>_TIMEOUT_SEC`) and the response parse live inside the client.
 
     Key decisions:
     - The synchronous path: the services are called from `asyncio.to_thread` (the

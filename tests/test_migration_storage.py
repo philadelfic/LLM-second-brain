@@ -1,9 +1,9 @@
-"""Самомиграция схемы — слой хранилища и старт (LSBN-F-22, M1).
+"""Self-migration of the schema — the storage layer and the startup (LSBN-F-22, M1).
 
-tmp_path (test_env), без модели: обнаружение вниз/вверх/свежая база;
-перелив id+FTS+вектора+области; swap; рестарт до/после swap; обратный
-перелив без частей (и с частями — исключение по record_versions);
-приёмка через lifespan: env поверх чужого CHECK — сервис поднимается.
+tmp_path (test_env), without a model: the detection down/up/a fresh base;
+the pour of id+FTS+vectors+areas; the swap; a restart before/after the swap; the reverse
+pour without the parts (and with the parts — an exception by record_versions);
+the acceptance through lifespan: an env over a foreign CHECK — the service starts up.
 """
 
 from __future__ import annotations
@@ -29,22 +29,22 @@ from app.storage.migration import (
     swap,
 )
 
-_LONG_TEXT = "очень длинная заметка для миграции " * 150  # ~5100 знаков
+_LONG_TEXT = "очень длинная заметка для миграции " * 150  # ~5100 chars
 
 
 def _env(limit: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Переместить env-лимит и сбросить кеш настроек (новый «запуск сервиса»)."""
+    """Move the env limit and reset the settings cache (a new "service start")."""
     monkeypatch.setenv("MAX_NOTE_CHARS", str(limit))
     get_settings.cache_clear()
 
 
 def _seed_source(settings) -> None:
-    """Наполнить базу под перелив: заметки, связи, TTL, версии, вектора, области.
+    """Fill the base for the pour: notes, links, TTL, versions, vectors, areas.
 
-    Заметки 1 и 3 — короткие (1 — с вектором и чанком), 2 — длинная со всей
-    обвязкой (при переливе вниз остаётся в прежней базе). Связи (1,2) и
-    (1,3); предупреждение о заметке 2 и одно не про заметку; в области —
-    term с вектором. Свежая база: id 1..3 и chunk id 1 детерминированы.
+    Notes 1 and 3 are short (1 — with a vector and a chunk), 2 — long with the whole
+    set (on a downward pour it stays in the former base). Links (1,2) and
+    (1,3); a warning about note 2 and one not about it; in the areas —
+    a term with a vector. A fresh base: id 1..3 and chunk id 1 are deterministic.
     """
     init_db(settings, note_chars=20000)
     with session(settings) as conn, transaction(conn):
@@ -118,24 +118,24 @@ def _table_ids(conn: sqlite3.Connection, table: str, column: str = "id") -> set[
     return {int(row[0]) for row in conn.execute(f"SELECT {column} FROM {table}")}
 
 
-# --- фаза 0: обнаружение ----------------------------------------------------
+# --- phase 0: the detection ----------------------------------------------------
 
 
 class TestStartupPlan:
     def test_fresh_base_no_migration(
         self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Свежая база (файла нет / env совпал) — миграция не нужна."""
+        """A fresh base (no file / the env matched) — no migration is needed."""
         _env(1500, monkeypatch)
         settings = get_settings()
-        assert startup_plan(settings)["mode"] == "none"  # файла ещё нет
+        assert startup_plan(settings)["mode"] == "none"  # there is no file yet
         init_db(settings)
         assert startup_plan(settings)["mode"] == "none"  # CHECK == env
 
     def test_down_plan_counts_long_notes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Вниз (20000 → 1500): план down, prev_file = notes.20000.db, pending по длине."""
+        """Down (20000 → 1500): the plan is down, prev_file = notes.20000.db, pending by the length."""
         settings = get_settings()
         _seed_source(settings)
         _env(1500, monkeypatch)
@@ -149,7 +149,7 @@ class TestStartupPlan:
     def test_up_plan_reuses_chain_base(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Вверх после спуска: источник — база цепочки с CHECK = цели."""
+        """Up after the descent: the source is the chain base with CHECK = the targets."""
         settings = get_settings()
         _seed_source(settings)
         prev_file = sibling_db_path(settings.db_path, 20000)
@@ -174,7 +174,7 @@ class TestStartupPlan:
     def test_up_plan_new_base_without_chain(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Вверх без родственника в цепочке — новая база, тоже без модели."""
+        """Up without a relative in the chain — a new base, also without a model."""
         settings = get_settings()
         init_db(settings, note_chars=1500)
         _env(20000, monkeypatch)
@@ -183,14 +183,14 @@ class TestStartupPlan:
         assert plan["schema_limit"] == 1500
 
 
-# --- фазы 2–3: перелив и swap -----------------------------------------------
+# --- phases 2–3: the pour and the swap -----------------------------------------------
 
 
 class TestCreateNewBase:
     def test_pour_keeps_ids_fts_vectors_areas(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Перелив вниз: id сохранены, FTS построен триггерами, вектора и области на месте."""
+        """The downward pour: the ids are kept, the FTS is built by the triggers, the vectors and the areas are in place."""
         settings = get_settings()
         _seed_source(settings)
         counters = create_new_base(
@@ -206,18 +206,18 @@ class TestCreateNewBase:
         new_settings = settings.model_copy(update={"db_path": new_path})
         with session(new_settings) as conn:
             assert _table_ids(conn, "notes") == {1, 3}
-            # FTS построен триггерами INSERT — rebuild не нужен (design §3).
+            # The FTS is built by the INSERT triggers — no rebuild is needed (design §3).
             rows = conn.execute(
                 "SELECT rowid FROM notes_fts WHERE notes_fts MATCH '\"привет\"'"
             ).fetchall()
             assert [int(r[0]) for r in rows] == [1]
-            # Зависимости влезающих: связь 1↔3 перелита, 1↔2 осталась в прежней.
+            # The dependencies of the fitting ones: the link 1↔3 is poured, 1↔2 stayed in the former one.
             assert {
                 (int(r["note_a"]), int(r["note_b"]))
                 for r in conn.execute("SELECT note_a, note_b FROM links")
             } == {(1, 3)}
             assert _table_ids(conn, "notes_chunks", "note_id") == {1}
-            # История заметок: сид skill_template (entity_id=0) не считается.
+            # The history of the notes: the skill_template seed (entity_id=0) is not counted.
             note_versions = {
                 int(r[0])
                 for r in conn.execute(
@@ -226,13 +226,13 @@ class TestCreateNewBase:
             }
             assert note_versions == {1}
             assert conn.execute("SELECT COUNT(*) FROM note_expirations").fetchone()[0] == 0
-            # Предупреждение о невлезающей заметке — в прежней базе.
+            # The warning about a non-fitting note — in the former base.
             warnings = {
                 (r["subject_type"], int(r["subject_id"]))
                 for r in conn.execute("SELECT subject_type, subject_id FROM warnings")
             }
             assert warnings == {("term", 1)}
-            # Вектора — построчно, байт в байт; области — целиком.
+            # The vectors — row by row, byte for byte; the areas — as a whole.
             dim = vectors.existing_vec_dim(conn)
             src_embedding = vectors.pack([0.5] * dim)
             assert conn.execute(
@@ -241,7 +241,7 @@ class TestCreateNewBase:
             assert conn.execute("SELECT COUNT(*) FROM notes_vec").fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM notes_chunks_vec").fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM terms_vec").fetchone()[0] == 1
-            # Мета миграции (design §3): штамп, цепочка, состояние, 'ожидает'.
+            # The migration meta (design §3): the stamp, the chain, the state, 'ожидает'.
             assert note_chars_limit(conn) == 1500
             state_rows = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema.note_chars'"
@@ -252,7 +252,7 @@ class TestCreateNewBase:
                 for r in conn.execute(f"SELECT old_id, status FROM {MIGRATION_NOTES_TABLE}")
             }
             assert migration_notes == {2: "ожидает"}
-            # История заметок: сид skill_template (entity_id=0) не считается.
+            # The history of the notes: the skill_template seed (entity_id=0) is not counted.
             note_versions = {
                 int(r[0])
                 for r in conn.execute(
@@ -280,11 +280,11 @@ class TestCreateNewBase:
     def test_restart_before_swap_rebuilds_from_scratch(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Рестарт до swap (design §6): недолитый файл стирается, перелив заново."""
+        """A restart before the swap (design §6): the under-poured file is wiped, the pour is redone."""
         settings = get_settings()
         _seed_source(settings)
         temp_path = sibling_db_path(settings.db_path, 1500)
-        garbage = sqlite3.connect(temp_path)  # «недолитый» файл прошлой попытки
+        garbage = sqlite3.connect(temp_path)  # the "under-poured" file of the previous attempt
         garbage.execute("CREATE TABLE half_poured(x)")
         garbage.commit()
         garbage.close()
@@ -297,7 +297,7 @@ class TestCreateNewBase:
                 "SELECT 1 FROM sqlite_master WHERE name = 'half_poured'"
             ).fetchone() is None
             assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 2
-            # История заметок: сид skill_template (entity_id=0) не считается.
+            # The history of the notes: the skill_template seed (entity_id=0) is not counted.
             note_versions = {
                 int(r[0])
                 for r in conn.execute(
@@ -305,7 +305,7 @@ class TestCreateNewBase:
                 )
             }
             assert note_versions == {1}
-        # Прежняя база цела и переехала под именем своего CHECK.
+        # The former base is intact and has moved under the name of its CHECK.
         old_settings = settings.model_copy(
             update={"db_path": sibling_db_path(settings.db_path, 20000)}
         )
@@ -316,7 +316,7 @@ class TestCreateNewBase:
     def test_restart_after_swap_is_noop(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Рестарт после swap: CHECK активной базы равен env — миграция не нужна."""
+        """A restart after the swap: the CHECK of the active base equals the env — no migration is needed."""
         settings = get_settings()
         _seed_source(settings)
         _env(1500, monkeypatch)
@@ -324,14 +324,14 @@ class TestCreateNewBase:
         assert startup_plan(get_settings())["mode"] == "none"
         assert not pathlib.Path(
             sibling_db_path(settings.db_path, 1500)
-        ).exists()  # новая база СТАЛА активной, файл-родственник не плодится
+        ).exists()  # the new base BECAME the active one, no sibling file is created
 
 
 class TestSwap:
     def test_swap_moves_files(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Swap: прежняя база → notes.<L>.db, входящая → db_path, WAL сайдкаров нет."""
+        """The swap: the former base → notes.<L>.db, the incoming one → db_path, there are no WAL sidecars."""
         settings = get_settings()
         init_db(settings, note_chars=20000)
         with session(settings) as conn, transaction(conn):
@@ -353,11 +353,11 @@ class TestSwap:
         assert not pathlib.Path(settings.db_path + "-wal").exists()
 
 
-# --- обратное направление (env вверх / откат) -------------------------------
+# --- the reverse direction (env up / the rollback) -------------------------------
 
 
 def _migrate_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Полный спуск 20000 → 1500 (перелив + swap) на тестовой базе."""
+    """The full descent 20000 → 1500 (the pour + the swap) on the test base."""
     settings = get_settings()
     _seed_source(settings)
     _env(1500, monkeypatch)
@@ -368,10 +368,10 @@ class TestReversePour:
     def test_reverse_pour_without_parts_restores_long_notes(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Откат 1:1 без модели: дельта возвращается, длинные — целыми (design §4)."""
+        """A rollback 1:1 without a model: the delta returns, the long ones — intact (design §4)."""
         _migrate_down(monkeypatch)
         settings = get_settings()
-        # Дельта активной базы (CHECK 1500): правка влезающей + новая заметка.
+        # The delta of the active base (CHECK 1500): the edit of a fitting one + a new note.
         with session(settings) as conn, transaction(conn):
             conn.execute(
                 "UPDATE notes SET text = 'поправленная заметка' WHERE id = 1"
@@ -389,7 +389,7 @@ class TestReversePour:
             }
             assert rows[1] == "поправленная заметка"
             assert rows[4] == "написано после миграции"
-            assert len(rows[2]) == len(_LONG_TEXT)  # длинная вернулась целой
+            assert len(rows[2]) == len(_LONG_TEXT)  # the long one came back intact
             assert {1, 2, 3, 4} <= set(rows)
         with session(get_settings()) as conn:
             state = json.loads(
@@ -404,17 +404,17 @@ class TestReversePour:
             )
         assert state["phase"] == "done"
         assert [entry["note_chars"] for entry in chain] == [20000, 1500]
-        # Повторный старт с тем же env — миграция не нужна.
+        # A repeated start with the same env — no migration is needed.
         assert startup_plan(get_settings())["mode"] == "none"
 
     def test_reverse_pour_excludes_split_parts(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Части (record_versions source='migration_split') из дельты исключены."""
+        """The parts (record_versions source='migration_split') are excluded from the delta."""
         _migrate_down(monkeypatch)
         settings = get_settings()
         with session(settings) as conn, transaction(conn):
-            # Симуляция M2: часть нарезки заметки 2 + её обвязка.
+            # M2 simulation: a part of the slicing of note 2 + its set.
             conn.execute(
                 "INSERT INTO notes(text, title) VALUES ('часть про даты', 'Часть даты')"
             )
@@ -446,14 +446,14 @@ class TestReversePour:
         plan = startup_plan(get_settings())
         counters = run_startup_migration(get_settings(), plan)
         assert counters["kept_parts"] == 1
-        # После swap вернувшаяся база — активная (db_path), sibling gone.
+        # After the swap the returned base is the active one (db_path), the sibling is gone.
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 20000
             assert part_id not in _table_ids(conn, "notes")
             assert part_id not in _table_ids(conn, "notes_chunks", "note_id")
             assert part_id not in _table_ids(
                 conn, "record_versions", "entity_id"
-            )  # entity_id 0 — сид шаблона, не часть
+            )  # entity_id 0 — the template seed, not a part
             assert part_id not in _table_ids(conn, "notes_vec", "note_id")
             pair_links = {
                 (int(r["note_a"]), int(r["note_b"]))
@@ -465,7 +465,7 @@ class TestReversePour:
         ).exists()
 
 
-# --- приёмка M1: старт сервиса поверх чужого CHECK ---------------------------
+# --- acceptance M1: the start of the service over a foreign CHECK ---------------------------
 
 
 class TestLifespanAcceptance:
@@ -474,7 +474,7 @@ class TestLifespanAcceptance:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """env=1500 поверх CHECK=20000: сервис поднят, влезающее — в новом файле."""
+        """env=1500 over CHECK=20000: the service is up, the fitting ones — in the new file."""
         settings = get_settings()
         _seed_source(settings)
         _env(1500, monkeypatch)
@@ -482,7 +482,7 @@ class TestLifespanAcceptance:
             with TestClient(create_app()) as client:
                 response = client.get("/health")
                 assert response.status_code == 200
-        # Сервис на новой базе: CHECK 1500, влезающие заметки в ней.
+        # The service on the new base: CHECK 1500, the fitting notes in it.
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 1500
             texts = {str(r[0]) for r in conn.execute("SELECT text FROM notes")}
@@ -495,7 +495,7 @@ class TestLifespanAcceptance:
             }
             assert status == {2: "ожидает"}
         assert pathlib.Path(sibling_db_path(settings.db_path, 20000)).is_file()
-        # Первая строка журнала джоб о миграции — с причиной и объёмом.
+        # The first row of the job log about the migration — with the reason and the volume.
         events = [
             record for record in caplog.records
             if getattr(record, "event", None) == "migration_started"
@@ -514,7 +514,7 @@ class TestLifespanAcceptance:
     def test_env_20000_over_check_1500_rollback_without_model(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """env=20000 поверх CHECK=1500: обратная миграция 1:1, без модели."""
+        """env=20000 over CHECK=1500: the reverse migration 1:1, without a model."""
         _migrate_down(monkeypatch)
         _env(20000, monkeypatch)
         with TestClient(create_app()) as client:

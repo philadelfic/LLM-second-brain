@@ -1,12 +1,12 @@
-"""История заметок на путях правки (№41, постановка no41-02).
+"""The history of the notes on the paths of the edits (#41, the spec no41-02).
 
-Версия пишется В ТОЙ ЖЕ транзакции, что и правка (FR-2.4, §13.5): `save` —
-baseline (`version=1`), `update` — дельта на контентное изменение, `delete` —
-версия-событие, `merge_pair` — версия у выжившей (`source='merge'`) и событие
-удаления у поглощённой. Служебные поля (`vector_status`/`summary_status`/
-`links_at`/`node_order_at`/`classified_at`) и авто-перегенерация `summary`
-воркером версий НЕ создают (§13.3); явная передача `summary` — создаёт.
-Источник и сессия версии приходят из contextvar (`bind_origin`, §13.4).
+A version is written in THE SAME transaction as the edit (FR-2.4, §13.5): `save` —
+a baseline (`version=1`), `update` — a delta on a content change, `delete` —
+a version-event, `merge_pair` — a version at the survivor (`source='merge'`) and an event
+of a deletion at the absorbed one. The service fields (`vector_status`/`summary_status`/
+`links_at`/`node_order_at`/`classified_at`) and the auto-regeneration of `summary`
+by the worker do NOT create versions (§13.3); an explicit passing of `summary` — creates.
+The source and the session of the version come from the contextvar (`bind_origin`, §13.4).
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from app.storage.db import init_db, session
 
 
 def unique(text: str) -> str:
-    """Уникальный текст: дословный дедуп не должен блокировать запись."""
+    """A unique text: a verbatim dedup must not block the record."""
     return f"{text} [{uuid.uuid4().hex[:8]}]"
 
 
@@ -78,7 +78,7 @@ def _save(service: NoteService, text: str, title: str = "Заметка") -> int
 
 
 def test_save_writes_baseline(service: NoteService) -> None:
-    """Создание заметки: ровно одна версия `baseline` с полной проекцией."""
+    """The creation of a note: exactly one `baseline` version with the full projection."""
     note_id = _save(service, unique("История: базовый текст"), title="Базис")
     rows = _versions(ENTITY_NOTE, note_id)
     assert len(rows) == 1
@@ -91,11 +91,11 @@ def test_save_writes_baseline(service: NoteService) -> None:
     assert snapshot["title"] == "Базис"
     assert snapshot["namespace"] == "default"
     assert snapshot["expires_at"] is None
-    assert "summary" not in snapshot  # авто-выжимка вне проекции (§13.3)
+    assert "summary" not in snapshot  # the auto-summary is outside the projection (§13.3)
 
 
 def test_update_text_writes_delta(service: NoteService) -> None:
-    """Правка `text` → v2 с `changed == ['text']`, версия восстановима."""
+    """An edit of `text` → v2 with `changed == ['text']`, the version is recoverable."""
     note_id = _save(service, unique("История: первый текст"))
     service.update(note_id, text=unique("История: второй текст"))
     rows = _versions(ENTITY_NOTE, note_id)
@@ -108,7 +108,7 @@ def test_update_text_writes_delta(service: NoteService) -> None:
 
 
 def test_update_title_only_writes_version(service: NoteService) -> None:
-    """Правка только `title` → версия есть; служебные поля не тронуты."""
+    """An edit of only `title` → there is a version; the service fields are untouched."""
     note_id = _save(service, unique("История: заголовок"))
     with session(get_settings()) as conn:
         conn.execute(
@@ -131,7 +131,7 @@ def test_update_title_only_writes_version(service: NoteService) -> None:
 
 
 def test_update_namespace_writes_version(service: NoteService) -> None:
-    """Переезд узла → версия с `changed == ['namespace']`."""
+    """The move of a node → a version with `changed == ['namespace']`."""
     NamespaceService(get_settings()).create("work", "Рабочие заметки.")
     note_id = _save(service, unique("История: переезд"))
     service.update(note_id, namespace="work")
@@ -142,14 +142,14 @@ def test_update_namespace_writes_version(service: NoteService) -> None:
 
 
 def test_service_fields_do_not_create_versions(service: NoteService) -> None:
-    """Служебные сбросы после правки `text` отдельных версий не создают."""
+    """The service resets after an edit of `text` do not create separate versions."""
     note_id = _save(service, unique("История: служебные"))
     service.update(note_id, text=unique("История: служебные после правки"))
     assert len(_versions(ENTITY_NOTE, note_id)) == 2
 
 
 def test_summary_regen_does_not_create_version() -> None:
-    """Прогон авто-суммаризации воркером новых версий не добавляет."""
+    """A run of the auto-summarization by the worker adds no new versions."""
     settings = get_settings()
     init_db(settings)
     service = NoteService(settings, HashEmbedder(settings.embedding_dim))
@@ -161,12 +161,12 @@ def test_summary_regen_does_not_create_version() -> None:
         row = conn.execute(
             "SELECT summary, summary_status FROM notes WHERE id = ?", (note_id,)
         ).fetchone()
-    assert row["summary_status"] == "ok"  # выжимка перегенерирована
-    assert len(_versions(ENTITY_NOTE, note_id)) == 1  # но версии нет
+    assert row["summary_status"] == "ok"  # the summary is regenerated
+    assert len(_versions(ENTITY_NOTE, note_id)) == 1  # but there is no version
 
 
 def test_explicit_summary_in_delta(service: NoteService) -> None:
-    """Явный `summary` в `update` попадает в проекцию и в `changed` (§13.3)."""
+    """An explicit `summary` in `update` gets into the projection and into `changed` (§13.3)."""
     note_id = _save(service, unique("История: явная выжимка"))
     service.update(note_id, summary="Явная выжимка строкой.")
     rows = _versions(ENTITY_NOTE, note_id)
@@ -176,7 +176,7 @@ def test_explicit_summary_in_delta(service: NoteService) -> None:
 
 
 def test_delete_event_version(service: NoteService) -> None:
-    """Soft delete → версия-событие `delete`; повторного удаления версии нет."""
+    """A soft delete → a version-event `delete`; a repeated deletion has no version."""
     note_id = _save(service, unique("История: удаление"))
     assert service.delete(note_id)["deleted"] is True
     rows = _versions(ENTITY_NOTE, note_id)
@@ -184,12 +184,12 @@ def test_delete_event_version(service: NoteService) -> None:
     assert rows[1]["event"] == "delete"
     assert rows[1]["delta"] is None
     assert json.loads(rows[1]["changed"]) == []
-    assert service.delete(note_id)["deleted"] is False  # повторно — нет версии
+    assert service.delete(note_id)["deleted"] is False  # a repeat — no version
     assert len(_versions(ENTITY_NOTE, note_id)) == 2
 
 
 def test_merge_pair_versions_both_sides(service: NoteService) -> None:
-    """Слияние: выжившая — контент-версия `merge`, поглощённая — `delete`."""
+    """A merge: the survivor — a content version `merge`, the absorbed one — `delete`."""
     older_id = _save(service, unique("История: ранняя"))
     newer_id = _save(service, unique("История: поздняя"))
     result = service.merge_pair(older_id, unique("История: объединённый"), newer_id)
@@ -201,12 +201,12 @@ def test_merge_pair_versions_both_sides(service: NoteService) -> None:
     newer = _versions(ENTITY_NOTE, newer_id)
     assert len(newer) == 2
     assert newer[1]["event"] == "delete" and newer[1]["source"] == "merge"
-    # История поглощённой читается и после мягкого удаления (FR-7.2).
+    # The history of the absorbed one is read also after the soft deletion (FR-7.2).
     assert _fields(ENTITY_NOTE, newer_id, 1) is not None
 
 
 def test_chain_equals_live_after_three_edits(service: NoteService) -> None:
-    """Инвариант §13.3: `reconstruct(head)` == проекция живой строки (≥3 правки)."""
+    """The invariant of §13.3: `reconstruct(head)` == the projection of the live row (≥3 edits)."""
     note_id = _save(service, unique("История: цепочка"))
     for attempt in range(3):
         service.update(note_id, text=unique(f"История: цепочка {attempt}"))
@@ -217,7 +217,7 @@ def test_chain_equals_live_after_three_edits(service: NoteService) -> None:
 
 
 def test_history_write_atomic(service: NoteService, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Сбой записи истории откатывает и саму правку (FR-2.4, §13.5)."""
+    """A failure of the history record rolls back the edit itself (FR-2.4, §13.5)."""
     note_id = _save(service, "История: атомарность")
     before = _live_projection(note_id)
 
@@ -227,12 +227,12 @@ def test_history_write_atomic(service: NoteService, monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(history, "record_change", boom)
     with pytest.raises(RuntimeError):
         service.update(note_id, text="История: не должна примениться")
-    assert _live_projection(note_id) == before  # текст прежний
-    assert len(_versions(ENTITY_NOTE, note_id)) == 1  # новой версии нет
+    assert _live_projection(note_id) == before  # the text is the previous one
+    assert len(_versions(ENTITY_NOTE, note_id)) == 1  # there is no new version
 
 
 def test_origin_from_contextvar(service: NoteService) -> None:
-    """`bind_origin` задаёт источник и сессию версии (§13.4)."""
+    """`bind_origin` sets the source and the session of the version (§13.4)."""
     with bind_origin("mcp", "agent-7"):
         note_id = _save(service, unique("История: источник"))
     row = _versions(ENTITY_NOTE, note_id)[0]
@@ -241,7 +241,7 @@ def test_origin_from_contextvar(service: NoteService) -> None:
 
 
 def test_rest_request_binds_origin(client, token: str) -> None:
-    """Правка через REST несёт `source='rest'` и сессию из `X-LSB-Session`."""
+    """An edit via REST carries `source='rest'` and the session from `X-LSB-Session`."""
     response = client.post(
         "/notes",
         json={"text": unique("История: REST-запрос"), "title": "REST-история"},
@@ -258,7 +258,7 @@ def test_rest_request_binds_origin(client, token: str) -> None:
 
 
 def test_mcp_middleware_binds_origin() -> None:
-    """MCP-middleware оборачивает запрос источником `mcp` (§13.4)."""
+    """The MCP middleware wraps the request with the source `mcp` (§13.4)."""
     from app.transport.mcp import InstructionsRefresher, _mcp_session
 
     class _Ctx:
@@ -274,22 +274,22 @@ def test_mcp_middleware_binds_origin() -> None:
         return "ok"
 
     refresher = InstructionsRefresher(None, None)  # type: ignore[arg-type]
-    # Имя клиента из initialize (clientInfo.name) — сессия = идентификатор агента.
+    # The client name from initialize (clientInfo.name) — the session = the identifier of the agent.
     assert asyncio.run(
         refresher(_Ctx({"clientInfo": {"name": "owui"}}, "req-1"), call_next)
     ) == "ok"
     assert seen["origin"] == ("mcp", "owui")
-    # Нет clientInfo — сессия = id запроса (не имя человека).
+    # No clientInfo — the session = the id of the request (not the name of a person).
     asyncio.run(refresher(_Ctx(None, "req-42"), call_next))
     assert seen["origin"] == ("mcp", "req-42")
     assert _mcp_session(_Ctx(None, None)) is None
 
 
 def test_comment_edit_writes_one_content_version(service: NoteService) -> None:
-    """no24-01 (3.2.0): правка `comment` — ровно ОДНА контент-версия.
+    """no24-01 (3.2.0): an edit of `comment` — exactly ONE content version.
 
-    `changed == ['comment']`, `source`/`session` — из `bind_origin` (§13.4),
-    text-версии не плодятся (повторное значение версии не создаёт).
+    `changed == ['comment']`, `source`/`session` — from `bind_origin` (§13.4),
+    the text versions are not born (a repeated value of the version creates none).
     """
     note_id = _save(service, unique("История: комментарий"))
     baseline = len(_versions(ENTITY_NOTE, note_id))
@@ -300,15 +300,15 @@ def test_comment_edit_writes_one_content_version(service: NoteService) -> None:
         )["updated"] is True
 
     rows = _versions(ENTITY_NOTE, note_id)
-    assert len(rows) == baseline + 1  # text-версии не плодятся
+    assert len(rows) == baseline + 1  # the text versions are not born
     version = rows[-1]
     assert version["event"] == "content"
     assert json.loads(version["changed"]) == ["comment"]
     assert version["source"] == "mcp" and version["session"] == "owui"
     fields = _fields(ENTITY_NOTE, note_id, int(version["version"]))
     assert fields["comment"] == "пригодится к задаче X"
-    assert fields["text"].startswith("История: комментарий")  # текст не тронут
+    assert fields["text"].startswith("История: комментарий")  # the text is untouched
 
     with bind_origin("mcp", session="owui"):
-        service.update(note_id, comment="пригодится к задаче X")  # без изменения
+        service.update(note_id, comment="пригодится к задаче X")  # without a change
     assert len(_versions(ENTITY_NOTE, note_id)) == baseline + 1

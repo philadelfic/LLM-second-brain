@@ -14,7 +14,20 @@ from fastapi.testclient import TestClient
 from app.services.llm_client import ChatMeta, ChatResult
 from app.services.slot_outcome import SlotOutcome
 
-SLOTS = ("embedding", "summary", "judge", "decision")
+# The keys of `/health.slots` in the one mode (LSBN-S-21): the OPERATIONS only
+# — the deprecated aggregates of the old slot groups are gone with the groups.
+SLOTS = (
+    "summarize",
+    "title",
+    "merge",
+    "split",
+    "classify",
+    "describe",
+    "judge",
+    "structure_judge",
+    "embed",
+    "decision",
+)
 
 
 def make_meta(**over: object) -> ChatMeta:
@@ -44,7 +57,7 @@ def test_slots_block(client: TestClient) -> None:
     """/health.slots carries all slots with the full field set (#39 + #49)."""
     body = client.get("/health").json()
     assert set(body["slots"]) == set(SLOTS)
-    for stat in body["slots"].values():
+    for name, stat in body["slots"].items():
         assert set(stat) == {
             "ok",
             "last_outcome",
@@ -58,7 +71,7 @@ def test_slots_block(client: TestClient) -> None:
             "last_answer_budget",
             "last_reasoning_budget",
             "last_sent_budget",
-        }
+        } | ({"nested_calls"} if name == "split" else set())
         assert stat["paused_until"] is None  # no breaker
         assert stat["attention"] == 0
 
@@ -66,9 +79,10 @@ def test_slots_block(client: TestClient) -> None:
 def test_slots_block_paused_until_when_break_open(client: TestClient) -> None:
     """An open slot breaker: last_outcome and paused_until filled."""
     worker = client.app.state.worker  # type: ignore[attr-defined]
-    worker._breakers["embedding"].note_failure(SlotOutcome.AUTH)
+    # LSBN-S-21: the breaker's key is the name of the OPERATION.
+    worker._breakers["embed"].note_failure(SlotOutcome.AUTH)
 
-    stat = client.get("/health").json()["slots"]["embedding"]
+    stat = client.get("/health").json()["slots"]["embed"]
     assert stat["last_outcome"] == "auth"
     assert stat["paused_until"] is not None
     # The other slots untouched — one slot's unavailability does not stick.
@@ -93,7 +107,8 @@ def test_last_call_diagnostics(client: TestClient, monkeypatch) -> None:
     assert services.judge.judge("новый текст", "кандидат").verdict is True
 
     slots = client.get("/health").json()["slots"]
-    for name in ("summary", "judge"):
+    # LSBN-S-21: the slot's key is the name of the operation.
+    for name in ("summarize", "judge"):
         stat = slots[name]
         assert stat["last_finish_reason"] == "length"
         assert stat["last_budget"] == 4321
@@ -152,24 +167,30 @@ def test_operations_block(client: TestClient) -> None:
     """/health.operations (LSBN-F-34): the model/provider/source per operation."""
     body = client.get("/health").json()
     assert set(body["operations"]) == set(OPERATIONS)
-    for snapshot in body["operations"].values():
-        assert set(snapshot) == {
-            "model",
-            "provider",
-            "source",
-            # LSBN-T-33: the operation's separate budgets.
-            "answer_budget",
-            "reasoning_budget",
-            "sent_budget",
-            "answer_source",
-            "reasoning_source",
-        }
+    for name, snapshot in body["operations"].items():
+        assert set(snapshot) == _expected_fields(name)
         assert snapshot["source"] in ("op", "slot", "default")
-        assert snapshot["model"]  # every operation has a model
-    # Without overrides summarize/title/merge inherit the summary slot.
-    assert body["operations"]["summarize"]["model"] == "test-summary-model"
-    assert body["operations"]["summarize"]["source"] == "slot"
+    # LSBN-S-21: the `judge` operation has its own env (`JUDGE_*` — the name of the operation's env).
     assert body["operations"]["judge"]["model"] == "test-judge-model"
+    assert body["operations"]["judge"]["source"] == "op"
+
+
+def test_the_operation_without_its_own_env_has_no_model(monkeypatch) -> None:
+    """An operation without its own env — an empty model, the `default` source (LSBN-S-21).
+
+    The group layer outside the chain: the group value of the operation is not fetched.
+    """
+    from app.config import get_settings
+    from app.main import create_app
+
+    for name in ("EMBED_MODEL", "EMBED_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        body = client.get("/health").json()
+    embed = body["operations"]["embed"]
+    assert embed["model"] == ""
+    assert embed["source"] == "default"
 
 
 def test_operations_block_has_no_addresses(
@@ -200,3 +221,40 @@ def test_operations_block_has_no_addresses(
     assert "merge-private" not in raw
     assert "sk-merge-test" not in raw
     assert "base_url" not in raw
+
+
+def _expected_fields(name: str) -> set[str]:
+    """The fields of the entry of the operation (spec 6.9, design 4.7).
+
+    The repair part belongs to the eight generative operations; `embed` has no
+    repair cycle (design 4.7); the defects belong to the summary alone.
+    """
+    from app.services.operations import GENERATIVE_OPERATIONS
+
+    fields = {
+        "model",
+        "provider",
+        "source",
+        "answer_budget",
+        "reasoning_budget",
+        "sent_budget",
+        "answer_source",
+        "reasoning_source",
+        "budget_mode",
+        "budget_mode_reason",
+        "context_tokens",
+        "context_source",
+    }
+    if name in GENERATIVE_OPERATIONS:
+        fields |= {
+            "max_rounds",
+            "watchdog_sec",
+            "rounds_last",
+            "rounds_avg",
+            "last_repair_reason",
+            "last_repair_detail",
+            "counters",
+        }
+    if name == "summarize":
+        fields |= {"defects"}
+    return fields

@@ -54,7 +54,7 @@ from app.services.llm_client import (
     LLMClient,
     LLMError,
 )
-from app.services.operations import operation_mode, pause_after, pause_sec
+from app.services.operations import pause_after, pause_sec
 from app.services.slot_breaker import SlotBreaker
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
 
@@ -229,22 +229,16 @@ class DecisionService:
         # the same.
         #
         # Release 3.9.0 (LSBN-S-13): the `decision` operation is a full operation of
-        # the registry — its own breaker with its own thresholds. In the `operation`
-        # mode the thresholds are the per-operation ones (`DECISION_PAUSE_AFTER`/
-        # `DECISION_PAUSE_SEC` — the env prefix stays `DECISION_*`), else the global
-        # base; in the `legacy` mode the slot's own base is used (as before).
-        if operation_mode(settings):
-            self._breaker = SlotBreaker(
-                SLOT_DECISION,
-                pause_sec("decision", settings),
-                open_after=pause_after("decision", settings),
-            )
-        else:
-            self._breaker = SlotBreaker(
-                SLOT_DECISION,
-                settings.slot_pause_sec,
-                open_after=settings.slot_pause_after,
-            )
+        # the registry — its own breaker with its own thresholds. The thresholds
+        # are the per-operation ones (`DECISION_PAUSE_AFTER`/`DECISION_PAUSE_SEC`
+        # — the env prefix stays `DECISION_*`), else the global base.
+        # LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is ONE
+        # way: the breaker of the operation is always the operation's own.
+        self._breaker = SlotBreaker(
+            SLOT_DECISION,
+            pause_sec("decision", settings),
+            open_after=pause_after("decision", settings),
+        )
         self._answers = 0
         self._fallbacks = 0
         self._by_reason: dict[str, int] = {reason: 0 for reason in DECISION_REASONS}
@@ -265,9 +259,8 @@ class DecisionService:
 
                     Release 3.9.0 (LSBN-S-13): the `decision` operation's
                     breaker — its own pause and its own thresholds (the
-                    per-operation values in the `operation` mode, the global
-                    base in the `legacy` mode). The worker reads the snapshot
-                    of it for `/health.slots`.
+                    per-operation values, else the global base). The worker
+                    reads the snapshot of it for `/health.slots`.
 
         """
         return self._breaker

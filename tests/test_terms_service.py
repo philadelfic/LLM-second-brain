@@ -1,14 +1,14 @@
-"""Тесты TermsService (lsb-0008-01): ключ (`term` + `context`), многозначность
-без затирания, подсказки при записи, двухшаговый поиск «все смыслы», изоляция,
-soft delete и освобождение ключа.
+"""Tests of TermsService (lsb-0008-01): the key (`term` + `context`), the ambiguity
+without an overwrite, the hints on write, the two-step search of "all the senses", the isolation,
+the soft delete and the release of the key.
 
-ARCH lsb-0008 §3.1–3.5, §3.7: `term` ≤100, `context` ≤40 (обязателен ВСЕГДА),
-`definition` ≤350 — отказы с дословными hint'ами; ключ совпал → UPDATE,
-близкий контекст (триграммное сходство ≥ `term_context_similarity` = 0.75) →
-мягкий отказ БЕЗ записи, иначе → новый смысл; успешный ответ несёт `senses` и
-`contexts`; поиск: точный нормализованный lookup (`exact: true`, ВСЕ смыслы) →
-гибрид области (`exact: false` + hint) → пусто + hint. Эмбеддинг в момент
-записи НЕ вызывается; удаление мягкое, ключ освобождается (частичный UNIQUE).
+ARCH lsb-0008 §3.1–3.5, §3.7: `term` ≤100, `context` ≤40 (ALWAYS required),
+`definition` ≤350 — the refusals with the verbatim hints; the key matched → UPDATE,
+a close context (the trigram similarity ≥ `term_context_similarity` = 0.75) →
+a soft refusal WITHOUT a write, otherwise → a new sense; a successful answer carries `senses` and
+`contexts`; the search: an exact normalized lookup (`exact: true`, ALL the senses) →
+the hybrid of the area (`exact: false` + a hint) → empty + a hint. Embedding is NOT called at
+write time; the deletion is soft, the key is released (a partial UNIQUE).
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ from app.storage.db import init_db, session
 
 DIM = 8
 
-# Канон §3.7 — дословные тексты (константы сверяем с литералами: править текст
-# можно только в арх-доке).
+# Canon §3.7 — the verbatim texts (we check the constants against the literals: the text
+# may only be changed in the arch doc).
 CANON_HINT_NO_EXACT = (
     "no exact term — the senses above are the closest by meaning, not an "
     "exact match: check them against the context of the conversation"
@@ -66,7 +66,7 @@ CANON_HINT_CONTEXT_REQUIRED = (
     "is used (≤40 characters)"
 )
 
-# Кейс ГЗ (§3.2/§3.5): один термин в разных контекстах — разные записи.
+# The case of one term in different contexts (§3.2/§3.5) — different records.
 TERM = "ГЗ"
 CONTEXT_STUDENTS = "студенты МГУ"
 DEFINITION_STUDENTS = "государственное задание у студентов"
@@ -75,10 +75,10 @@ DEFINITION_ACCOUNTING = "государственное задание в бух
 
 
 class RecordingEmbedder:
-    """Фейк-эмбеддер с журналом вызовов: запись термина кодировщик НЕ зовёт.
+    """Fake embedder with a call log: writing a term does NOT call the encoder.
 
-    Любой вызов — ошибка теста: близость контекста считается триграммами,
-    вектора записи догоняет петля `areas` воркера (§3.5, субстрат §3.3).
+    Any call is a test failure: the closeness of the context is computed with trigrams,
+    the write vector is caught up by the worker's `areas` loop (§3.5, substrate §3.3).
     """
 
     def __init__(self) -> None:
@@ -93,16 +93,16 @@ class RecordingEmbedder:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return [self.embed(text) for text in texts]
 
-    def close(self) -> None:  # интерфейс-совместимость с EmbeddingService
+    def close(self) -> None:  # interface compatibility with EmbeddingService
         return None
 
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """БД размерности 8 + настройки (вектора — HashEmbedder, без сети).
+    """A DB of dimension 8 + the settings (the vector — HashEmbedder, no network).
 
-    Сид skill-создателя (lsb-0007-04) снимаем: область terms его не читает, но
-    изоляцию проверяем на пустом реестре.
+    The skill-creator seed (lsb-0007-04) is removed: the terms area does not read it, but
+    we check the isolation on an empty registry.
     """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
@@ -115,12 +115,12 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 @pytest.fixture
 def service(settings: Settings) -> TermsService:
-    """TermsService над инициализированной БД (DI-эмбеддер — HashEmbedder)."""
+    """TermsService over an initialized DB (the DI embedder — HashEmbedder)."""
     return TermsService(settings, HashEmbedder(DIM))
 
 
 def _row(term_id: int) -> dict | None:
-    """Прямая вычитка строки (проверки «строка жива», статусов, форм ключа)."""
+    """A direct row read (checks of "the row is alive", the statuses, the key forms)."""
     with session(get_settings()) as conn:
         row = conn.execute(
             "SELECT * FROM terms WHERE id = ?", (term_id,)
@@ -129,7 +129,7 @@ def _row(term_id: int) -> dict | None:
 
 
 def _active_ids() -> list[int]:
-    """id активных записей области (только активные — deleted_at IS NULL)."""
+    """The ids of the active records of the area (only the active ones — deleted_at IS NULL)."""
     with session(get_settings()) as conn:
         rows = conn.execute(
             "SELECT id FROM terms WHERE deleted_at IS NULL ORDER BY id"
@@ -138,7 +138,7 @@ def _active_ids() -> list[int]:
 
 
 class TestCanonAndFormLimits:
-    """Канон §3.7 дословно и лимиты формы: граница — ок, граница+1 — отказ."""
+    """The canon §3.7 verbatim and the form limits: the boundary — ok, boundary+1 — a refusal."""
 
     def test_canon_texts_verbatim(self) -> None:
         assert HINT_NO_EXACT == CANON_HINT_NO_EXACT
@@ -158,7 +158,7 @@ class TestCanonAndFormLimits:
         with pytest.raises(TermValidationError) as exc:
             service.save("t" * (limit + 1), "контекст", "def")
         assert str(exc.value) == CANON_HINT_TERM_LIMIT
-        assert len(_active_ids()) == 1  # отказ записи не создаёт
+        assert len(_active_ids()) == 1  # the refused write creates nothing
 
     def test_context_40_ok_41_rejected(
         self, service: TermsService, settings: Settings
@@ -185,7 +185,7 @@ class TestCanonAndFormLimits:
     @pytest.mark.parametrize(
         ("term", "context", "hint"),
         [
-            ("term", "   ", HINT_CONTEXT_REQUIRED),  # контекст обязателен
+            ("term", "   ", HINT_CONTEXT_REQUIRED),  # the context is required
             ("   ", "контекст", HINT_TERM_REQUIRED),
         ],
     )
@@ -199,32 +199,32 @@ class TestCanonAndFormLimits:
 
 
 class TestKey:
-    """Ключ: правка по совпадению, новый смысл, отказ по близости."""
+    """The key: an edit by a match, a new sense, a refusal by closeness."""
 
     def test_same_key_updates_original_forms_not_duplicate(
         self, service: TermsService
     ) -> None:
         created = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
-        # Тот же ключ после нормализации (регистр/ё/пробелы) — это UPDATE.
+        # The same key after the normalization (case/yo/spaces) — it is an UPDATE.
         updated = service.save(
             "  гз ", "Студенты   МГУ", "новое определение (обновлено)"
         )
         assert updated["updated"] is True
         assert updated["id"] == created["id"]
         assert "created" not in updated
-        assert _active_ids() == [created["id"]]  # дубля нет
+        assert _active_ids() == [created["id"]]  # there is no duplicate
         row = _row(created["id"])
         assert row is not None
         assert (row["term"], row["context"]) == ("гз", "Студенты   МГУ")
         assert row["term_norm"] == normalize_key("ГЗ")
         assert row["context_norm"] == normalize_key(CONTEXT_STUDENTS)
         assert row["definition"] == "новое определение (обновлено)"
-        assert row["vector_status"] == "pending"  # догоняет петля areas
+        assert row["vector_status"] == "pending"  # the areas loop catches up
 
     def test_other_context_creates_new_sense_without_overwriting(
         self, service: TermsService
     ) -> None:
-        """Кейс ГЗ: «бухгалтерия» — новый смысл, «студенты МГУ» не затёрт."""
+        """The case of one term in two contexts: another context — a new sense, the first one is not overwritten."""
         first = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
         second = service.save(TERM, CONTEXT_ACCOUNTING, DEFINITION_ACCOUNTING)
         assert second["created"] is True
@@ -232,7 +232,7 @@ class TestKey:
         assert sorted(_active_ids()) == sorted([first["id"], second["id"]])
         assert service.get(first["id"])["definition"] == DEFINITION_STUDENTS
         assert service.get(first["id"])["context"] == CONTEXT_STUDENTS
-        # senses — оба смысла термина (по возрастанию id).
+        # senses — both senses of the term (by ascending id).
         assert second["senses"] == [
             {"id": first["id"], "context": CONTEXT_STUDENTS},
             {"id": second["id"], "context": CONTEXT_ACCOUNTING},
@@ -241,7 +241,7 @@ class TestKey:
     def test_close_context_soft_refusal_with_hint(
         self, service: TermsService
     ) -> None:
-        """«МГУ» vs «студенты МГУ»: сходство 1.0 ≥ 0.75 — записи нет (§3.5)."""
+        """The short context vs the full one: the similarity 1.0 ≥ 0.75 — no record (§3.5)."""
         first = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
         refused = service.save(TERM, "МГУ", "университет")
         assert refused["created"] is False
@@ -252,9 +252,9 @@ class TestKey:
         assert refused["hint"] == CANON_HINT_CONTEXT_CLOSE.format(
             given="МГУ", existing=CONTEXT_STUDENTS, id=first["id"]
         )
-        assert _active_ids() == [first["id"]]  # записи нет
-        # Близость проверяется только внутри ЭТОГО термина: другой термин с тем
-        # же контекстом пишется свободно.
+        assert _active_ids() == [first["id"]]  # no record
+        # The closeness is checked only inside THIS term: another term with the same
+        # context is written freely.
         assert service.save("Аббревиатура", "МГУ", "другой термин")["created"]
 
     def test_senses_and_contexts_in_both_success_outcomes(
@@ -274,30 +274,30 @@ class TestKey:
     def test_contexts_top_limit_by_frequency_without_norm_duplicates(
         self, service: TermsService, settings: Settings
     ) -> None:
-        """`contexts` — топ-30 по частоте, без дублей по нормализации."""
+        """`contexts` — the top-30 by frequency, without duplicates by normalization."""
         assert settings.term_contexts_hint_limit == 30
         reused = "переиспользуемый"
-        for index in range(31):  # 31 контекст по одному разу
+        for index in range(31):  # 31 contexts, one each
             service.save(f"Термин {index}", f"контекст {index}", "def")
         answer = service.save("Термин A", reused, "первый")
         answer = service.save("Термин B", reused, "второй")
         contexts = answer["contexts"]
-        assert len(contexts) == 30  # лимит соблюдён
-        assert contexts[0] == reused  # самая частая — первой
+        assert len(contexts) == 30  # the limit is respected
+        assert contexts[0] == reused  # the most frequent — the first
         norms = [normalize_key(item) for item in contexts]
-        assert len(set(norms)) == len(norms)  # дублей по нормализации нет
+        assert len(set(norms)) == len(norms)  # there are no duplicates by normalization
 
     def test_contexts_representative_form_is_latest(
         self, service: TermsService
     ) -> None:
-        """Совпадение нормализованных: форма самой поздней записи."""
+        """A match of the normalized: the form of the latest record."""
         service.save("Термин A", "МГУ", "def")
         answer = service.save("Термин B", "  мгу  ", "def")
-        assert answer["contexts"] == ["мгу"]  # одна запись, актуальная форма
+        assert answer["contexts"] == ["мгу"]  # one record, the actual form
 
 
 class TestSearch:
-    """Двухшаговый поиск (§3.4): все смыслы → гибрид области → пусто + hint."""
+    """The two-step search (§3.4): all the senses → the hybrid of the area → empty + a hint."""
 
     def test_exact_returns_all_senses_with_normalization(
         self, service: TermsService
@@ -305,7 +305,7 @@ class TestSearch:
         first = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
         second = service.save(TERM, CONTEXT_ACCOUNTING, DEFINITION_ACCOUNTING)
         service.save("Ёж", "лес", "колючий зверь")
-        found = service.search("  гз ")  # регистр/пробелы нормализуются
+        found = service.search("  гз ")  # the case/spaces are normalized
         assert found["exact"] is True
         assert found["senses"] == [
             {
@@ -319,7 +319,7 @@ class TestSearch:
                 "definition": DEFINITION_ACCOUNTING,
             },
         ]
-        hedgehog = service.search("ЕЖ")  # «ё» и «е» — одна буква
+        hedgehog = service.search("ЕЖ")  # the "yo" and the "e" letters — the same letter
         assert hedgehog["exact"] is True
         assert len(hedgehog["senses"]) == 1
         assert hedgehog["senses"][0]["context"] == "лес"
@@ -334,7 +334,7 @@ class TestSearch:
         found = service.search("задание студент")
         assert found["exact"] is False
         assert found["hint"] == CANON_HINT_NO_EXACT
-        assert found["warning"] is None  # эмбеддер работает — деградации нет
+        assert found["warning"] is None  # the embedder works — no degradation
         hit = found["senses"][0]
         assert hit["id"] == term_id
         assert set(hit) == {"id", "term", "context", "definition", "score"}
@@ -352,7 +352,7 @@ class TestSearch:
     def test_isolated_from_notes_skills_and_user_facts(
         self, service: TermsService, settings: Settings
     ) -> None:
-        """Поиск не отдаёт заметки/навыки/факты; обратная сторона — тоже."""
+        """The search does not return notes/skills/facts; the other side too."""
         term_id = service.save(
             "МГУ", CONTEXT_STUDENTS, "Московский государственный университет"
         )["id"]
@@ -389,7 +389,7 @@ class TestSearch:
 
 
 class TestGetDeleteAndLifecycle:
-    """Чтение/мягкое удаление, освобождение ключа, отсутствие эмбеддинга."""
+    """Reading/soft delete, the release of the key, the absence of an embedding."""
 
     def test_get_and_delete_soft_answers(self, service: TermsService) -> None:
         term_id = service.save(
@@ -413,10 +413,10 @@ class TestGetDeleteAndLifecycle:
             "hint": CANON_HINT_NOT_FOUND,
         }
         row = _row(term_id)
-        assert row is not None and row["deleted_at"] is not None  # soft: жива
+        assert row is not None and row["deleted_at"] is not None  # soft: alive
 
     def test_soft_delete_frees_key(self, service: TermsService) -> None:
-        """Частичный UNIQUE: удалённый ключ можно занять заново (§3.3)."""
+        """A partial UNIQUE: the deleted key can be taken again (§3.3)."""
         first = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
         assert service.delete(first["id"]) == {
             "id": first["id"],
@@ -425,7 +425,7 @@ class TestGetDeleteAndLifecycle:
         again = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
         assert again["created"] is True
         assert again["id"] != first["id"]
-        # Удалённого смысла в senses нет (только активные).
+        # The deleted sense is not in senses (only the active ones).
         assert again["senses"] == [
             {"id": again["id"], "context": CONTEXT_STUDENTS}
         ]
@@ -436,11 +436,11 @@ class TestGetDeleteAndLifecycle:
         embedder = RecordingEmbedder()
         service = TermsService(settings, embedder)
         first = service.save(TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS)
-        service.save(TERM, CONTEXT_STUDENTS, "уточнено")  # правка
-        service.save(TERM, CONTEXT_ACCOUNTING, DEFINITION_ACCOUNTING)  # новый
-        service.save(TERM, "МГУ", "отказ")  # мягкий отказ
+        service.save(TERM, CONTEXT_STUDENTS, "уточнено")  # an edit
+        service.save(TERM, CONTEXT_ACCOUNTING, DEFINITION_ACCOUNTING)  # a new one
+        service.save(TERM, "МГУ", "отказ")  # a soft refusal
         service.delete(first["id"])
-        assert embedder.calls == []  # ни одного вызова в момент записи
+        assert embedder.calls == []  # not a single call at write time
 
     def test_changes_wake_areas_loop(self, settings: Settings) -> None:
         service = TermsService(settings, HashEmbedder(DIM))
@@ -449,7 +449,7 @@ class TestGetDeleteAndLifecycle:
         term_id = service.save(
             TERM, CONTEXT_STUDENTS, DEFINITION_STUDENTS
         )["id"]
-        service.save(TERM, CONTEXT_STUDENTS, "уточнено")  # правка по ключу
-        service.save(TERM, "МГУ", "отказ")  # отказ сигнала не даёт
+        service.save(TERM, CONTEXT_STUDENTS, "уточнено")  # an edit by the key
+        service.save(TERM, "МГУ", "отказ")  # a refusal gives no signal
         service.delete(term_id)
-        assert len(signals) == 3  # создание / правка / удаление
+        assert len(signals) == 3  # a creation / an edit / a deletion

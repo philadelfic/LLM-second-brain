@@ -1,9 +1,9 @@
-"""Подсказка «похожее» при `memory_save` (№30, релиз 3.2.0; arch §13.4).
+"""The "similar" hint on `memory_save` (№30, release 3.2.0; arch §13.4).
 
-`similar_by_text` находит лексически близкие заметки по уже существующему
-FTS-индексу и Dice значимых слов — БЕЗ вызова модели (вектор свежей заметки
-ещё не построен). Подсказка не блокирует запись, согласована с дедуп-хинтами
-и не роняет save при сбое поиска.
+`similar_by_text` finds lexically close notes via the already existing
+FTS index and the Dice of significant words — WITHOUT a model call (the vector of a fresh note
+is not built yet). The hint does not block the write, is consistent with dedup hints
+and does not crash save if the search fails.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _notes(settings, embedding=None) -> NoteService:
 
 
 def _wire(settings, embedding=None):
-    """Проводка «search → notes» как в build_services (DI-similar_finder)."""
+    """The "search → notes" wiring as in build_services (DI similar_finder)."""
     search = (
         _searcher(settings) if embedding is None else SearchService(settings, embedding)
     )
@@ -70,10 +70,10 @@ def _similar(search: SearchService, text: str, title: str | None, **overrides):
 
 
 class TestSimilarByText:
-    """Юнит-контракт `SearchService.similar_by_text` (FTS + Dice, без модели)."""
+    """Unit contract of `SearchService.similar_by_text` (FTS + Dice, no model)."""
 
     def test_similar_by_text_finds_lexical_twin(self, settings) -> None:
-        """Лексический близнец в базе находится и отдаётся как {id,title,namespace}."""
+        """A lexical twin in the base is found and returned as {id,title,namespace}."""
         search, notes = _wire(settings)
         first = notes.save(TWIN_TEXT, title=TWIN_TITLE)
         found = _similar(search, PARAPHRASE, TWIN_TITLE)
@@ -84,7 +84,7 @@ class TestSimilarByText:
         assert found[0]["namespace"] == "default"
 
     def test_similar_by_text_respects_threshold(self, settings) -> None:
-        """Слабое пересечение — порог не выдумывает кандидата (пустой список)."""
+        """Weak overlap — the threshold does not invent a candidate (empty list)."""
         search, notes = _wire(settings)
         notes.save("СУБО 2020 отчёт квартальный", title="СУБО отчёт")
         weak = (
@@ -94,7 +94,7 @@ class TestSimilarByText:
         assert _similar(search, weak, "СУБО обзор") == []
 
     def test_similar_by_text_excludes_ids(self, settings) -> None:
-        """Кандидат из exclude_ids не попадает; limit соблюдён."""
+        """A candidate from exclude_ids does not get in; limit is respected."""
         search, notes = _wire(settings)
         excluded = notes.save(TWIN_TEXT, title=TWIN_TITLE)
         kept = notes.save(
@@ -107,13 +107,13 @@ class TestSimilarByText:
         assert found[0]["id"] == kept["id"]
 
     def test_similar_by_text_no_significant_tokens(self, settings) -> None:
-        """Текст из слов короче 3 символов — пустой список, без ошибки."""
+        """Text of words shorter than 3 chars — an empty list, no error."""
         search, _ = _wire(settings)
         assert _similar(search, "а я и", "ой") == []
 
 
 class _NoModelEmbedder:
-    """Шпион-эмбеддер: любой вызов = провал («модель на пути записи запрещена»)."""
+    """Spy embedder: any call = failure ("the model is forbidden on the write path")."""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -131,10 +131,10 @@ class _NoModelEmbedder:
 
 
 class TestSaveSimilarHint:
-    """Подсказка «похожее» на пути успешной записи (arch §13.4)."""
+    """The "similar" hint on the successful write path (arch §13.4)."""
 
     def test_save_returns_similar_list(self, settings) -> None:
-        """save доносит `similar` с id ранней заметки; запись всё равно создана."""
+        """save carries `similar` with the id of an earlier note; the record is still created."""
         _, notes = _wire(settings)
         first = notes.save(TWIN_TEXT, title=TWIN_TITLE)
         second = notes.save(PARAPHRASE, title=TWIN_TITLE)
@@ -145,14 +145,14 @@ class TestSaveSimilarHint:
         assert len(second["similar"]) <= settings.memory_similar_limit
 
     def test_save_similar_absent_when_nothing_similar(self, settings) -> None:
-        """Нет похожих — поля `similar` нет (ответ не растёт)."""
+        """No similar ones — no `similar` field (the answer does not grow)."""
         _, notes = _wire(settings)
         result = notes.save("Квантовый кулер в стойке 192.168.7.7", title="Кулер стойка")
         assert result["stored"] is True
         assert "similar" not in result
 
     def test_save_similar_excludes_foreign_duplicate_id(self, settings) -> None:
-        """Чужой дословный дубль даёт hint, но не дублируется в `similar`."""
+        """Someone else's verbatim duplicate gives a hint, but is not duplicated in `similar`."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _, notes = _wire(settings)
         foreign = notes.save(TWIN_TEXT, title=TWIN_TITLE, namespace="work")
@@ -160,7 +160,7 @@ class TestSaveSimilarHint:
             "СУБО 2020: реестр зарплат и график деплоя", title="СУБО график",
             namespace="work",
         )
-        saved = notes.save(TWIN_TEXT, title=TWIN_TITLE)  # дословный дубль чужого узла
+        saved = notes.save(TWIN_TEXT, title=TWIN_TITLE)  # verbatim duplicate of someone else's node
         assert saved["stored"] is True
         assert "work" in saved["hint"]
         ids = [item["id"] for item in saved["similar"]]
@@ -168,7 +168,7 @@ class TestSaveSimilarHint:
         assert similar["id"] in ids
 
     def test_save_similar_not_on_duplicate_refusal(self, settings) -> None:
-        """Дословный дубль в своём узле — прежний отказ, поля `similar` нет."""
+        """A verbatim duplicate in one's own node — the previous refusal, no `similar` field."""
         NamespaceService(settings).create("work", "Рабочие заметки.")
         _, notes = _wire(settings)
         notes.save(TWIN_TEXT, title=TWIN_TITLE, namespace="work")
@@ -177,19 +177,19 @@ class TestSaveSimilarHint:
         assert "similar" not in dup
 
     def test_save_no_model_on_similar(self, settings) -> None:
-        """Расчёт `similar` не дёргает модель (эмбеддер-шпион молчит)."""
+        """The `similar` computation does not touch the model (the spy embedder is silent)."""
         spy = _NoModelEmbedder()
         _, notes = _wire(settings, embedding=spy)
         notes.save(TWIN_TEXT, title=TWIN_TITLE)
         second = notes.save(PARAPHRASE, title=TWIN_TITLE)
         assert second["stored"] is True
-        assert second["similar"]  # подсказка построена без модели
+        assert second["similar"]  # the hint is built without a model
         assert spy.calls == 0
 
     def test_save_similar_failure_does_not_break_save(
         self, settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Сбой поиска похожих не роняет запись и логирует `save_hint_failed`."""
+        """A similar-search failure does not crash the write and logs `save_hint_failed`."""
 
         def boom(*args, **kwargs):
             raise RuntimeError("поиск похожих упал")
@@ -207,7 +207,7 @@ class TestSaveSimilarHint:
         )
 
     def test_save_similar_disabled(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """MEMORY_SIMILAR_ENABLED=false — поля `similar` нет."""
+        """MEMORY_SIMILAR_ENABLED=false — no `similar` field."""
         settings = _settings(tmp_path, monkeypatch, MEMORY_SIMILAR_ENABLED="false")
         _, notes = _wire(settings)
         notes.save(TWIN_TEXT, title=TWIN_TITLE)

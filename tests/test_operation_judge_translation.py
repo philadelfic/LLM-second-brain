@@ -41,16 +41,20 @@ from fakes import (
 
 from app.config import get_settings
 from app.services.classifier import Classification
-from app.services.judge import JudgeError, JudgeService
+from app.services.judge import JudgeService
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.promotion import (
     PromotionService,
-    StructureJudgeError,
     StructureJudgeService,
     Verdict,
 )
 from app.services.slot_outcome import SlotOutcome
+from app.services.validators import (
+    ValidationContext,
+    validate_judge,
+    validate_structure_judge,
+)
 from app.services.worker import BackgroundWorker, build_judge_job
 from app.storage.db import init_db, session
 
@@ -116,7 +120,6 @@ def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    mode: str,
     decision_fallback: str | None = None,
 ):
     """The test settings: own database, the slot model, a one-failure pause."""
@@ -135,10 +138,8 @@ def _settings(
     monkeypatch.setenv("STRUCTURE_JUDGE_BASE_URL", "http://127.0.0.1:1")
     if decision_fallback is not None:
         monkeypatch.setenv("DECISION_FALLBACK", decision_fallback)
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -147,22 +148,16 @@ def _settings(
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 @pytest.fixture
 def blocked_decision_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode with the decision slot down and the fallback off."""
     return _settings(
-        tmp_path, monkeypatch, mode="operation", decision_fallback="false"
+        tmp_path, monkeypatch, decision_fallback="false"
     )
 
 
@@ -381,25 +376,33 @@ def test_structure_judge_failure_is_visible_in_the_breaker(operation_settings) -
 
 
 def test_dedup_markers_are_parsed_as_before(operation_settings) -> None:
-    """`DUPLICATE`/`NOT DUPLICATE` — the parser of the code is unchanged."""
-    assert JudgeService._verdict("**DUPLICATE**") is True
-    assert JudgeService._verdict("**NOT DUPLICATE**") is False
-    assert JudgeService._verdict("DUPLICATE") is True
-    with pytest.raises(JudgeError) as failure:
-        JudgeService._verdict("maybe")
-    assert failure.value.outcome is SlotOutcome.OFF_CONTRACT
+    """The markers are parsed by the operation validator (P-08); the dedup
+    semantics is unchanged."""
+    ctx = ValidationContext(operation="judge", contract="marker")
+    duplicate = validate_judge("**DUPLICATE**", ctx)
+    assert duplicate.violations == ()
+    assert duplicate.value is True
+    not_duplicate = validate_judge("**NOT DUPLICATE**", ctx)
+    assert not_duplicate.violations == ()
+    assert not_duplicate.value is False
+    assert validate_judge("DUPLICATE", ctx).violations == ()
+    violations = validate_judge("maybe", ctx).violations
+    assert [violation.kind for violation in violations] == ["bad_marker"]
 
 
-def test_structure_markers_are_parsed_as_before(operation_settings) -> None:
-    """`CREATE`/`MERGE <path>`/`REJECT` — the parser of the code is unchanged."""
-    assert StructureJudgeService._parse("CREATE").action == "create"
-    merged = StructureJudgeService._parse("**MERGE** work/subo")
-    assert merged.action == "merge"
-    assert merged.target == "work/subo"
-    assert StructureJudgeService._parse("REJECT").action == "reject"
-    with pytest.raises(StructureJudgeError) as failure:
-        StructureJudgeService._parse("I do not know")
-    assert failure.value.outcome is SlotOutcome.OFF_CONTRACT
+def test_structure_markers_are_parsed_by_the_operation_validator(
+    operation_settings,
+) -> None:
+    """`CREATE`/`MERGE <path>`/`REJECT` — the parsing moved to the validator (P-09/P-21)."""
+    ctx = ValidationContext(operation="structure_judge", contract="marker")
+    assert validate_structure_judge("CREATE", ctx).value == ("create", None)
+    assert validate_structure_judge("**MERGE work/subo**", ctx).value == (
+        "merge",
+        "work/subo",
+    )
+    assert validate_structure_judge("REJECT", ctx).value == ("reject", None)
+    violations = validate_structure_judge("I do not know", ctx).violations
+    assert [violation.kind for violation in violations] == ["bad_marker"]
 
 
 def test_judge_without_marker_is_off_contract_in_its_breaker(
@@ -524,14 +527,6 @@ def _legacy_contour(settings) -> dict:
     return snapshot
 
 
-def test_legacy_judge_contour_snapshot_is_unchanged(legacy_settings) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    assert _legacy_contour(legacy_settings) == LEGACY_JUDGE_CONTOUR
-
-
-def test_legacy_think_is_the_namespace_source(legacy_settings) -> None:
-    """The `legacy` mode: the structural judge thinks by NAMESPACE_JUDGE_THINK."""
-    assert StructureJudgeService(legacy_settings)._think() is True
 
 
 def test_operation_think_ignores_the_legacy_source(
@@ -542,7 +537,6 @@ def test_operation_think_ignores_the_legacy_source(
     The design, B1: the think flag of the operation `structure_judge` is
     `STRUCTURE_JUDGE_THINK`; `NAMESPACE_JUDGE_THINK` is a legacy source.
     """
-    monkeypatch.setenv("SLOT_MODEL", "operation")
     monkeypatch.setenv("NAMESPACE_JUDGE_THINK", "true")
     monkeypatch.delenv("STRUCTURE_JUDGE_THINK", raising=False)
     get_settings.cache_clear()
@@ -554,7 +548,6 @@ def test_operation_think_is_the_operation_source(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The `operation` mode: the think flag is the operation's own env."""
-    monkeypatch.setenv("SLOT_MODEL", "operation")
     monkeypatch.setenv("NAMESPACE_JUDGE_THINK", "true")
     monkeypatch.setenv("STRUCTURE_JUDGE_THINK", "false")
     get_settings.cache_clear()

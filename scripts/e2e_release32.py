@@ -100,6 +100,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -116,7 +117,12 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
 
-RELEASE = "3.8.1"
+# The RELEASE LABEL is the name of the release FOLDER (`release/<RELEASE>/…`:
+# the acceptance report, the artifacts, the headers of the report) — it is NOT
+# the version of the contour. The version of the contour is what `/health.version`
+# reports and what the OCI label of the image says (LSBN-D-24): the two were one
+# constant, so a contour of another version read as a false FAIL of the product.
+RELEASE = "3.10.0"
 
 # Repository root: the script runs from `scripts/`, while the LSBN-F-11
 # scenario needs `app.services.injection_budget` (the budget constants live in
@@ -124,6 +130,10 @@ RELEASE = "3.8.1"
 REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
+
+# Release 3.10.0 (LSBN-S-21): the slot GROUPS are gone — the acceptance reads
+# the queues and the health by the names of the OPERATIONS. There is one form
+# and it is the operation's own.
 
 # ==== harness: canon constants =================================================
 # MCP listing ceiling is 20 (3.1.0 canon); the REST ceiling is 50.
@@ -139,79 +149,36 @@ HEALTH_QUEUES = ("vector", "summary", "judge", "areas", "links", "nodes",
                  "warnings", "terms-normalize")
 # №39: the slots the acceptance walks one by one (arch §13.13).
 SLOTS = ("embedding", "summary", "judge", "decision")
-# The queues of the OPERATIONS (`/health.queues` in the `operation` mode) and
-# the entries of `/health.slots` there — the surface the scenarios read in that
-# mode (the legacy keys stay as the deprecated aggregates, LSBN-S-15).
+# The queues of the OPERATIONS (`/health.queues`) and the entries of
+# `/health.slots` — the surface the scenarios read (release 3.10.0).
 OPERATION_QUEUES = ("summarize", "title", "merge", "embed", "classify")
 OPERATION_SLOTS = ("summarize", "title", "merge", "judge", "embed", "classify",
                    "decision")
-# ==== the mode of the slot layer (release 3.9.0, LSBN-S-17) =====================
-# The acceptance reads the queues and the slot health BY THE NAMES OF THE MODE of
-# the contour (`/health.slot_mode`): the `legacy` mode — the slot groups
-# (`summary`/`vector`/`judge`), the `operation` mode — the OPERATIONS
-# (`summarize`/`embed`/`judge`). The two D-19 scenarios (the age of the oldest
-# task, the recovery after the break) read the queue of the operation: in the
-# `operation` mode the legacy aggregate `summary` is NOT gated by the breaker of
-# the operation, so the deferred work is invisible there — the scenario would
-# read a false red.
-SLOT_MODEL_LEGACY = "legacy"
-SLOT_MODEL_OPERATION = "operation"
-
-# The names of every slot group in both modes:
-#   health  — the key of `/health.slots` (the operation in the `operation` mode);
+# ==== the names of the operations (release 3.10.0, LSBN-S-21) ==================
+# The acceptance reads the queues and the health BY THE NAMES OF THE
+# OPERATIONS: the slot groups are gone, so the form is one and it is the
+# operation's own.
+#
+#   health  — the key of `/health.slots` (the operation);
 #   queue   — the key of `/health.queues` (the operation's own queue);
 #   target  — the name the contour hooks take (`scripts/slot_gate.sh`,
-#             `scripts/slot_fake.sh`) — the operation name in the `operation` mode.
-SLOT_NAMES_BY_MODE: dict[str, dict[str, dict[str, str]]] = {
-    "embedding": {
-        SLOT_MODEL_LEGACY: {"health": "embedding", "queue": "vector",
-                            "target": "embedding"},
-        SLOT_MODEL_OPERATION: {"health": "embed", "queue": "vector", "target": "embed"},
-    },
-    "summary": {
-        SLOT_MODEL_LEGACY: {"health": "summary", "queue": "summary",
-                            "target": "summary"},
-        SLOT_MODEL_OPERATION: {"health": "summarize", "queue": "summarize",
-                               "target": "summarize"},
-    },
-    "judge": {
-        SLOT_MODEL_LEGACY: {"health": "judge", "queue": "judge", "target": "judge"},
-        SLOT_MODEL_OPERATION: {"health": "judge", "queue": "judge", "target": "judge"},
-    },
-    "decision": {
-        SLOT_MODEL_LEGACY: {"health": "decision", "queue": "", "target": "decision"},
-        SLOT_MODEL_OPERATION: {"health": "decision", "queue": "", "target": "decision"},
-    },
+#             `scripts/slot_fake.sh`) — the operation name.
+SLOT_NAMES: dict[str, dict[str, str]] = {
+    "embedding": {"health": "embed", "queue": "embed", "target": "embed"},
+    "summary": {"health": "summarize", "queue": "summarize", "target": "summarize"},
+    "judge": {"health": "judge", "queue": "judge", "target": "judge"},
+    "decision": {"health": "decision", "queue": "", "target": "decision"},
 }
-
-# The mode of the contour (the last read of `/health.slot_mode`).
-MODE = SLOT_MODEL_LEGACY
-
-
-def mode_of(snapshot: dict | None = None) -> str:
-    """The mode of the slot layer of the contour (`/health.slot_mode`).
-
-            Unknown/unreadable — the `legacy` mode (the mode the contour runs in
-            until the flag is flipped on the contour).
-    """
-    global MODE
-    value = (snapshot or {}).get("slot_mode")
-    if value in (SLOT_MODEL_LEGACY, SLOT_MODEL_OPERATION):
-        MODE = value
-    return MODE
 
 
 def slot_names(slot: str, snapshot: dict | None = None) -> dict[str, str]:
-    """The names of a slot group in the current mode.
+    """The names of a slot group in the one form of the contour.
 
             `health` — the key of `/health.slots`; `queue` — the key of
             `/health.queues`; `target` — the name the contour hooks take.
             An unknown slot — itself (the `decision` channel, as before).
     """
-    entry = SLOT_NAMES_BY_MODE.get(slot)
-    if entry is None:
-        return {"health": slot, "queue": slot, "target": slot}
-    return entry[mode_of(snapshot)]
+    return SLOT_NAMES.get(slot, {"health": slot, "queue": slot, "target": slot})
 
 
 # #39 + LSBN-F-12: the decision slot (`/health.slots.decision`) is not a "model slot", but it
@@ -659,6 +626,63 @@ async def wait_until(predicate: Callable[[], Awaitable[tuple[bool, str]]],
     return done, detail
 
 
+# ==== harness: the recovery window (LSBN-D-23) ===============================
+def recovery_timeout_sec(pause_sec: float) -> float:
+    """The recovery window of a broken slot, derived from the pause of the slot.
+
+            The pause of the slot on the contour is the base of the backoff of
+            the breaker (the probe of a broken slot waits `pause`, then
+            `pause + 10`, then doubles: 30 → 40 → 80 → 160 on the test contour),
+            and the recovery was observed on the 302nd second — LONGER than the
+            global guard `E2E_WAIT_SEC` (120 s). A guard shorter than the
+            recovery reads as a false FAIL of the product (the red of the
+            3.9.0 acceptance, defects D-1/D-2 of the same class).
+
+            The window is a GUARD ONLY: the criteria (the slot answers again, the
+            queue is drained, `waiting` is empty) stay the same — only the
+            patience of the waiting changes.
+
+            The formula `min(1800, max(600, 12 * pause))`: twelve pauses cover
+            the backoff with a margin, the lower bound (600 s) keeps a short
+            pause honest, the upper bound (1800 s) keeps the run finite.
+    """
+    return float(min(1800, max(600, 12 * float(pause_sec))))
+
+
+def slot_pause_sec() -> float:
+    """The pause of the slot of the contour (`LSB_SLOT_PAUSE_SEC`, 30 s by default).
+
+            The runner passes the value of the container (`SLOT_PAUSE_SEC`); a
+            missing or unreadable value falls back to the default of the
+            contour — the window only grows, it never shrinks below the bound.
+    """
+    raw = (os.environ.get("LSB_SLOT_PAUSE_SEC") or "").strip()
+    try:
+        return float(raw) if raw else 30.0
+    except ValueError:
+        return 30.0
+
+
+# ==== harness: the expected version of the contour (LSBN-D-24) ================
+def expected_contour_version(explicit: str | None,
+                             image_version: str | None) -> tuple[str | None, str]:
+    """The version `/health.version` is compared with — `(version, source)`.
+
+            The priority: the explicit value (`LSB_EXPECT_VERSION` /
+            `--expect-version`) → the version label of the image
+            (`org.opencontainers.image.version`) → nothing (the check is skipped
+            with a WARN). The release LABEL (`RELEASE`) is NOT a source: it is
+            the name of the release folder, not the version of the contour.
+    """
+    explicit = (explicit or "").strip()
+    if explicit:
+        return explicit, "the explicit value (LSB_EXPECT_VERSION / --expect-version)"
+    image = (image_version or "").strip()
+    if image:
+        return image, "the image label (org.opencontainers.image.version)"
+    return None, "unknown"
+
+
 # ==== harness: /health helpers =================================================
 async def health_snapshot(rest: httpx2.AsyncClient) -> dict:
     try:
@@ -673,8 +697,6 @@ async def refresh_health(rest: httpx2.AsyncClient) -> dict:
     snapshot = await health_snapshot(rest)
     if snapshot.get("status") == "ok":
         HEALTH.update(snapshot)
-        # The mode of the slot layer (LSBN-S-17): the names the scenarios read.
-        mode_of(snapshot)
     return HEALTH
 
 
@@ -1531,9 +1553,52 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
     missing = [field for field in HEALTH_LEGACY if field not in snapshot]
     check("the legacy /health fields are present", not missing,
           f"missing: {missing}" if missing else "all present")
-    check(f"/health.version == {CFG['expect_version']!r}",
-          snapshot.get("version") == CFG["expect_version"],
-          f"got {snapshot.get('version')!r}")
+    # LSBN-D-22: the /health count must match the DB the runner is attached to.
+    # If the runner reads a foreign copy of the DB, the scenarios read someone
+    # else's notes and the reds are false (defect D-1 of the 3.9.0 acceptance).
+    # This check runs INSIDE the runner — it works in every mode, including the
+    # container one, where the host port of /health is not reachable.
+    live = db_live_notes_count()
+    reported = snapshot.get("notes_count")
+    if live is not None and isinstance(reported, int) and live != reported:
+        # A note written between the two reads looks like a mismatch — one more
+        # round separates a race from a foreign DB.
+        snapshot = await refresh_health(rest)
+        reported = snapshot.get("notes_count")
+        live = db_live_notes_count()
+    if live is None:
+        warn("the notes_count cross-check (the DB is not readable)",
+             f"DB {CFG['db']} — the cross-check did not run")
+    elif not isinstance(reported, int):
+        warn("the notes_count cross-check (/health does not report the count)",
+             f"notes_count={reported!r}")
+    else:
+        check("the /health notes_count matches the connected DB",
+              live == reported,
+              f"/health={reported}, live notes in {CFG['db']}={live}")
+    # The OCI labels of the image are read BEFORE the version check: the expected
+    # version of the CONTOUR comes from the label of the image (LSBN-D-24), not
+    # from the release label (the name of the release folder).
+    labels = await image_labels()
+    ENV.update({k: labels.get(k) for k in
+                ("org.opencontainers.image.revision",
+                 "org.opencontainers.image.version")})
+    ENV["revision"] = ENV.get("org.opencontainers.image.revision")
+    ENV["image_version"] = ENV.get("org.opencontainers.image.version")
+    info(f"image revision: {ENV['revision']!r}, image version: {ENV['image_version']!r}")
+    # The explicit value wins, then the label of the image; an unknown
+    # expectation SKIPS the check with a WARN — it must not read as a red.
+    expected, source = expected_contour_version(CFG.get("expect_version"),
+                                                ENV.get("image_version"))
+    actual = snapshot.get("version")
+    if expected is None:
+        warn("the expected version is unknown — the version check is skipped",
+             f"/health.version={actual!r}: neither LSB_EXPECT_VERSION / "
+             f"--expect-version nor the image label is known")
+    else:
+        check(f"/health.version == {expected!r} (the source: {source})",
+              actual == expected,
+              f"expected={expected!r}, got {actual!r}")
     for queue in HEALTH_QUEUES:
         stat = queue_stat(snapshot, queue)
         check(f"/health.queues reports {queue} with waiting/attention",
@@ -1547,38 +1612,28 @@ async def scenario_0_context(c: Client, rest: httpx2.AsyncClient,
                    "last_finish_reason", "last_budget",
                    "last_budget_source", "last_had_thinking"} <= set(stat),
               f"{stat}")
-    # The `operation` mode (LSBN-S-17): the surface of the OPERATIONS is the
-    # primary one there — the legacy keys stay as the deprecated aggregates
-    # (LSBN-S-15), and the scenarios read the operations.
-    if mode_of(snapshot) == SLOT_MODEL_OPERATION:
-        for queue in OPERATION_QUEUES:
-            stat = queue_stat(snapshot, queue)
-            check(f"/health.queues reports the operation queue {queue} "
-                  "with waiting/attention",
-                  stat is not None and "waiting" in stat and "attention" in stat,
-                  f"{stat}")
-        for operation in OPERATION_SLOTS:
-            stat = slot_stat(snapshot, operation)
-            check(f"/health.slots reports the operation {operation} "
-                  "(ok/last_outcome/paused_until/attention/diagnostics)",
-                  stat is not None
-                  and {"ok", "last_outcome", "paused_until", "attention",
-                       "last_finish_reason", "last_budget",
-                       "last_budget_source", "last_had_thinking"} <= set(stat),
-                  f"{stat}")
+    # The surface of the OPERATIONS is the primary one (release 3.10.0: the
+    # groups are gone) — the scenarios read the operations.
+    for queue in OPERATION_QUEUES:
+        stat = queue_stat(snapshot, queue)
+        check(f"/health.queues reports the operation queue {queue} "
+              "with waiting/attention",
+              stat is not None and "waiting" in stat and "attention" in stat,
+              f"{stat}")
+    for operation in OPERATION_SLOTS:
+        stat = slot_stat(snapshot, operation)
+        check(f"/health.slots reports the operation {operation} "
+              "(ok/last_outcome/paused_until/attention/diagnostics)",
+              stat is not None
+              and {"ok", "last_outcome", "paused_until", "attention",
+                   "last_finish_reason", "last_budget",
+                   "last_budget_source", "last_had_thinking"} <= set(stat),
+              f"{stat}")
     info(f"model slots at the start: embedding_ok={snapshot.get('embedding_ok')}, "
          f"summarizer_ok={snapshot.get('summarizer_ok')}, "
          f"judge_ok={snapshot.get('judge_ok')}")
     ENV["db_size"] = db_size_text()
     info(f"DB: {ENV['db_size']}")
-
-    labels = await image_labels()
-    ENV.update({k: labels.get(k) for k in
-                ("org.opencontainers.image.revision",
-                 "org.opencontainers.image.version")})
-    ENV["revision"] = ENV.get("org.opencontainers.image.revision")
-    ENV["image_version"] = ENV.get("org.opencontainers.image.version")
-    info(f"image revision: {ENV['revision']!r}, image version: {ENV['image_version']!r}")
 
     await save_probe_note(c, RUN["note_observability"])
     info("probe note of the observability scenario is created")
@@ -1627,20 +1682,17 @@ async def _outage_for_slot(c: Client, rest: httpx2.AsyncClient, slot: str) -> No
     vectorised and refuses to run at all while the embedding slot is paused.
 
     The names (the queue of the slot, the key of `/health.slots`, the target of
-    the contour hooks) are the names of the MODE of the contour — the slot
-    groups in the `legacy` mode, the operations in the `operation` mode
-    (LSBN-S-17).
+    the contour hooks) are the names of the OPERATIONS (release 3.10.0: the
+    slot groups are gone).
     """
     before = await health_snapshot(rest)
     names = slot_names(slot, before)
     queue = names["queue"]
     needs_vector = slot in VECTOR_DEPENDENT_SLOTS
-    # The name of the MODE (the operation in the `operation` mode) — it is the
-    # key of `/health.slots`, the marker in the journal and the target of the
-    # contour hooks from here on.
+    # The name of the OPERATION — it is the key of `/health.slots`, the marker
+    # in the journal and the target of the contour hooks from here on.
     slot = names["health"]
-    # The target of the contour hooks: the operation name in the `operation`
-    # mode, the slot-group name in the `legacy` mode.
+    # The target of the contour hooks: the operation name.
     target = names["target"]
     embed_name = slot_names("embedding", before)["health"]
     stat_before = queue_stat(before, queue) or {}
@@ -1987,9 +2039,9 @@ async def scenario_3_auth_branch(c: Client, rest: httpx2.AsyncClient) -> None:
         return
 
     slot = CFG["auth_slot"]
-    # The names of the MODE of the contour (the operation in the `operation`
-    # mode) — the queue of the operation, the key of `/health.slots`, the
-    # marker in the journal and the target of the contour hooks (LSBN-S-17).
+    # The names of the OPERATION — the queue of the operation, the key of
+    # `/health.slots`, the marker in the journal and the target of the contour
+    # hooks (release 3.10.0).
     names = slot_names(slot, await health_snapshot(rest))
     queue = names["queue"]
     slot = names["health"]
@@ -2068,24 +2120,51 @@ async def scenario_3_auth_branch(c: Client, rest: httpx2.AsyncClient) -> None:
                 warn("[auth] the fake provider could NOT be fixed by hand",
                      f"rc={undo.returncode}")
 
+    # The recovery window of the branch (LSBN-D-23): the pause of the slot is the
+    # base of the backoff of the breaker (30 → 40 → 80 → 160 on the test contour),
+    # and the recovery was observed on the 302nd second — the global guard
+    # `E2E_WAIT_SEC` (120 s) is shorter than the recovery and read as a false FAIL.
+    # The window is derived from the pause of the contour (`LSB_SLOT_PAUSE_SEC`).
+    recovery = recovery_timeout_sec(slot_pause_sec())
+    info(f"[auth] the recovery window after the fix: {recovery:.0f}s "
+         f"(the pause of the slot is {slot_pause_sec():.0f}s)")
+
     # The fix (LSB_SLOT_AUTH_FIX_CMD = `scripts/slot_fake.sh on ok ...`) RECREATES
     # the container: the breaker lives in process memory (`app/services/slot_breaker.py`),
     # it is lost at recreation, and the `slot_resumed` marker is written only when
     # the pause is lifted in the SAME process (`app/services/worker.py`) — after
     # a recreation it will never appear (the false FAIL of the live run of 2026-10-12).
-    # We check the observable fact "access is back": the slot answers again (`ok`, the breaker
-    # lifted) and the deferred work leaves the queue.
+    # `slot_resumed` is therefore NOT a criterion of this branch (LSBN-D-23): the
+    # marker cannot appear after the recreation, and it carries no `outcome` field
+    # either (`log_slot_event` reads one). We check the observable fact "access is
+    # back": the slot answers again (`ok`, the breaker lifted) and the deferred work
+    # leaves the queue.
     ok, detail = await wait_until(
         slot_ok(rest, slot),
-        f"[auth] after the fix the {slot} slot answers again (ok, the break is gone)")
+        f"[auth] after the fix the {slot} slot answers again (ok, the break is gone)",
+        timeout=recovery)
     check(f"[auth] after the fix the {slot} slot is ok again — the access is restored",
           ok, detail)
     ok, detail = await wait_until(queue_drained(rest, queue),
-                                  f"[auth] the queue {queue} drains after the fix")
+                                  f"[auth] the queue {queue} drains after the fix",
+                                  timeout=recovery)
     check("[auth] the deferred work is done after the access is restored", ok, detail)
-    stat = queue_stat(await health_snapshot(rest), queue) or {}
-    check(f"[auth] after the fix nothing is left in `waiting` ({queue})",
-          (stat.get("waiting") or 0) == 0, f"{stat}")
+    # The `waiting` check waits too: the work leaves `waiting` only when the
+    # queue is really worked off — the state used to be read at once (LSBN-D-23)
+    # and the work that was still waiting read as a red.
+
+    async def waiting_empty() -> tuple[bool, str]:
+        stat = queue_stat(await health_snapshot(rest), queue) or {}
+        waiting = stat.get("waiting") or 0
+        return waiting == 0, (f"queue {queue}: waiting={waiting}, "
+                              f"pending={stat.get('pending')}, "
+                              f"attention={stat.get('attention')}")
+
+    ok, detail = await wait_until(
+        waiting_empty,
+        f"[auth] after the fix nothing is left in `waiting` ({queue})",
+        timeout=recovery)
+    check(f"[auth] after the fix nothing is left in `waiting` ({queue})", ok, detail)
 
 
 # ==== scenarios: 4. attention pair (repeated off_contract) =====================
@@ -2383,8 +2462,8 @@ async def future_block_todo() -> None:
            "LSB_SLOT_AUTH_FIX_CMD='scripts/slot_fake.sh on ok'; "
            "LSB_JUDGE_OFFCONTRACT_CMD='scripts/slot_fake.sh on offcontract judge', "
            "LSB_JUDGE_OFFCONTRACT_FIX_CMD='scripts/slot_fake.sh off'; "
-           "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summary "
-           "judge', LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok summary judge'; "
+           "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summarize "
+           "judge', LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok summarize judge'; "
            "LSB_DECISION_ON_CMD='scripts/slot_fake.sh on decision-ok', "
            "LSB_DECISION_UNSUPPORTED_CMD='scripts/slot_fake.sh on "
            "decision-unsupported', LSB_DECISION_OFF_CMD='scripts/slot_fake.sh on "
@@ -2429,6 +2508,40 @@ def db_count(sql: str, params: tuple = ()) -> int | None:
     return int(rows[0]["c"]) if rows else None
 
 
+def db_live_notes_count() -> int | None:
+    """Live notes in the DB the runner is attached to (deleted_at IS NULL).
+
+    The runner container runs as a non-root user, and the contour DB is a
+    root-owned WAL database: sqlite refuses to open it read-only (it wants to
+    create the -shm file next to it). Then the count is taken from a copy in a
+    temp dir — the -wal is copied along, so the number is the current one.
+    """
+    rows, _err = db_try("SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL")
+    if rows:
+        return int(rows[0]["c"])
+    path = Path(CFG["db"])
+    if not path.exists():
+        return None
+    tmp_dir = tempfile.mkdtemp(prefix="lsb-accept-db-")
+    try:
+        copy = Path(tmp_dir) / path.name
+        shutil.copyfile(path, copy)
+        wal = Path(f"{path}-wal")
+        if wal.exists():
+            shutil.copyfile(wal, Path(f"{copy}-wal"))
+        conn = sqlite3.connect(str(copy))
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL").fetchone()
+            return int(row[0]) if row else None
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — an unreadable DB is a fact, not a crash
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def queue_numbers(snapshot: dict, queue: str) -> dict[str, Any]:
     """The per-queue numbers the acceptance report records (FR-5.2)."""
     stat = queue_stat(snapshot, queue) or {}
@@ -2471,16 +2584,16 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
              "(a fake slot answering done_reason=length on an empty content, then a "
              "restart with a raised budget and a working slot)")
         manual("scenario 8 (lsbdef-0008 FR-2.3/FR-5.1/FR-5.2)",
-               "point LSB_BUDGET_BREAK_CMD at a contour restart with SUMMARY_MODEL_TYPE="
-               "reasoning, a small SUMMARY_NUM_PREDICT and a fake slot returning an "
+               "point LSB_BUDGET_BREAK_CMD at a contour restart with SUMMARIZE_MODEL_TYPE="
+               "reasoning, a small SUMMARIZE_NUM_PREDICT and a fake slot returning an "
                "empty content with done_reason=length, and LSB_BUDGET_FIX_CMD at a "
-               "restart with SUMMARY_NUM_PREDICT=0 / SUMMARY_CONTEXT_TOKENS set and a "
+               "restart with SUMMARIZE_NUM_PREDICT=0 / SUMMARIZE_CONTEXT_TOKENS set and a "
                "working slot: the notes waiting for a summary must get it and the "
                "judge queue must drain by itself. scripts/slot_fake.sh: "
-               "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summary "
-               "judge' (SLOT_FAKE_SUMMARY_MODEL_TYPE / SLOT_FAKE_SUMMARY_NUM_PREDICT "
+               "LSB_BUDGET_BREAK_CMD='scripts/slot_fake.sh on empty-length summarize "
+               "judge' (SLOT_FAKE_MODEL_TYPE / SLOT_FAKE_NUM_PREDICT "
                "tune the tight budget), LSB_BUDGET_FIX_CMD='scripts/slot_fake.sh on ok "
-               "summary judge' (the raised budget is the stock env: the re-creation "
+               "summarize judge' (the raised budget is the stock env: the re-creation "
                "drops the tight knobs and changes the slot fingerprint, which "
                "releases the frozen pair)")
         return
@@ -2507,8 +2620,7 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
                  f"ids={probe_ids}, first vector ready={vector_ready} — the judge "
                  f"may get no pair")
 
-        # The queue of the summary work in the MODE of the contour (the operation's
-        # own queue in the `operation` mode — LSBN-S-17).
+        # The queue of the summary work — the queue of the `summarize` operation.
         summary_queue = slot_names("summary", await health_snapshot(rest))["queue"]
         ok, detail = await wait_until(queue_has_work(rest, summary_queue),
                                       "[budget] notes without a summary pile up "
@@ -2597,7 +2709,8 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
 
         path = write_acceptance_block("lsbdef0008-02", _acceptance_lines(before, after,
                                                                           refusals,
-                                                                          len(released)))
+                                                                          len(released),
+                                                                          summary_queue))
         info(f"[budget] the acceptance numbers are written to {path}")
     finally:
         if not fixed:
@@ -2612,8 +2725,12 @@ async def scenario_8_budget_raise_release(c: Client, rest: httpx2.AsyncClient) -
 
 
 def _acceptance_lines(before: dict, after: dict, refusals: int,
-                      releases: int) -> list[str]:
-    """Markdown block of the lsbdef-0008 acceptance: the numbers before/after."""
+                      releases: int, summary_queue: str) -> list[str]:
+    """Markdown block of the lsbdef-0008 acceptance: the numbers before/after.
+
+    `summary_queue` — the queue of the summary work (`summarize` — the queue of
+    the operation): the numbers of the block are the numbers of that queue.
+    """
     def stamp(numbers: dict) -> str:
         return " / ".join(
             f"{numbers.get(key) if numbers.get(key) is not None else '?'}"
@@ -2633,8 +2750,8 @@ def _acceptance_lines(before: dict, after: dict, refusals: int,
         "|---|---|---|",
         f"| Заметки прогона без выжимки (`summary_status='pending'`) | "
         f"{before['own_pending_summaries']} | {after['own_pending_summaries']} |",
-        f"| Очередь `summary`: `pending/waiting/attention` | "
-        f"{stamp(before['queues']['summary'])} | {stamp(after['queues']['summary'])} |",
+        f"| Очередь `{summary_queue}`: `pending/waiting/attention` | "
+        f"{stamp(before['queues'][summary_queue])} | {stamp(after['queues'][summary_queue])} |",
         f"| Очередь `judge`: `pending/waiting/attention` | "
         f"{stamp(before['queues']['judge'])} | {stamp(after['queues']['judge'])} |",
         f"| Внимание по слотам (`/health.slots`) | {slots(before['slots_attention'])} | "
@@ -2643,8 +2760,8 @@ def _acceptance_lines(before: dict, after: dict, refusals: int,
         f"| `job_attention_released` с `reason=\"startup\"` | — | {releases} |",
         "",
         "Причина переключения видна без отладочного прогона (FR-5.2): смена "
-        "отпечатка конфигурации слота (`SUMMARY_MODEL_TYPE`/`SUMMARY_NUM_PREDICT`/"
-        "`SUMMARY_CONTEXT_TOKENS`/`SLOT_MAX_OUTPUT_TOKENS`/`SLOT_PROMPT_RESERVE_TOKENS`/"
+        "отпечатка конфигурации слота (`SUMMARIZE_MODEL_TYPE`/`SUMMARIZE_NUM_PREDICT`/"
+        "`SUMMARIZE_CONTEXT_TOKENS`/`SLOT_MAX_OUTPUT_TOKENS`/`SLOT_PROMPT_RESERVE_TOKENS`/"
         "`DECISION_*`) на старте снимает `attention_at` у всех заданий — заметки "
         "получают выжимки и очередь судьи разгружается без ручных действий.",
     ]
@@ -4143,8 +4260,12 @@ async def main() -> int:
                         default=os.environ.get("LSB_DECISION_RESTORE_CMD", ""),
                         help="shell command restoring the baseline slot config "
                              "(scenario 9 teardown)")
-    parser.add_argument("--expect-version", default=os.environ.get("LSB_EXPECT_VERSION", RELEASE),
-                        help="release tag /health.version is compared with")
+    parser.add_argument("--expect-version",
+                        default=os.environ.get("LSB_EXPECT_VERSION", ""),
+                        help="the version /health.version is compared with (empty — "
+                             "the version label of the image is used; the release "
+                             "label is the name of the release folder, not the "
+                             "version of the contour, LSBN-D-24)")
     parser.add_argument("--run-regression", action="store_true",
                         default=os.environ.get("LSB_RUN_REGRESSION", "") == "1",
                         help="run the unit regression and the existing E2E scripts (long)")

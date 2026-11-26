@@ -1,18 +1,18 @@
-"""Заглушка-провайдер контура: контракт decision-слота (приёмка 3.2.0, сценарий 9).
+"""The contour stub provider: the contract of the decision slot (acceptance 3.2.0, scenario 9).
 
-Зачем этот тест. Ветви сценария 9 приёмки (`scripts/slot_fake.sh on decision-*`)
-наводят слот `decision` на `scripts/fake_slot.py`. Заглушка знала только СПИСОК
-вопросов с полем `name` (форма пилота LSBN-T-13), а релиз шлёт `questions`
-ОБЪЕКТОМ «имя → вопрос» (`type`/`instructions`/`criteria`) — как ollama ≥ 0.35.1
-(`llm_client._systemone_payload`). Заглушка отвечала 422, а `check_decision()`
-читает 422 как «модель не умеет decision» → слот гасится
-(`/health.decision` = `enabled=true, ok=false, answers=0`), и ни одного решения
-не спрашивается — весь блок decision в приёмке краснеет на живом, работающем
-продукте (прогон 12.10.2026).
+Why this test. The branches of acceptance scenario 9 (`scripts/slot_fake.sh on decision-*`)
+point the `decision` slot at `scripts/fake_slot.py`. The stub knew only a LIST
+of questions with the `name` field (the pilot form of LSBN-T-13), while the release sends `questions`
+as an OBJECT "name → question" (`type`/`instructions`/`criteria`) — as ollama ≥ 0.35.1
+(`llm_client._systemone_payload`). The stub answered 422, and `check_decision()`
+reads 422 as "the model cannot do decision" → the slot is switched off
+(`/health.decision` = `enabled=true, ok=false, answers=0`), and not a single decision
+is asked — the whole decision block in the acceptance goes red on a live, working
+product (a run of 12.10.2026).
 
-Тест поднимает НАСТОЯЩУЮ заглушку в потоке и прогоняет через неё реальный клиент
-слота: стартовую проверку, решение судьи и две причины переключения. Это ровно
-та связка «обвязка ↔ контракт», которой в юнитах не было.
+The test starts a REAL stub in a thread and runs the real client of the slot through it:
+the startup check, the judge's decision and two switch reasons. This is exactly
+the "harness ↔ contract" coupling that the unit tests did not have.
 """
 
 from __future__ import annotations
@@ -41,14 +41,14 @@ MODE_OK = "decision-ok"
 MODE_LOW = "decision-low-confidence"
 MODE_UNSUPPORTED = "decision-unsupported"
 
-# Порог и зона контура (docker-compose.test.yml — дефолты релиза).
+# The threshold and the zone of the contour (docker-compose.test.yml — the release defaults).
 THRESHOLD = "0.5"
 ZONE = "0.05"
 
 
 @contextlib.contextmanager
 def running_fake(mode: str, *, delay: float = 0.0) -> Iterator[str]:
-    """Поднять настоящую заглушку контура в потоке; yield — её базовый URL."""
+    """Start a real contour stub in a thread; yield — its base URL."""
     server = FakeSlotServer(("127.0.0.1", 0), mode, DEFAULT_MODELS, False, delay=delay)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -61,7 +61,7 @@ def running_fake(mode: str, *, delay: float = 0.0) -> Iterator[str]:
 
 
 def decision_slot(monkeypatch: pytest.MonkeyPatch, url: str) -> tuple[object, LLMClient]:
-    """Настройки и клиент слота decision, наведённые на заглушку."""
+    """The settings and the client of the decision slot pointed at the stub."""
     monkeypatch.setenv("DECISION_ENABLED", "true")
     monkeypatch.setenv("DECISION_BASE_URL", url)
     monkeypatch.setenv("DECISION_MODEL", "fake-decision")
@@ -85,7 +85,7 @@ def decision_slot(monkeypatch: pytest.MonkeyPatch, url: str) -> tuple[object, LL
 def test_startup_check_reads_the_contour_fake_honestly(
     monkeypatch: pytest.MonkeyPatch, mode: str, expected: str
 ) -> None:
-    """`check_decision()` против заглушки: ok / unsupported / auth — по делу."""
+    """`check_decision()` against the stub: ok / unsupported / auth — to the point."""
     with running_fake(mode) as url:
         _settings, client = decision_slot(monkeypatch, url)
         try:
@@ -95,7 +95,7 @@ def test_startup_check_reads_the_contour_fake_honestly(
 
 
 def test_fake_accepts_both_question_shapes() -> None:
-    """Контракт сервера — объект вопросов; форма пилота (список) тоже принята."""
+    """The server contract is an object of questions; the pilot form (a list) is accepted too."""
     object_form = {
         "model": "fake-decision",
         "state": "probe",
@@ -124,18 +124,18 @@ def test_fake_accepts_both_question_shapes() -> None:
             answer = httpx.post(f"{url}/v1/systemone", json=payload, timeout=5.0)
             assert answer.status_code == 200, payload
             assert answer.json()["answers"], payload
-        # Метки `choice` — ключи `criteria` (контракт сервера), а не поле `labels`.
+        # The `choice` labels — the `criteria` keys (the server contract), not the `labels` field.
         labels = httpx.post(f"{url}/v1/systemone", json=choice_form, timeout=5.0)
         assert labels.json()["answers"]["note_section"]["choice"] == "work"
 
 
 def test_chat_delay_keeps_the_queues_observable() -> None:
-    """Быстрый профиль: чат отвечает с задержкой, решение — без неё.
+    """A fast profile: the chat answers with a delay, the decision — without it.
 
-    Мгновенные ответы делают проверки «работа видна в очереди, пока слот стоит»
-    слепыми (прогон приёмки №9, шесть красных в сценариях 2/4/8), поэтому у
-    заглушки есть `--delay`. Решение-слот задержки не получает: его проверки в
-    скорости не нуждаются, а лишние секунды в очереди судьи ломали бы их окна.
+    Instant answers make the checks "the work is visible in the queue while the slot is idle"
+    blind (an acceptance run #9, six red ones in the scenarios 2/4/8), therefore the
+    stub has a `--delay`. The decision slot gets no delay: its checks do not need
+    speed, and the extra seconds in the judge's queue would break their windows.
     """
     with running_fake(MODE_OK, delay=0.3) as url:
         started = time.monotonic()
@@ -160,7 +160,7 @@ def test_chat_delay_keeps_the_queues_observable() -> None:
 
 
 def test_judge_decides_through_the_fake_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Судья получает решение от заглушки: вероятность, метка, счётчик решений."""
+    """The judge gets a decision from the stub: the probability, the label, the decision counter."""
     with running_fake(MODE_OK) as url:
         settings, client = decision_slot(monkeypatch, url)
         try:
@@ -176,7 +176,7 @@ def test_judge_decides_through_the_fake_slot(monkeypatch: pytest.MonkeyPatch) ->
             )
             answer = result.answers["is_text_duplicate"]
             assert answer.probability == pytest.approx(0.1)
-            assert answer.label == "false"  # уверенное «нет» — слияния нет
+            assert answer.label == "false"  # a confident "no" — there is no merge
             snapshot = service.snapshot()
             assert snapshot["answers"] == 1
             assert snapshot["fallbacks"] == 0
@@ -192,11 +192,11 @@ def test_judge_decides_through_the_fake_slot(monkeypatch: pytest.MonkeyPatch) ->
 def test_low_confidence_and_unsupported_slot_are_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Вероятность в зоне → `low_confidence`; заглушка «не умеет decision» → `unsupported`.
+    """A probability in the zone → `low_confidence`; the stub "cannot do decision" → `unsupported`.
 
-    Заглушка в режиме `decision-unsupported` честно отвечает «не умеет
-    decision» — это КОНТРАКТНЫЙ исход проверки; причину переключения он и задаёт:
-    `unsupported` («модель не умеет»), а не `unavailable` (f12-04).
+    The stub in the `decision-unsupported` mode honestly answers "cannot do
+    decision" — this is the CONTRACTUAL outcome of the check; it also sets the switch reason:
+    `unsupported` ("the model cannot"), and not `unavailable` (f12-04).
     """
     with running_fake(MODE_LOW) as url:
         settings, client = decision_slot(monkeypatch, url)

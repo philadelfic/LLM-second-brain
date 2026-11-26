@@ -86,8 +86,9 @@ def test_request_has_model_and_url(monkeypatch) -> None:
     service.embed("текст")
     request = recorder.requests[0]
     assert request.url.path == "/api/embed"
-    assert str(request.url).startswith(settings.embedding_base_url)
-    assert '"model":"' + settings.embedding_model + '"' in request.read().decode()
+    # LSBN-S-21: the address and the model of the embed operation (env EMBED_*).
+    assert str(request.url).startswith(settings.embed_base_url)
+    assert '"model":"' + settings.embed_model + '"' in request.read().decode()
 
 
 # --- malformed answers --------------------------------------------------------

@@ -1,10 +1,10 @@
-"""Хинт о свежем релизе в ответах MCP-инструментов (№45, 3.2.0; arch §7.1).
+"""Hint about a fresh release in MCP tool answers (№45, 3.2.0; arch §7.1).
 
-Юнит без MCP-клиента: middleware `UpdateHintMiddleware` дописывает в ответ
-инструмента поле верхнего уровня `update_hint` (обезличенный текст, EN), если
-`UpdateChecker.hint()` вернул текст. В критическом пути ручки — только чтение
-кеша (никаких файловых/сетевых обращений). По умолчанию проверка выключена:
-выдача ручки не меняется ни на байт.
+Unit without an MCP client: the `UpdateHintMiddleware` middleware appends to the tool
+answer a top-level field `update_hint` (an impersonal text, EN) if
+`UpdateChecker.hint()` returned text. In the handler's critical path — only a cache
+read (no file/network access). By default the check is disabled:
+the handler output does not change by a byte.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def _settings(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> Settings:
 
 
 class _Ctx:
-    """Минимальный контекст MCP-запроса: middleware читает только метод."""
+    """Minimal MCP request context: the middleware reads only the method."""
 
     method = "tools/call"
 
@@ -58,7 +58,7 @@ async def _call(mw: UpdateHintMiddleware, result: CallToolResult) -> CallToolRes
 
 
 def _enabled_checker(monkeypatch: pytest.MonkeyPatch, *, version: str = "9.9.9") -> UpdateChecker:
-    """Чекер с заполненным кешем: источник подменён фетчером (без файла/сети)."""
+    """Checker with a filled cache: the source is replaced by a fetcher (no file/network)."""
     settings = _settings(
         monkeypatch,
         UPDATE_CHECK_ENABLED="true",
@@ -75,20 +75,20 @@ def _enabled_checker(monkeypatch: pytest.MonkeyPatch, *, version: str = "9.9.9")
 async def test_tool_response_carries_update_hint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """При готовом хинте ответ инструмента несёт поле update_hint."""
+    """With a ready hint the tool answer carries the update_hint field."""
     checker = _enabled_checker(monkeypatch)
     out = await _call(UpdateHintMiddleware(checker), _result())
     hint = out.structured_content["update_hint"]
     assert "v9.9.9" in hint
     assert "shiny new release" in hint
-    assert "operator" not in hint.lower()  # обезличенность
+    assert "operator" not in hint.lower()  # impersonality
 
 
 @pytest.mark.asyncio
 async def test_update_hint_does_not_replace_hint_or_fail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """update_hint — отдельное поле; hint/fail не подменяются."""
+    """update_hint is a separate field; hint/fail are not replaced."""
     checker = _enabled_checker(monkeypatch)
     payload = {"hint": "set a title", "fail": "soft", "items": []}
     out = await _call(UpdateHintMiddleware(checker), _result(dict(payload)))
@@ -99,7 +99,7 @@ async def test_update_hint_does_not_replace_hint_or_fail(
 
 @pytest.mark.asyncio
 async def test_call_path_reads_cache_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Путь ручки не читает источник: фетчер зовётся только фоном (один раз)."""
+    """The handler path does not read the source: the fetcher is called only in the background (once)."""
     calls: list[int] = []
 
     def fetcher() -> dict | None:
@@ -112,18 +112,18 @@ async def test_call_path_reads_cache_only(monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch, UPDATE_CHECK_ENABLED="true", UPDATE_SOURCE_FILE="/tmp/x.json"
     )
     checker = UpdateChecker(settings, fetcher=fetcher)
-    checker.refresh()  # фоновая петля в проде; здесь — подготовка кеша
+    checker.refresh()  # background loop in prod; here — cache preparation
     out = await _call(UpdateHintMiddleware(checker), _result())
     assert out.structured_content["update_hint"]
-    assert len(calls) == 1  # вызов ручки источник не читал
+    assert len(calls) == 1  # the handler call did not read the source
 
 
 @pytest.mark.asyncio
 async def test_default_disabled_output_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Дефолт (проверка выключена) — выдача ручки не меняется ни на байт."""
-    settings = _settings(monkeypatch)  # UPDATE_CHECK_ENABLED по умолчанию false
+    """Default (check disabled) — the handler output does not change by a byte."""
+    settings = _settings(monkeypatch)  # UPDATE_CHECK_ENABLED defaults to false
     checker = UpdateChecker(
         settings,
         fetcher=lambda: (_ for _ in ()).throw(AssertionError("источник не читаем")),

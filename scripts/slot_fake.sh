@@ -17,13 +17,9 @@
 #
 # The target of `on` is an OPERATION name of the registry (`summarize`, `title`,
 # `merge`, `split`, `classify`, `describe`, `judge`, `structure_judge`, `embed`,
-# `decision`). The legacy slot-group names (`embedding`, `summary`, `judge`,
-# `decision`) are accepted too — the `legacy` mode lives until the acceptance —
-# with a hint about the operation name. The env of the branch follows the mode
-# of the contour (`SLOT_MODEL`): the `operation` mode reads the env of the
-# operation (`<OP>_BASE_URL`), the `legacy` mode reads the env of the slot group
-# (`<SLOT>_BASE_URL`) — the hook sets both in the `legacy` mode (the whole group
-# goes to the fake, as before).
+# `decision`). The env of the branch is the env of THAT operation
+# (`<OP>_BASE_URL`): release 3.10.0 — the slot groups are gone, so the hook
+# points the operation at the fake and leaves the neighbours where they are.
 #
 # Modes (the first one per branch is the break step, `ok` is the fix step):
 #   auth                     scenario 3  — 401 on every request: the slot pauses
@@ -77,7 +73,7 @@
 #   SLOT_FAKE_MAX_ATTEMPTS   SLOT_MAX_ATTEMPTS (default: 3: the bounded retries of
 #                            the off-contract branch must reach attention inside
 #                            the acceptance window)
-#   SLOT_FAKE_SUMMARY_MODEL_TYPE / SLOT_FAKE_SUMMARY_NUM_PREDICT
+#   SLOT_FAKE_MODEL_TYPE / SLOT_FAKE_NUM_PREDICT
 #                            the tight budget of the empty-length branch
 #                            (default: reasoning / 128)
 #   SLOT_FAKE_DECISION_MODEL / _THRESHOLD / _ZONE
@@ -107,7 +103,7 @@ FAKE_URL="http://${FAKE_HOST}:${FAKE_PORT}"
 # причину (`unsupported`), и задание под `DECISION_FALLBACK=false` не ждёт.
 DEAD_URL="${SLOT_FAKE_DEAD_URL:-http://127.0.0.1:9}"
 MODELS="${SLOT_FAKE_MODELS:-hf.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF:Q6_K,ornith:35b,fake-decision}"
-# `ornith:35b` — имя модели, которое просит контур 3.2.0 (SUMMARY_MODEL/JUDGE_MODEL
+# `ornith:35b` — имя модели, которое просит контур 3.2.0 (SUMMARIZE_MODEL/JUDGE_MODEL
 # в docker-compose.test.yml). Без него стартовая проверка и ПРОБНЫЙ СТУК дают
 # `model_missing`, и слот не выходит из разрыва никогда — живая проба 12.10.2026:
 # `provider_check_result slot=summary outcome=model_missing model=ornith:35b`
@@ -118,8 +114,8 @@ MODELS="${SLOT_FAKE_MODELS:-hf.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF:Q6_K,ornith:
 # минуты на каждой ветви.
 PAUSE_SEC="${SLOT_FAKE_PAUSE_SEC:-30}"
 MAX_ATTEMPTS="${SLOT_FAKE_MAX_ATTEMPTS:-3}"
-TIGHT_MODEL_TYPE="${SLOT_FAKE_SUMMARY_MODEL_TYPE:-reasoning}"
-TIGHT_NUM_PREDICT="${SLOT_FAKE_SUMMARY_NUM_PREDICT:-128}"
+TIGHT_MODEL_TYPE="${SLOT_FAKE_MODEL_TYPE:-reasoning}"
+TIGHT_NUM_PREDICT="${SLOT_FAKE_NUM_PREDICT:-128}"
 DECISION_MODEL="${SLOT_FAKE_DECISION_MODEL:-fake-decision}"
 DECISION_THRESHOLD="${SLOT_FAKE_DECISION_THRESHOLD:-0.5}"
 DECISION_ZONE="${SLOT_FAKE_DECISION_ZONE:-0.05}"
@@ -188,82 +184,14 @@ is_decision_mode() {
     return 1
 }
 
-slot_prefix() {
-    case "$1" in
-        embedding) printf 'EMBEDDING' ;;
-        summary)   printf 'SUMMARY' ;;
-        judge)     printf 'JUDGE' ;;
-        decision)  printf 'DECISION' ;;
-        *)         return 1 ;;
-    esac
-}
-
-# The env prefix of an OPERATION (the `operation` mode reads `<OP>_BASE_URL`).
-# Empty - the name is not an operation (it is a legacy slot-group name).
+# The env prefix of an OPERATION (the env of the branch is `<OP>_BASE_URL`).
+# Empty - the name is not an operation.
 operation_prefix() {
     case "$1" in
         summarize|title|merge|split|classify|describe|judge|structure_judge|embed|decision)
             printf '%s' "${1^^}" ;;
         *)         return 1 ;;
     esac
-}
-
-# The env prefix of the slot group of a target (the `legacy` mode reads
-# `<SLOT>_BASE_URL`).
-group_prefix() {
-    case "$1" in
-        summarize|summary|title|merge|split|classify|describe) printf 'SUMMARY' ;;
-        judge|structure_judge)                      printf 'JUDGE' ;;
-        embed|embedding)                            printf 'EMBEDDING' ;;
-        decision)                                   printf 'DECISION' ;;
-        *)                                          return 1 ;;
-    esac
-}
-
-# The OPERATIONS of a legacy slot group: in the `operation` mode the name of
-# the group means ALL the operations of the group (they share one channel, as
-# the slots did).
-group_operations() {
-    case "$1" in
-        summary) printf 'SUMMARIZE TITLE MERGE SPLIT CLASSIFY DESCRIBE\n' ;;
-        judge)   printf 'JUDGE STRUCTURE_JUDGE\n' ;;
-        embedding) printf 'EMBED\n' ;;
-        decision) printf 'DECISION\n' ;;
-    esac
-}
-
-# The env prefixes of a target — the env of the BRANCH:
-#   the operation's own env (`<OP>_BASE_URL`) - the `operation` mode reads it;
-#   the env of the slot group (`<SLOT>_BASE_URL`) - the `legacy` mode reads it.
-# In the `legacy` mode both are set (the operation name acts there too: the
-# chain is "operation env -> slot env -> default"); in the `operation` mode
-# only the env of the operation is set (the env of the group does not act
-# there), and the name of a GROUP means all its operations.
-branch_env_prefixes() {
-    local name="$1" mode="$2" prefix op
-    if prefix="$(operation_prefix "$name")"; then
-        printf '%s\n' "$prefix"
-        if [[ "$mode" != "operation" ]]; then
-            printf '%s\n' "$(group_prefix "$name")"
-        fi
-        return 0
-    fi
-    if [[ "$mode" == "operation" ]]; then
-        for op in $(group_operations "$name"); do
-            printf '%s\n' "$op"
-        done
-    else
-        printf '%s\n' "$(group_prefix "$name")"
-    fi
-}
-
-# The mode of the slot layer of the contour (`SLOT_MODEL`): the `operation` mode
-# reads the env of the operation, the `legacy` mode — the env of the group.
-# The contour is not up (a dry run on a foreign host) — the `legacy` default.
-contour_slot_model() {
-    local value=""
-    value="$(docker exec "$APP_CONTAINER" printenv SLOT_MODEL 2>/dev/null || true)"
-    printf '%s' "${value:-legacy}"
 }
 
 if [[ "$ACTION" == "on" ]]; then
@@ -286,22 +214,12 @@ if [[ "$ACTION" == "on" ]]; then
             die "branch points at $FAKE_URL"; exit 2
         fi
         for slot in "${SLOTS[@]}"; do
-            if ! prefix="$(slot_prefix "$slot")" && ! operation_prefix "$slot" >/dev/null; then
+            if ! operation_prefix "$slot" >/dev/null; then
                 die "on $MODE: unknown operation '$slot' (summarize|title|merge|split|"
                 die "classify|describe|judge|structure_judge|embed)"; exit 2
             fi
-            # The legacy slot-group names are accepted (the `legacy` mode lives until
-            # the acceptance) — with a hint about the operation name.
-            case "$slot" in
-                embedding)
-                    note "'embedding' is the legacy slot-group name — the operation name "
-                    note "is 'embed' (the same channel)" ;;
-                summary)
-                    note "'summary' is the legacy slot-group name — the operation names "
-                    note "are 'summarize', 'title', 'merge', 'split', 'classify', 'describe'" ;;
-            esac
-            if [[ "$slot" == "embedding" || "$slot" == "embed" ]]; then
-                note "the embedding operation is not emulated by the fake (its routes answer 501): "
+            if [[ "$slot" == "embed" ]]; then
+                note "the embed operation is not emulated by the fake (its routes answer 501): "
                 note "the branches 3/4/8/9 never touch it"
             fi
         done
@@ -491,26 +409,17 @@ if [[ "$ACTION" == "on" ]]; then
             ENV["DECISION_MODEL"]="${DECISION_MODEL}-${MODE#decision-}"
         fi
     else
-        # The env of the branch follows the MODE of the contour (`SLOT_MODEL`):
-        # the `operation` mode reads the env of the OPERATION only
-        # (`<OP>_BASE_URL`), the `legacy` mode reads the env of the slot group
-        # (`<SLOT>_BASE_URL`) — the whole group goes to the fake there, as
-        # before. In the `legacy` mode the env of the operation is set too (the
-        # chain of that mode starts with the operation env — so the operation
-        # itself points at the fake as well).
-        slot_model="$(contour_slot_model)"
+        # The env of the branch is the env of the OPERATION (release 3.10.0: the
+        # slot groups are gone — the branch points the operation at the fake and
+        # leaves the neighbours where they are).
         for slot in "${SLOTS[@]}"; do
-            while IFS= read -r prefix; do
-                [[ -n "$prefix" ]] || continue
-                ENV["${prefix}_BASE_URL"]="$FAKE_URL"
-                if [[ "$MODE" == "empty-length" ]]; then
-                    # The tight budget of the branch — the env of the operation
-                    # in the `operation` mode, the env of the group in the
-                    # `legacy` mode (both are set — the chain picks one).
-                    ENV["${prefix}_MODEL_TYPE"]="$TIGHT_MODEL_TYPE"
-                    ENV["${prefix}_NUM_PREDICT"]="$TIGHT_NUM_PREDICT"
-                fi
-            done < <(branch_env_prefixes "$slot" "$slot_model")
+            prefix="$(operation_prefix "$slot")"
+            ENV["${prefix}_BASE_URL"]="$FAKE_URL"
+            if [[ "$MODE" == "empty-length" ]]; then
+                # The tight budget of the branch — the env of the operation.
+                ENV["${prefix}_MODEL_TYPE"]="$TIGHT_MODEL_TYPE"
+                ENV["${prefix}_NUM_PREDICT"]="$TIGHT_NUM_PREDICT"
+            fi
         done
         # Ветви 4 и 8 проверяют отказ ГЕНЕРАТИВНОГО судьи: иначе решение берёт
         # живой decision-слот, и заглушка генеративного судьи не участвует
@@ -547,7 +456,7 @@ case "$ACTION" in
             # the `operation` mode the contour reads the env of the operation,
             # not of the slot group.
             docker exec "$APP_CONTAINER" sh -c \
-                'env | grep -E "^(EMBEDDING|EMBED|SUMMARY|SUMMARIZE|TITLE|MERGE|SPLIT|CLASSIFY|DESCRIBE|JUDGE|STRUCTURE_JUDGE|DECISION)_(BASE_URL|ENABLED|MODEL_TYPE|NUM_PREDICT|MODEL|FALLBACK|THRESHOLD|UNCERTAINTY_ZONE)=" | sort' \
+                'env | grep -E "^(EMBED|SUMMARIZE|TITLE|MERGE|SPLIT|CLASSIFY|DESCRIBE|JUDGE|STRUCTURE_JUDGE|DECISION)_(BASE_URL|ENABLED|MODEL_TYPE|NUM_PREDICT|MODEL|FALLBACK|THRESHOLD|UNCERTAINTY_ZONE)=" | sort' \
                 2>/dev/null || note "the contour env is unreadable"
         fi
         if [[ "$(container_state "$FAKE_CONTAINER")" == "running" ]]; then

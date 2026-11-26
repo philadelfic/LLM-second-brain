@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sqlite3
 import sys
 from collections.abc import AsyncIterator
@@ -41,8 +42,10 @@ from app.services.llm_client import (
     SlotSpec,
 )
 from app.services.operations import (
-    OPERATIONS,
-    legacy_slot_env_warnings,
+    OPERATION_NAMES,
+    OPERATION_REGISTRY,
+    SLOT_MODEL_OPERATION,
+    operation_enabled,
     unknown_operation_warnings,
 )
 from app.services.backup import BackupService
@@ -68,23 +71,119 @@ from app.transport.rest import build_rest_router
 OPEN_PATHS = frozenset({"/health"})
 
 
-def _startup_slots(services: Services) -> list[tuple[str, LLMClient, object]]:
-    """The three LLM slots of the startup check: (name, client, service).
+def _check_removed_slot_model_flag() -> None:
+    """The `SLOT_MODEL` flag is removed in 3.10.0 (LSBN-S-21) — a loud refusal.
+
+            The `legacy` mode of the slot layer is cut out of the code, so a
+            contour that arrives with the old flag must NOT start silently in
+            another mode: it has to say why. The start is refused when the
+            environment carries a `SLOT_MODEL` with any value other than
+            `operation` (the value that means "the operations" — it is
+            accepted and ignored, so the old compose does not fall over).
+
+            An absent (or empty) `SLOT_MODEL` is the normal case: the contour
+            stands on the operation names (`<OP>_*`) without the flag.
+
+    """
+    raw = os.environ.get("SLOT_MODEL")
+    if raw is None:
+        return
+    value = raw.strip()
+    if not value or value == SLOT_MODEL_OPERATION:
+        return
+    print(
+        f"FATAL: SLOT_MODEL={value} is not supported: the legacy mode of the "
+        "slot layer is removed in 3.10.0. The contour must stand on the "
+        "operation names (<OP>_*) and without the flag SLOT_MODEL "
+        "(or with SLOT_MODEL=operation).",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+
+def _startup_slots(
+    services: Services, settings: Settings
+) -> list[tuple[str, LLMClient, object]]:
+    """The LLM slots of the startup check: (name, client, service).
 
     The service carries `last_attempt_ok` (/health): the check result
     initializes it before the first real call. Test DI builds without slot
-    clients (llm_* = None, services replaced by fakes) are skipped: for fakes
+    clients (services replaced by fakes) are skipped: for fakes
     the startup check is a stubbed ok (brief §3).
+
+    LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is ONE
+    mode, so the check walks the OPERATIONS (their own clients,
+    `SlotSpec.for_operation`) and the decision slot. The clients of the slot
+    GROUPS are gone with the group layer.
     """
-    return [
-        (slot, client, service)
-        for slot, client, service in (
-            ("embedding", services.llm_embedding, services.embedding),
-            ("summary", services.llm_summary, services.summary),
-            ("judge", services.llm_judge, services.judge),
-        )
-        if client is not None
-    ] + _decision_slot(services)
+    return _operation_startup_slots(services, settings) + _decision_slot(services)
+
+
+# The service behind an operation: the health flag of the service is
+# initialized by the check of the PRIMARY operation of the group it replaced
+# (LSBN-S-21, 3.10.0: the groups are gone — the operation names the service
+# directly). The other operations are checked, but their flag is not touched —
+# the flag is about the service, not about every operation of it.
+_OPERATION_SERVICE: dict[str, str] = {
+    "summarize": "summary",
+    "judge": "judge",
+    "embed": "embedding",
+}
+
+
+def _operation_in_use(operation: str, spec: SlotSpec, settings: Settings) -> bool:
+    """Whether the operation is a part of the contour: on AND with an address.
+
+    LSBN-S-19 (fix cycle 2): an operation that the operator switched off
+    (`<OP>_ENABLED`) or that has no address (`<OP>_BASE_URL` is not set) is
+    not used by the contour. The startup check does not touch it, and the
+    configuration warnings do not speak about it either — only a noise WARN
+    about an operation nobody calls.
+
+    """
+    if not operation_enabled(operation, settings):
+        return False
+    return bool(spec.base_url.strip())
+
+
+def _operation_startup_slots(
+    services: Services, settings: Settings
+) -> list[tuple[str, LLMClient, object]]:
+    """The startup check of the `operation` mode: one entry per operation.
+
+    LSBN-S-19 (3.10.0): the operations of the registry are checked with their
+    OWN clients (built by `SlotSpec.for_operation` — the operation env and
+    the operation address). The `decision` operation is not here: the
+    decision slot is a separate slot with its own client and its own check
+    (`check_decision`) — see `_decision_slot`.
+
+    An operation that is NOT in use is not checked (LSBN-S-19, fix cycle 2):
+    the operator switched it off, or it has no address — the effective
+    address of the operation is empty, so a check would only produce a noise
+    WARN ("unreachable") about an operation that the contour does not use.
+    A skipped operation produces no warning at all: neither the "check failed"
+    WARN nor the slot configuration warning.
+    """
+    slots: list[tuple[str, LLMClient, object]] = []
+    health_services = {
+        "summary": services.summary,
+        "judge": services.judge,
+        "embedding": services.embedding,
+    }
+    for operation in OPERATION_REGISTRY:
+        if operation == "decision":
+            continue
+        client = services.operation_clients.get(operation)
+        if client is None:
+            continue
+        if not _operation_in_use(operation, client.spec, settings):
+            continue
+        service_name = _OPERATION_SERVICE.get(operation)
+        service: object | None = None
+        if service_name is not None:
+            service = health_services.get(service_name)
+        slots.append((operation, client, service))
+    return slots
 
 
 def _decision_slot(services: Services) -> list[tuple[str, LLMClient, DecisionService]]:
@@ -180,14 +279,20 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
     like `MERG_MODEL`) — not fatal, the service starts. Called at startup
     (lifespan), after the slot checks.
 
-    Release 3.9.0 (LSBN-S-16): plus the WARN about a legacy slot-group env
-    (`SUMMARY_MODEL`, `EMBEDDING_MODEL`, ...) in the `operation` mode — such a
-    name does not act there, so the startup names the equivalent operation env
-    names. Not fatal; the `legacy` mode is silent.
+    LSBN-S-19 (fix cycle 2): an operation that is NOT in use (switched off, or
+    without an address) is silent here too — a warning about an operation the
+    contour does not call is noise.
+
+    LSBN-S-21 (3.10.0): the old slot-group names (`SUMMARY_MODEL`,
+    `EMBEDDING_MODEL`, ...) are not read by any branch of the code — there is
+    nothing to warn about them any more (the warning line is gone with the
+    group layer).
     """
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         spec, sources = SlotSpec.for_operation(operation, settings)
         if "op" not in sources.values():
+            continue
+        if not _operation_in_use(operation, spec, settings):
             continue
         for code, text in LLMClient.slot_config_warnings(spec):
             _log_operation_config_warning(
@@ -207,18 +312,6 @@ def _operations_config_warnings(logger: logging.Logger, settings: Settings) -> N
             extra={
                 "event": "unknown_operation_warning",
                 "code": "unknown_operation",
-                "text": text,
-            },
-        )
-    # LSBN-S-16: a legacy slot-group env (`SUMMARY_MODEL`, `EMBEDDING_MODEL`,
-    # ...) does not act in the `operation` mode — a WARN (not fatal) that names
-    # the equivalent operation env names. The `legacy` mode is silent.
-    for _code, text in legacy_slot_env_warnings(settings):
-        logger.warning(
-            text,
-            extra={
-                "event": "legacy_slot_env_warning",
-                "code": "legacy_slot_env",
                 "text": text,
             },
         )
@@ -313,7 +406,7 @@ async def _provider_startup_check(
     logger = logging.getLogger("app")
     if settings is None:
         settings = get_settings()
-    slots = _startup_slots(services)
+    slots = _startup_slots(services, settings)
     if not slots:
         # A DI build without slot clients (fakes instead of services): the
         # check is a stubbed ok (brief §3), the service starts with no network
@@ -350,7 +443,11 @@ async def _provider_startup_check(
             "api_key": bool(client.spec.api_key.strip()),
         }
         if outcome == CHECK_OK:
-            service.last_attempt_ok = True
+            if service is not None:
+                # LSBN-S-19: in the `operation` mode only the primary
+                # operation of a group carries the health flag; the other
+                # operations are checked, but the flag is the service's.
+                service.last_attempt_ok = True
             logger.info("стартовая проверка LLM-слота пройдена", extra=extra)
         elif outcome == CHECK_AUTH_FAILED:
             logger.error(
@@ -379,8 +476,9 @@ async def _provider_startup_check(
         # continues (only auth_failed is fatal, see above); they are written
         # for unreachable/model_missing too — they are about configuration, not
         # the network. The embedding slot has no output budget and no
-        # *_CONTEXT_TOKENS; decision has neither (LSBN-F-12).
-        if slot == "embedding":
+        # *_CONTEXT_TOKENS; decision has neither (LSBN-F-12). LSBN-S-19: in the
+        # `operation` mode the embedding operation is `embed`.
+        if slot in ("embedding", "embed"):
             continue
         warnings = LLMClient.slot_config_warnings(client.spec)
         if warnings:
@@ -414,6 +512,9 @@ async def _provider_startup_check(
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the application; settings come from the environment unless passed."""
+    # LSBN-S-21 (3.10.0): the `SLOT_MODEL` flag is removed — a contour that
+    # carries it does not start (the refusal is loud and names the reason).
+    _check_removed_slot_model_flag()
     if settings is None:
         try:
             settings = get_settings()

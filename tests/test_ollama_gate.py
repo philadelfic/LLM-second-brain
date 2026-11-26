@@ -1,15 +1,15 @@
-"""Очередь запросов к Ollama (F1, решение Олега 2026-08-30 после E2E Фазы 8).
+"""Queue of requests to Ollama (F1, Oleg's decision 2026-08-30 after Phase 8 E2E).
 
-Сервер обрабатывает **одну генерацию за раз** — все HTTP-вызовы к одному
-base_url сериализуются слотом `ollama_slot` (app/services/ollama_gate.py):
-ожидание в приложенческой очереди не тратит клиентские read-таймауты
-(httpx тикает только после реальной отправки — находка E2E: судья с
-таймаутом 30 с сгорал, стоя в очереди Ollama за merge-генерацией).
+The server handles **one generation at a time** — all HTTP calls to one
+base_url are serialized by the `ollama_slot` (app/services/ollama_gate.py):
+waiting in the application queue does not consume client read timeouts
+(httpx ticks only after the real send — an E2E finding: a judge with a
+30 s timeout burned out while standing in the Ollama queue behind a merge generation).
 
-Проверяем: механику слота (одинаковые URL — подряд, разные — параллельно)
-и покрытие всех внешних вызовов сервисами (embed_texts/summarize/merge/
-judge), включая главный E2E-случай — судья и суммаризатор на одном
-base_url не ходят на сервер одновременно.
+We check: the slot mechanics (same URLs — in a row, different — in parallel)
+and the coverage of all external calls by the services (embed_texts/summarize/merge/
+judge), including the main E2E case — the judge and the summarizer on one
+base_url never hit the server simultaneously.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from app.services.summary import SummaryService
 
 
 class _ConcurrencyProbe:
-    """Handler-транспорт: считает максимум одновременных HTTP-вызовов."""
+    """Handler transport: counts the maximum of concurrent HTTP calls."""
 
     def __init__(self, body: dict) -> None:
         self._body = body
@@ -41,14 +41,14 @@ class _ConcurrencyProbe:
         with self._lock:
             self.active += 1
             self.max_active = max(self.max_active, self.active)
-        time.sleep(0.05)  # окно перекрытия потоков
+        time.sleep(0.05)  # thread overlap window
         with self._lock:
             self.active -= 1
         return httpx.Response(200, json=self._body)
 
 
 def _run_pair(barrier: threading.Barrier, first, second) -> None:
-    """Две задачи одновременно (барьер до старта), дождаться обеих."""
+    """Two tasks at once (barrier before start), wait for both."""
     def wrap(fn):
         def run():
             barrier.wait()
@@ -61,11 +61,11 @@ def _run_pair(barrier: threading.Barrier, first, second) -> None:
         second_future.result(timeout=5)
 
 
-# --- механика слота ------------------------------------------------------------
+# --- slot mechanics ------------------------------------------------------------
 
 
 def test_slot_serializes_same_url() -> None:
-    """Одинаковый base_url: второй захват ждёт первого (один запрос за раз)."""
+    """Same base_url: the second acquisition waits for the first (one request at a time)."""
     barrier = threading.Barrier(2)
     state = {"active": 0, "max": 0}
     lock = threading.Lock()
@@ -85,7 +85,7 @@ def test_slot_serializes_same_url() -> None:
 
 
 def test_slot_parallel_different_urls() -> None:
-    """Разные base_url — независимые слоты: серверы не блокируют друг друга."""
+    """Different base_urls are independent slots: the servers do not block each other."""
     barrier = threading.Barrier(2)
     state = {"active": 0, "max": 0}
     lock = threading.Lock()
@@ -106,11 +106,14 @@ def test_slot_parallel_different_urls() -> None:
     assert state["max"] == 2
 
 
-# --- сервисы ходят через слот ---------------------------------------------------
+# --- services go through the slot ---------------------------------------------------
 
 
 def test_embed_texts_go_through_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Все кодирования (notes-очередь, чанки, поиск) — через слот сервера."""
+    """All encodings (notes queue, chunks, search) go through the server slot."""
+    # LSBN-S-21: the operation's address is its own (`EMBED_BASE_URL`).
+    monkeypatch.setenv("EMBED_BASE_URL", "http://127.0.0.1:1")
+    get_settings.cache_clear()
     settings = get_settings()
     probe = _ConcurrencyProbe({"embeddings": [[0.1] * settings.embedding_dim]})
     service = EmbeddingService(settings, transport=probe)
@@ -124,17 +127,20 @@ def test_embed_texts_go_through_slot(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_chat_calls_share_slot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Суммаризатор и судья на одном base_url: один /api/chat за раз (E2E-кейс).
+    """Summarizer and judge on one base_url: one /api/chat at a time (E2E case).
 
-    В TEST_ENV SUMMARY_BASE_URL == JUDGE_BASE_URL —
-    как в проде (localhost): merge (суммаризатор) и вердикт (судья)
-    выстраиваются, а не конкурируют за единственный слот сервера.
+    In TEST_ENV the summarization operation address == the judge operation address —
+    as in prod (localhost): merge (summarizer) and verdict (judge)
+    queue up rather than compete for the single server slot.
+
+    LSBN-S-21: the slot mode is one — addresses belong to OPERATIONS
+    (`SUMMARIZE_BASE_URL`, `JUDGE_BASE_URL`).
     """
+    monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("JUDGE_BASE_URL", "http://127.0.0.1:1")
+    get_settings.cache_clear()
     settings = get_settings()
-    assert (
-        settings.summary_base_url
-        == settings.judge_base_url
-    )
+    assert settings.summarize_base_url == settings.judge_base_url
     body = {"message": {"role": "assistant", "content": "**NOT DUPLICATE**"}}
     probe = _ConcurrencyProbe(body)
     summarizer = SummaryService(settings, transport=probe)
@@ -152,12 +158,16 @@ def test_chat_calls_share_slot(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_servers_are_independent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Векторизация (.113) и суммаризация (.112) — разные серверы: параллельно."""
-    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://embed-server:11434")
-    monkeypatch.setenv("SUMMARY_BASE_URL", "http://chat-server:11434")
+    """Vectorization (.113) and summarization (.112) are different servers: in parallel.
+
+    LSBN-S-21: addresses belong to OPERATIONS (`EMBED_BASE_URL`,
+    `SUMMARIZE_BASE_URL`).
+    """
+    monkeypatch.setenv("EMBED_BASE_URL", "http://embed-server:11434")
+    monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://chat-server:11434")
     get_settings.cache_clear()
     settings = get_settings()
-    assert settings.embedding_base_url != settings.summary_base_url
+    assert settings.embed_base_url != settings.summarize_base_url
 
     embed_probe = _ConcurrencyProbe({"embeddings": [[0.1] * settings.embedding_dim]})
     chat_probe = _ConcurrencyProbe(
@@ -165,7 +175,7 @@ def test_servers_are_independent(
     )
     shared = {"active": 0, "max": 0}
     lock = threading.Lock()
-    overlap = threading.Barrier(2)  # оба потока гарантированно в активной зоне
+    overlap = threading.Barrier(2)  # both threads are guaranteed in the active zone
 
     class _Shared:
         def __init__(self, inner: _ConcurrencyProbe) -> None:
@@ -175,7 +185,7 @@ def test_servers_are_independent(
             with lock:
                 shared["active"] += 1
                 shared["max"] = max(shared["max"], shared["active"])
-            overlap.wait()  # детерминизм: оба вызова перекрываются
+            overlap.wait()  # determinism: both calls overlap
             try:
                 return self._inner(request)
             finally:

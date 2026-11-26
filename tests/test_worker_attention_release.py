@@ -228,8 +228,10 @@ def test_same_think_keeps_attention(tmp_path, monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     "override",
-    [{"summary_timeout_sec": 120}, {"judge_timeout_sec": 60}],
-    ids=["summary", "judge"],
+    # LSBN-S-21: in the single mode the group layer outside the chain — the
+    # summary timeout is the env of the `summarize` operation (`SUMMARIZE_TIMEOUT_SEC`).
+    [{"summarize_timeout_sec": 120}, {"judge_timeout_sec": 60}],
+    ids=["summarize", "judge"],
 )
 def test_timeout_change_releases_attention(
     tmp_path, monkeypatch, caplog, override

@@ -1,17 +1,17 @@
-"""Запись заметок (Фаза 8, Этап 1): save/update мгновенные, векторизация — фон.
+"""Writing the notes (Phase 8, Stage 1): save/update are instant, the vectorization is background.
 
-Фаза 3 → Фаза 8: save/update БОЛЬШЕ не кодируют текст синхронно. Строка
-пишется сразу с vector_status='pending', а notes_vec догоняет фоновый воркер
-(process_pending, очередь pending_vector). Фейк-эмбеддер в синхронном пути
-не вызывается ни разу (проверяется счётчиком вызовов); косинус-дедуп в
-момент записи исчез (переехал в фоновый дедуп Этапа 2) — близкие, но не
-дословные тексты обе сохраняются. Синхронно отсекается только дословный
-дубль (SQL/FTS) — работает и без Ollama. Ответ save — без warning:
-векторизация всегда фоновая, а не «отложена из-за отказа».
+Phase 3 → Phase 8: save/update no longer encode the text synchronously. The row
+is written at once with vector_status='pending', and notes_vec is caught up by the background worker
+(process_pending, the pending_vector queue). The fake embedder in the synchronous path
+is not called at all (it is checked with a counter of the calls); the cosine dedup at
+the moment of the write is gone (it moved to the background dedup of Stage 2) — the close but not
+verbatim texts are both saved. Only the verbatim
+duplicate is cut off synchronously (SQL/FTS) — it works without Ollama too. The save answer — no warning:
+the vectorization is always in the background, and not "deferred because of a failure".
 
-lsb-0001-01 (FR-1.1): полный вектор заметки строится по конкатенации
-title+text (формат f"{title}\n{text}"); заметка без названия (легаси,
-title IS NULL) кодируется чистым text.
+lsb-0001-01 (FR-1.1): the full vector of a note is built by the concatenation
+title+text (the format f"{title}\n{text}"); a note without a title (legacy,
+title IS NULL) is encoded with the plain text.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def notes_with(dim8, embedder) -> NoteService:
 
 @pytest.fixture
 def fast_dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """Как dim8, но PENDING_RETRY_SEC=0 — живой цикл воркера без пауз."""
+    """Like dim8, but with PENDING_RETRY_SEC=0 — a live loop of the worker without the pauses."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     monkeypatch.setenv("PENDING_RETRY_SEC", "0")
@@ -58,28 +58,28 @@ def fast_dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
     return settings
 
 
-# --- save: мгновенная запись без векторизации (Фаза 8, Этап 1) ----------------
+# --- save: an instant write without the vectorization (Phase 8, Stage 1) ----------------
 
 
 def test_save_returns_contract_without_embed(dim8) -> None:
-    """Фаза 8: save пишет текст немедленно, кодировщик не зовётся вовсе."""
+    """Phase 8: save writes the text immediately, the encoder is not called at all."""
     embedder = FailingEmbedder()
     notes = notes_with(dim8, embedder)
     result = notes.save("Заметка о мгновенной записи")
-    assert {"id", "stored", "summary_pending"} <= set(result)  # без warning (+ №28 namespace_hint)
-    assert embedder.calls == []  # синхронный embed исчез (критерий приёмки)
+    assert {"id", "stored", "summary_pending"} <= set(result)  # no warning (+ №28 namespace_hint)
+    assert embedder.calls == []  # the synchronous embed is gone (an acceptance criterion)
     with session(dim8) as conn:
         row = conn.execute("SELECT * FROM notes WHERE id = 1").fetchone()
         assert row["vector_status"] == "pending"
-        assert vectors.get_vector(conn, 1) is None  # вектора нет
+        assert vectors.get_vector(conn, 1) is None  # there is no vector
         assert vectors.count(conn) == 0
 
 
 def test_save_pending_then_worker_vectorizes(dim8) -> None:
-    """Очередь pending_vector живая: воркер доводит заметку до 'ok'.
+    """The pending_vector queue is alive: the worker brings the note to 'ok'.
 
-    Заметка без названия (легаси-путь, title IS NULL): кодируется чистым
-    text — guard `title IS ?` пропускает NULL (lsb-0001 FR-1.1)."""
+    A note without a title (the legacy path, title IS NULL): it is encoded with the plain
+    text — the guard `title IS ?` passes NULL (lsb-0001 FR-1.1)."""
     notes = notes_with(dim8, HashEmbedder(8))
     text = "Заметка, которую довекторизует воркер"
     notes.save(text)
@@ -93,9 +93,9 @@ def test_save_pending_then_worker_vectorizes(dim8) -> None:
 
 
 def test_save_with_title_vectorizes_from_title_plus_text(dim8) -> None:
-    """lsb-0001 FR-1.1: полный вектор заметки С названием строится по
-    конкатенации title+text (формат f"{title}\n{text}"); без названия —
-    чистый text (см. test_save_pending_then_worker_vectorizes)."""
+    """lsb-0001 FR-1.1: the full vector of a note WITH a title is built by the
+    concatenation title+text (the format f"{title}\n{text}"); without a title —
+    the plain text (see test_save_pending_then_worker_vectorizes)."""
     notes = notes_with(dim8, HashEmbedder(8))
     title = "Название заметки"
     text = "Заметка с названием для фонового вектора"
@@ -113,7 +113,7 @@ def test_save_with_title_vectorizes_from_title_plus_text(dim8) -> None:
 
 
 def test_update_marks_pending_without_embed(dim8) -> None:
-    """Фаза 8: update не кодирует синхронно — pending, без вектора, фон догонит."""
+    """Phase 8: update does not encode synchronously — pending, without a vector, the background catches up."""
     embedder = FailingEmbedder()
     notes = notes_with(dim8, embedder)
     notes.save("Текст до правки")
@@ -123,7 +123,7 @@ def test_update_marks_pending_without_embed(dim8) -> None:
         "updated": True,
         "summary_pending": True,
     }
-    assert embedder.calls == []  # update кодировщик не зовёт
+    assert embedder.calls == []  # update does not call the encoder
     with session(dim8) as conn:
         row = conn.execute("SELECT * FROM notes WHERE id = 1").fetchone()
         assert row["vector_status"] == "pending"
@@ -131,10 +131,10 @@ def test_update_marks_pending_without_embed(dim8) -> None:
 
 
 def test_update_pending_then_worker_vectorizes(dim8) -> None:
-    """Ре-векторизация после update — фон: воркер пишет вектор нового текста.
+    """The re-vectorization after an update — background: the worker writes the vector of the new text.
 
-    update без title не трогает название (title IS NULL остаётся) — вектор
-    строится по чистому тексту (lsb-0001 FR-1.1)."""
+    An update without a title does not touch the title (title IS NULL stays) — the vector
+    is built by the plain text (lsb-0001 FR-1.1)."""
     notes = notes_with(dim8, HashEmbedder(8))
     notes.save("Старый текст заметки")
     vectorize_notes(dim8, HashEmbedder(8))
@@ -149,22 +149,22 @@ def test_update_pending_then_worker_vectorizes(dim8) -> None:
 
 
 def test_embedding_availability_no_longer_changes_save(dim8) -> None:
-    """Доступность Ollama больше не влияет на контракт записи: ответ тот же,
-    что и с живым кодировщиком; заметка просто стоит в очереди (NFR-3)."""
+    """The availability of Ollama does not affect the contract of the write anymore: the answer is the same,
+    as with a live encoder; the note simply stands in the queue (NFR-3)."""
     broken = notes_with(dim8, FailingEmbedder())
     result = broken.save("Заметка без сервера векторизации")
-    assert {"id", "stored", "summary_pending"} <= set(result)  # без warning (+ №28 namespace_hint)
+    assert {"id", "stored", "summary_pending"} <= set(result)  # no warning (+ №28 namespace_hint)
     with session(dim8) as conn:
         row = conn.execute("SELECT * FROM notes WHERE id = 1").fetchone()
         assert row["vector_status"] == "pending"
         assert vectors.get_vector(conn, 1) is None
 
 
-# --- дедуп в синхронном пути ---------------------------------------------------
+# --- the dedup in the synchronous path ---------------------------------------------------
 
 
 def test_save_offline_verbatim_duplicate_rejected(dim8) -> None:
-    """Дословный дубль отсекается синхронно — SQL/FTS без векторизации."""
+    """A verbatim duplicate is cut off synchronously — SQL/FTS without the vectorization."""
     notes = notes_with(dim8, FailingEmbedder())
     notes.save("Дословное повторение единственное")
     second = notes.save("Дословное повторение единственное")
@@ -174,7 +174,7 @@ def test_save_offline_verbatim_duplicate_rejected(dim8) -> None:
 
 
 def test_save_offline_normalized_duplicate_rejected(dim8) -> None:
-    """«Почти дословный»: регистр/пробелы растворены нормализацией."""
+    """Almost verbatim: the case/spaces are dissolved by the normalization."""
     notes = notes_with(dim8, FailingEmbedder())
     notes.save("Ежедневный  бэкап\nкластера запускается ночью")
     second = notes.save("ежедневный бэкап кластера запускается ночью")
@@ -182,23 +182,23 @@ def test_save_offline_normalized_duplicate_rejected(dim8) -> None:
 
 
 def test_save_no_cosine_dedup_close_texts_both_saved(dim8) -> None:
-    """Косинус-дедуп ушёл в фон (Этап 2): близкие, но не дословные тексты
-    обе сохраняются. Предусловие: HashEmbedder дал бы паре cosine ≥
-    DEDUP_SIMILARITY — прежний save вторую отсёк бы, новый — нет."""
+    """The cosine dedup has gone into the background (Stage 2): the close but not verbatim texts
+    are both saved. The precondition: the HashEmbedder would give the pair a cosine ≥
+    DEDUP_SIMILARITY — the old save would have cut off the second one, the new one does not."""
     first_text = "Ежедневный бэкап кластера запускается ночью"
     second_text = "Ежедневный бэкап кластер запускается ночью"
     embedder = HashEmbedder(8)
-    # предусловие: старый косинус-дедуп поймал бы (0.9487 ≥ 0.92)...
+    # the precondition: the old cosine dedup would have caught it (0.9487 ≥ 0.92)...
     assert cosine(embedder.embed(first_text), embedder.embed(second_text)) >= 0.92
     notes = notes_with(dim8, embedder)
     first = notes.save(first_text)
-    second = notes.save(second_text)  # словесный дедуп не ловит («кластер»)
+    second = notes.save(second_text)  # the word dedup does not catch it
     assert "duplicated" not in second
     assert second["id"] == first["id"] + 1
 
 
 def test_save_offline_deleted_text_can_be_recreated(dim8) -> None:
-    """Trash не дедупится: создал → удалил → создал заново — новая заметка."""
+    """The trash is not deduped: created → deleted → created again — a new note."""
     notes = notes_with(dim8, FailingEmbedder())
     notes.save("Заметка, которая будет удалена")
     notes.delete(1)
@@ -207,25 +207,25 @@ def test_save_offline_deleted_text_can_be_recreated(dim8) -> None:
     assert result["id"] == 2
 
 
-# --- update: краевые случаи (не зависят от векторизации) -----------------------
+# --- update: the edge cases (independent of the vectorization) -----------------------
 
 
 def test_update_unknown_id_does_not_call_embedder(dim8) -> None:
-    """Несуществующий id: мягкий ответ; кодировщик не зовётся (Фаза 8 — и
-    в успешном бы не звался, но здесь это видно на грани отказа)."""
+    """A non-existent id: a soft answer; the encoder is not called (Phase 8 — and
+    even on a success it would not have been called, but here it is visible at the edge of a failure)."""
     embedder = FailingEmbedder()
     notes = NoteService(dim8, embedder)
     result = notes.update(999, "Никуда не пишем")
     assert result["updated"] is False
-    assert embedder.calls == []  # кодирование даже не начиналось
+    assert embedder.calls == []  # the encoding did not even start
 
 
 def test_update_ghost_id_after_race_writes_nothing(dim8) -> None:
-    """Заметка удалена между проверкой и UPDATE: ответ not found, ничего не пишется."""
+    """The note was deleted between the check and the UPDATE: the answer is not found, nothing is written."""
     notes = notes_with(dim8, HashEmbedder(8))
     notes.save("Единственная")
-    # Симуляция гонки: удалим ПЕРЕД update (exists-check пройдёт раньше всех
-    # последующих операций только в пределах этого теста).
+    # A simulation of the race: we delete BEFORE the update (the exists-check passes before all
+    # the subsequent operations only within this test).
     notes.delete(1)
     result = notes.update(1, "Худой текст")
     assert result["updated"] is False
@@ -241,12 +241,12 @@ def test_deleted_update_rejected(dim8) -> None:
     assert notes.update(1, "Любой")["updated"] is False
 
 
-# --- воркер догоняет очередь в живом цикле (для полноты Этапа 1) ----------------
+# --- the worker catches up the queue in a live loop (for the completeness of Stage 1) ----------------
 
 
 @pytest.mark.asyncio
 async def test_run_vectorizes_saved_note(fast_dim8) -> None:
-    """Петля воркера догоняет pending_vector записей (save → фон → 'ok')."""
+    """The loop of the worker catches up the pending_vector records (save → background → 'ok')."""
     notes = notes_with(fast_dim8, FailingEmbedder())
     notes.save("текст для живого цикла векторизации")
     worker = BackgroundWorker(fast_dim8, HashEmbedder(8))
@@ -268,21 +268,21 @@ async def test_run_vectorizes_saved_note(fast_dim8) -> None:
     assert status == "ok"
 
 
-# --- пул 3: атомарность записи (TOCTOU-дословный дедуп + сброс вектора) ---
+# --- pool 3: the atomicity of the write (the TOCTOU-verbatim dedup + the reset of the vector) ---
 
 
 def test_concurrent_save_same_text_single_stored(dim8) -> None:
-    """Пул 3: TOCTOU-гонка мёртва — два параллельных save одного текста
-    дают ровно один stored и один duplicated; в БД одна активная строка.
+    """Pool 3: the TOCTOU race is dead — two parallel saves of one text
+    give exactly one stored and one duplicated; in the DB there is one active row.
 
-    Раньше find_by_text был ВНЕ транзакции INSERT: оба потока могли пройти
-    проверку и INSERT'нуться. Теперь дедуп и запись — один BEGIN IMMEDIATE
-    (писатели сериализуются busy_timeout): второй видит уже вставленную
-    строку и отвечает duplicated — дословный дубль невозможен.
+    Earlier find_by_text was OUTSIDE the INSERT transaction: both threads could pass
+    the check and INSERT. Now the dedup and the write are one BEGIN IMMEDIATE
+    (the writers are serialized by busy_timeout): the second one sees the already
+    inserted row and answers duplicated — a verbatim duplicate is impossible.
     """
     notes = notes_with(dim8, HashEmbedder(8))
     text = "единственный конкурентный дословный текст для гонки"
-    barrier = threading.Barrier(2)  # оба стартуют одновременно
+    barrier = threading.Barrier(2)  # both start at the same time
     results: list[dict] = []
 
     def _save() -> None:
@@ -307,16 +307,16 @@ def test_concurrent_save_same_text_single_stored(dim8) -> None:
 
 
 def test_update_drops_stale_full_vector(dim8) -> None:
-    """Пул 3: update сбрасывает и ПОЛНЫЙ вектор (notes_vec) — в окне pending
-    заметка участвует только в FTS-поиске (ARCH §3.3), протухший вектор по
-    старому тексту не кормит ни поиск, ни косинус-дедуп; догонка воркером
-    возвращает вектор нового текста со статусом ok.
+    """Pool 3: an update resets the FULL vector too (notes_vec) — in the pending window
+    the note takes part only in the FTS search (ARCH §3.3), the stale vector over the
+    old text feeds neither the search nor the cosine dedup; the catch-up by the worker
+    returns the vector of the new text with the status ok.
     """
     notes = notes_with(dim8, HashEmbedder(8))
     old = "первый текст уникальный единственный до правки"
     new = "полностью новый текст после апдейта заметки"
     notes.save(old)
-    assert vectorize_notes(dim8, HashEmbedder(8)) == 1  # вектор есть
+    assert vectorize_notes(dim8, HashEmbedder(8)) == 1  # there is a vector
     with session(dim8) as conn:
         assert vectors.get_vector(conn, 1) == pytest.approx(
             HashEmbedder(8).embed(old), abs=1e-6
@@ -327,9 +327,9 @@ def test_update_drops_stale_full_vector(dim8) -> None:
             "SELECT vector_status FROM notes WHERE id = 1"
         ).fetchone()
         assert row["vector_status"] == "pending"
-        assert vectors.get_vector(conn, 1) is None  # полный вектор сброшен
-        assert vectors.count(conn) == 0  # в notes_vec 0 строк для этого id
-    assert vectorize_notes(dim8, HashEmbedder(8)) == 1  # догонка воркером
+        assert vectors.get_vector(conn, 1) is None  # the full vector is reset
+        assert vectors.count(conn) == 0  # there are 0 rows in notes_vec for this id
+    assert vectorize_notes(dim8, HashEmbedder(8)) == 1  # the catch-up by the worker
     with session(dim8) as conn:
         row = conn.execute(
             "SELECT vector_status FROM notes WHERE id = 1"

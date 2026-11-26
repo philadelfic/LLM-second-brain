@@ -1,11 +1,11 @@
-"""SummaryService (Фаза 4, шаг 1; Фаза 11 — транспорт через LLMClient).
+"""SummaryService (Phase 4, step 1; Phase 11 — transport via LLMClient).
 
-Контракт chat слота summary: ollama — POST /api/chat (пейлоад прежний
-МИНУС keep_alive — байт-в-байт), openai — /v1/chat/completions; режим «Б».
-Юнит-тесты через httpx.MockTransport — без сети; живой слот summary —
-интеграционные (маркер `integration`). Контракты: ARCH §4.7
-(промпт/параметры), REQUIREMENTS §5.5 (thinking не ограничивается; пустой
-content = отказ), промпты — из реестра (решение №7).
+The chat contract of the summary slot: ollama — POST /api/chat (the payload is
+the former one MINUS keep_alive — byte-for-byte), openai — /v1/chat/completions; mode "B".
+Unit tests run over httpx.MockTransport — no network; the live summary slot is
+covered by the integration tests (marker `integration`). Contracts: ARCH §4.7
+(prompt/parameters), REQUIREMENTS §5.5 (thinking is not limited; empty
+content = refusal), prompts — from the registry (decision №7).
 """
 
 from __future__ import annotations
@@ -17,18 +17,18 @@ import pytest
 
 from app.config import get_settings
 from app.services.llm_client import CONNECT_TIMEOUT_SEC_OLLAMA
-from app.services.prompts import PromptRegistry
+from app.services.parts_contract import MERGE_COVERAGE_MIN, merge_coverage
+from app.services.prompts import SPLIT_PARTS_DELIMITER, PromptRegistry
+from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
-    MERGE_COVERAGE_MIN,
     MergeIncompleteError,
     SummaryError,
     SummaryService,
-    merge_coverage,
 )
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
-    """Settings с переопределёнными env (по умолчанию — тестовое окружение)."""
+    """Settings with the env overridden (the test environment by default)."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -38,7 +38,7 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
 
 
 def ok_body(content: str = "Краткое содержание одним предложением.") -> dict:
-    """Штатный ответ /api/chat (поле thinking присутствует — отбрасывается)."""
+    """The normal /api/chat response (the thinking field is present — it is dropped)."""
     return {
         "model": "lfm2.5:latest",
         "created_at": "2026-08-29T12:00:00Z",
@@ -52,10 +52,10 @@ def ok_body(content: str = "Краткое содержание одним пр�
 
 
 class Recorder:
-    """Транспорт-лог: считает запросы, раздаёт scripted-ответы по очереди."""
+    """Transport log: counts the requests and hands out scripted responses in order."""
 
     def __init__(self, actions: list) -> None:
-        self.actions = actions  # httpx.Response | Exception, по одной на вызов
+        self.actions = actions  # httpx.Response | Exception, one per call
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -90,7 +90,7 @@ NOTE = (
 )
 
 
-# --- успешный путь ----------------------------------------------------------
+# --- the success path --------------------------------------------------------
 
 
 def test_summarize_returns_content(monkeypatch) -> None:
@@ -105,12 +105,12 @@ def test_summarize_returns_content(monkeypatch) -> None:
 def test_last_attempt_ok_none_before_attempts(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
-    assert service.last_attempt_ok is None  # health не врёт до первых данных
+    assert service.last_attempt_ok is None  # health does not lie before the first data
     service.close()
 
 
 def test_thinking_field_is_discarded(monkeypatch) -> None:
-    """Режим «Б»: reasoning в БД не попадает — возвращается только content."""
+    """Mode "B": reasoning never reaches the DB — only content is returned."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
     summary = service.summarize(NOTE)
@@ -119,7 +119,7 @@ def test_thinking_field_is_discarded(monkeypatch) -> None:
 
 
 def test_content_stripped(monkeypatch) -> None:
-    """Пробелы/переводы строк вокруг content аккуратно срезаются."""
+    """Spaces/newlines around content are trimmed carefully."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body("  предложение. \n"))]
@@ -127,7 +127,7 @@ def test_content_stripped(monkeypatch) -> None:
     assert service.summarize(NOTE).text == "предложение."
 
 
-# --- контраст запроса (ARCH §4.7) --------------------------------------------
+# --- the request contract (ARCH §4.7) ----------------------------------------
 
 
 def test_request_url_path_and_model(monkeypatch) -> None:
@@ -136,9 +136,10 @@ def test_request_url_path_and_model(monkeypatch) -> None:
     service.summarize(NOTE)
     request = recorder.requests[0]
     assert request.url.path == "/api/chat"
-    assert str(request.url).startswith(settings.summary_base_url)
+    # LSBN-S-21: the address and the model of the summarize operation (env SUMMARIZE_*).
+    assert str(request.url).startswith(settings.summarize_base_url)
     payload = last_payload(recorder)
-    assert payload["model"] == settings.summary_model
+    assert payload["model"] == settings.summarize_model
 
 
 def test_messages_system_prompt_has_new_wording(monkeypatch) -> None:
@@ -155,37 +156,43 @@ def test_messages_system_prompt_has_new_wording(monkeypatch) -> None:
 
 
 def test_stream_disabled_and_generation_params(monkeypatch) -> None:
-    settings = make_settings(monkeypatch)
+    # LSBN-E-2 (P-03): the request body contract — in the `capped` mode.
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     payload = last_payload(recorder)
     assert payload["stream"] is False
-    # №49: дефолт кода — авто (0); при неизвестном контексте действует прежний
-    # потолок v3.1.0 (legacy 35000) — поведение не изменилось.
-    assert settings.summary_num_predict == 0
+    # №49: the code default is auto (0); with an unknown context the former
+    # v3.1.0 ceiling applies (legacy 35000) — the behaviour has not changed.
+    assert settings.summarize_num_predict is None
     assert payload["options"]["num_predict"] == 35000
     assert payload["options"]["temperature"] == 0.1
-    assert "keep_alive" not in payload  # решение №6: моделью управляет сервер
+    assert "keep_alive" not in payload  # decision №6: the model is managed by the server
 
 
 def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
-    """Ollama-пейлоад прежний МИНУС keep_alive — байт-в-байт (решение №6).
+    """The ollama payload is the former one MINUS keep_alive — byte-for-byte (decision №6).
 
-    Ключи и их порядок ровно как в v2.0 (model, messages, stream,
-    num_predict, temperature), поле keep_alive снято; think при дефолтном
-    SUMMARY_THINK=true не отправляется.
+    The keys and their order are exactly as in v2.0 (model, messages, stream,
+    num_predict, temperature), the keep_alive field is removed; think is not sent
+    while the operation flag is unset.
     """
-    settings = make_settings(monkeypatch)
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     expected = {
-        "model": settings.summary_model,
+        "model": settings.summarize_model,
         "messages": [
             {"role": "system", "content": PromptRegistry().summary_system},
             {"role": "user", "content": NOTE},
         ],
         "stream": False,
-        "options": {"num_predict": 35000, "temperature": 0.1},  # №49: legacy-потолок
+        "options": {
+            "num_predict": 35000,
+            "temperature": 0.1,
+            # LSBN-E-2 (P-04): the window is always declared — the code default.
+            "num_ctx": 32768,
+        },
     }
     assert recorder.requests[0].read() == json.dumps(
         expected, separators=(",", ":"), ensure_ascii=False
@@ -193,20 +200,29 @@ def test_ollama_payload_bytes_minus_keep_alive(monkeypatch) -> None:
 
 
 def test_think_false_payload_bytes_minus_keep_alive(monkeypatch) -> None:
-    """SUMMARY_THINK=false: прежний пейлоад с "think": false в конце
-    (минус keep_alive) — байт-в-байт (решение №6)."""
-    settings = make_settings(monkeypatch, SUMMARY_THINK="false")
+    """SUMMARY_THINK=false: the former payload with "think": false at the end
+    (minus keep_alive) — byte-for-byte (decision №6)."""
+    # LSBN-S-21: the think flag of the `summarize` operation — env `SUMMARIZE_THINK`.
+    # LSBN-E-2 (P-03): the request body contract — in the `capped` mode.
+    settings = make_settings(
+        monkeypatch, SUMMARIZE_THINK="false", SUMMARIZE_BUDGET_MODE="capped"
+    )
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
-    assert settings.summary_think is False
+    assert settings.summarize_think is False
     service.summarize(NOTE)
     expected = {
-        "model": settings.summary_model,
+        "model": settings.summarize_model,
         "messages": [
             {"role": "system", "content": PromptRegistry().summary_system},
             {"role": "user", "content": NOTE},
         ],
         "stream": False,
-        "options": {"num_predict": 35000, "temperature": 0.1},  # №49: legacy-потолок
+        "options": {
+            "num_predict": 35000,
+            "temperature": 0.1,
+            # LSBN-E-2 (P-04): the window is always declared — the code default.
+            "num_ctx": 32768,
+        },
         "think": False,
     }
     assert recorder.requests[0].read() == json.dumps(
@@ -215,8 +231,8 @@ def test_think_false_payload_bytes_minus_keep_alive(monkeypatch) -> None:
 
 
 def test_system_prompt_taken_from_registry(tmp_path, monkeypatch) -> None:
-    """Промпт — из реестра (решение №7): непустой файл побеждает встроенный
-    и уходит в запрос (user-шаблоны — зашитые константы реестра)."""
+    """The prompt comes from the registry (decision №7): a non-empty file wins over
+    the built-in one and goes into the request (user templates — the registry constants)."""
     custom = "Кастомный промпт пересказа: одна ёмкая фраза."
     (tmp_path / "summary_system.txt").write_text(custom, encoding="utf-8")
     settings = make_settings(monkeypatch)
@@ -231,52 +247,56 @@ def test_system_prompt_taken_from_registry(tmp_path, monkeypatch) -> None:
 
 
 def test_think_absent_by_default(monkeypatch) -> None:
-    """SUMMARY_THINK=true (дефолт): поля think в запросе нет вовсе (§5.5)."""
+    """The think flag is unset (the operation default): no think field in the request (§5.5)."""
     settings = make_settings(monkeypatch)
-    assert settings.summary_think is True
+    assert settings.summarize_think is None
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
     service.summarize(NOTE)
     assert "think" not in last_payload(recorder)
 
 
 def test_think_false_explicit_when_disabled(monkeypatch) -> None:
-    """SUMMARY_THINK=false: в вызов идёт явное "think": false (ARCH §4.7)."""
-    settings = make_settings(monkeypatch, SUMMARY_THINK="false")
+    """SUMMARIZE_THINK=false: an explicit "think": false goes into the call (ARCH §4.7)."""
+    settings = make_settings(monkeypatch, SUMMARIZE_THINK="false")
     service, recorder = make_service(settings, [httpx.Response(200, json=ok_body())])
-    assert settings.summary_think is False
+    assert settings.summarize_think is False
     service.summarize(NOTE)
     assert last_payload(recorder)["think"] is False
 
 
 def test_read_timeout_from_env(monkeypatch) -> None:
-    """SUMMARY_TIMEOUT_SEC задаёт клиентский read-таймаут слота (§8)."""
-    settings = make_settings(monkeypatch, SUMMARY_TIMEOUT_SEC="7")
+    """SUMMARIZE_TIMEOUT_SEC sets the client read timeout of the operation (§8)."""
+    settings = make_settings(monkeypatch, SUMMARIZE_TIMEOUT_SEC="7")
     service, _ = make_service(settings, [httpx.Response(200, json=ok_body())])
     assert service._llm.spec.read_timeout == 7.0
     assert service._llm._client.timeout.connect == CONNECT_TIMEOUT_SEC_OLLAMA == 2.0
     service.close()
 
 
-# --- транспарентность: сервис = транспорт, лимит — в точке сохранения -------
+# --- transparency: the service = transport, the limit lives at the save point ----
 
 
 def test_service_returns_content_as_is(monkeypatch) -> None:
-    """Сам сервис content не режет: жёсткий лимит саммари (150 символов,
-    решение гейта 3.1.0) применяется в точке сохранения — воркер зовёт
-    summary.cap_summary (worker.process_summary_pending); здесь проверяется,
-    что транспорт отдаёт ответ модели как есть, без двойной обрезки."""
+    """The service itself does not cut content: a valid response (≤ MAX_SUMMARY_CHARS —
+    the 3.10.0 validator) is returned verbatim, without double trimming; the hard
+    summary limit lives at the save point — the worker calls summary.cap_summary
+    (worker.process_summary_pending; the P-15b guard is a separate
+    surface). A response longer than the limit is a repair-cycle violation, not trimming
+    (tests/test_summary_repair.py)."""
     settings = make_settings(monkeypatch)
-    long_content = "д" * (settings.max_summary_chars + 50)
-    service, _ = make_service(settings, [httpx.Response(200, json=ok_body(long_content))])
-    assert service.summarize(NOTE).text == long_content
+    near_limit_content = "д" * (settings.max_summary_chars - 1)
+    service, _ = make_service(
+        settings, [httpx.Response(200, json=ok_body(near_limit_content))]
+    )
+    assert service.summarize(NOTE).text == near_limit_content
     service.close()
 
 
-# --- отказы: HTTP, формат, пустой content -------------------------------------
+# --- refusals: HTTP, format, empty content -------------------------------------
 
 
 def test_http_error_raises_without_retry(monkeypatch) -> None:
-    """HTTP-ошибка — отказ; ретраев нет (повод — back-off воркера)."""
+    """An HTTP error is a refusal; there are no retries (the worker back-off is responsible)."""
     settings = make_settings(monkeypatch)
     service, recorder = make_service(settings, [httpx.Response(500, text="boom")])
     with pytest.raises(SummaryError, match="HTTP 500"):
@@ -292,17 +312,16 @@ def test_non_json_response_raises(monkeypatch) -> None:
         service.summarize(NOTE)
 
 
-def test_raw_quotes_in_values_are_repaired(monkeypatch) -> None:
-    """LSBN-T-33/T-23 (проба flint 30.10.2026): «сырые» кавычки внутри
-    строковых значений — json.loads падает, репар экранирует их внутри
-    значений, части восстанавливаются, текст не портится."""
+def test_raw_quotes_survive_the_delimiter_contract(monkeypatch) -> None:
+    """The response contract of the merge operation — free text (LSBN-S-11).
+
+    "Raw" quotes in the text are ordinary text: neither JSON nor repair; the parts
+    are split by the delimiter line, the text is not damaged.
+    """
     flint_shaped = (
-        '{"parts": ['
-        '{"title": "Покупка по пути", '
-        '"text": "Купил "молоко" и "хлеб" по дороге домой"},'
-        '{"title": "Магазин", "text": "По пути домой зашёл в магазин — '
-        'взял "молоко" и "хлеб""}'
-        "]}"
+        'Купил "молоко" и "хлеб" по дороге домой\n'
+        f"{SPLIT_PARTS_DELIMITER}\n"
+        'По пути домой зашёл в магазин — взял "молоко" и "хлеб"'
     )
     service, _ = make_service(
         make_settings(monkeypatch),
@@ -310,72 +329,81 @@ def test_raw_quotes_in_values_are_repaired(monkeypatch) -> None:
     )
     result = service.merge(TEXT_A, TEXT_B)
     assert [part.text for part in result.parts] == [
-        "Купил \"молоко\" и \"хлеб\" по дороге домой",
-        "По пути домой зашёл в магазин — взял \"молоко\" и \"хлеб\"",
+        'Купил "молоко" и "хлеб" по дороге домой',
+        'По пути домой зашёл в магазин — взял "молоко" и "хлеб"',
     ]
-    assert [part.title for part in result.parts] == ["Покупка по пути", "Магазин"]
 
 
-def test_broken_json_still_refused_after_repair(monkeypatch) -> None:
-    """Репар консервативен: починка не состоялась — прежний отказ OFF_CONTRACT
-    (модели без дефекта проходят мимо репара по быстрому пути)."""
+def test_an_answer_without_parts_is_repaired_then_refused(monkeypatch) -> None:
+    """A response without parts (only the delimiter line) — the `no_parts` violation
+    of the repair cycle (3.10.0: an empty/unparsed response is repaired in the thread,
+    oq-resolutions; LSBN-S-21: a structural refusal is a response without a single
+    part). Without progress within `max_rounds` — MergeIncompleteError."""
     service, _ = make_service(
         make_settings(monkeypatch),
-        [httpx.Response(200, json={"message": {"content": '{"parts": [обрыв'}, "done": True})],
+        [
+            httpx.Response(
+                200, json={"message": {"content": SPLIT_PARTS_DELIMITER}, "done": True}
+            )
+        ],
     )
-    with pytest.raises(SummaryError, match="не-JSON"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete"):
         service.merge(TEXT_A, TEXT_B)
 
 
 def test_non_object_json_raises(monkeypatch) -> None:
-    """Малформация ответа (не объект) — отказ клиента слота (§5.5):
-    content из такого ответа не извлечь — отказ, не суммари."""
+    """A malformed response (not an object) — the refusal of the slot client (§5.5):
+    content cannot be extracted from such a response — a refusal, not a summary."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=[1, 2])])
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
 def test_missing_message_raises(monkeypatch) -> None:
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json={"done": True})])
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
 def _empty_body(content: str) -> dict:
-    """Ответ без поля thinking: честный «пустой ответ» (LSBN-T-33 —
-    пустой content при НЕПУСТОМ thinking классифицируется иначе)."""
+    """A response without the thinking field: an honest "empty response" (LSBN-T-33 —
+    an empty content with a NON-EMPTY thinking is classified differently)."""
     body = ok_body(content)
     body["message"] = {"role": "assistant", "content": content}
     return body
 
 
 def test_empty_content_is_treated_as_failure(monkeypatch) -> None:
-    """Страховка §5.5: пустой content = отказ, не суммари."""
+    """The §5.5 safeguard: an empty content is a refusal, not a summary."""
     for content in ("", "   \n\t"):
         settings = make_settings(monkeypatch)
         service, _ = make_service(
             settings, [httpx.Response(200, json=_empty_body(content))]
         )
-        with pytest.raises(SummaryError, match="пустой content"):
+        with pytest.raises(SummaryError, match="nothing saved"):
             service.summarize(NOTE)
         assert service.last_attempt_ok is False
 
 
-def test_empty_content_with_thinking_is_truncated(monkeypatch) -> None:
-    """LSBN-T-33: content пуст, а thinking был — «бюджет съеден рассуждением»:
-    исход TRUNCATED (внимание человеку), не EMPTY; клиент уже сделал свой
-    авто-ретрай (здесь контекст неизвестен — ретрая нет)."""
+def test_empty_content_with_thinking_is_empty(monkeypatch) -> None:
+    """Release 3.10.0 (P-13, spec 6.7): an empty content with `stop` and thinking is
+    `empty` (the `empty_with_thinking` violation, repaired in the wave 3 thread),
+    not a "consumed budget": repaired in the thread, and without progress — the cycle
+    quarantine (no_progress); the outcome comes from `outcome_for`."""
     from app.services.slot_outcome import SlotOutcome
 
-    settings = make_settings(monkeypatch)
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="capped")
     service, _ = make_service(
         settings, [httpx.Response(200, json=ok_body(""))]
     )
-    with pytest.raises(SummaryError, match="съеден рассуждением") as exc_info:
+    with pytest.raises(SummaryError, match="nothing saved") as exc_info:
         service.summarize(NOTE)
-    assert exc_info.value.outcome is SlotOutcome.TRUNCATED
+    assert exc_info.value.outcome is SlotOutcome.OFF_CONTRACT
+    assert exc_info.value.stop_reason == "no_progress"
+    assert exc_info.value.violation is not None
+    assert exc_info.value.violation.kind == "empty_with_thinking"
     assert service.last_attempt_ok is False
 
 
@@ -384,11 +412,11 @@ def test_non_string_content_raises(monkeypatch) -> None:
     service, _ = make_service(
         settings, [httpx.Response(200, json={"message": {"content": 42}})]
     )
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(SummaryError, match="nothing saved"):
         service.summarize(NOTE)
 
 
-# --- транспортные отказы ------------------------------------------------------
+# --- transport refusals -------------------------------------------------------
 
 
 def test_connection_refused_raises(monkeypatch) -> None:
@@ -400,14 +428,14 @@ def test_connection_refused_raises(monkeypatch) -> None:
 
 
 def test_read_timeout_raises(monkeypatch) -> None:
-    """Таймаут > SUMMARY_TIMEOUT_SEC — отказ (бюджет времени не бесконечен)."""
+    """A timeout > SUMMARIZE_TIMEOUT_SEC is a refusal (the time budget is not infinite)."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.ReadTimeout("медленно", request=None)])
-    with pytest.raises(SummaryError, match="недоступен"):
+    with pytest.raises(SummaryError, match="(timeout)"):
         service.summarize(NOTE)
 
 
-# --- вход --------------------------------------------------------------------
+# --- input --------------------------------------------------------------------
 
 
 def test_empty_note_text_value_error(monkeypatch) -> None:
@@ -416,14 +444,14 @@ def test_empty_note_text_value_error(monkeypatch) -> None:
     for text in ("", "   "):
         with pytest.raises(ValueError, match="пустой"):
             service.summarize(text)
-    assert recorder.calls == 0  # в сеть ни разу не пошли
+    assert recorder.calls == 0  # never went to the network
 
-# --- merge: слияние дубликатов списком частей (Фаза 8, 2.2; LSBN-F-23) -------
+# --- merge: merging duplicates as a list of parts (Phase 8, 2.2; LSBN-F-23) -------
 
 
 TEXT_A = "Купил молоко и хлеб по дороге домой."
 TEXT_B = "По пути домой зашёл в магазин — взял молоко и хлеб."
-# Накрывающий исходники текст (проверка полноты F-23 по значимым токенам).
+# A text covering the sources (the F-23 completeness check by significant tokens).
 MERGED = (
     "Купил молоко и хлеб по дороге домой; по пути домой зашёл в магазин — "
     "взял молоко и хлеб."
@@ -431,12 +459,14 @@ MERGED = (
 
 
 def parts_body(*parts: tuple[str, str]) -> dict:
-    """Штатный JSON-ответ слияния: {"parts": [{"title", "text"}, ...]}."""
+    """The normal merge response: free text, the parts separated by the
+    `=== PART ===` line (`parts-by-delimiter` contract, 3.9.0 LSBN-S-12).
+
+    There are no titles in the response: the code sets them (the first part keeps the
+    title of the earlier note, the rest wait in the `title` queue).
+    """
     return ok_body(
-        json.dumps(
-            {"parts": [{"title": t, "text": x} for t, x in parts]},
-            ensure_ascii=False,
-        )
+        f"\n{SPLIT_PARTS_DELIMITER}\n".join(text for _title, text in parts)
     )
 
 
@@ -444,12 +474,12 @@ COVERING = [("Молоко и хлеб", MERGED)]
 
 
 def test_merge_returns_parts(monkeypatch) -> None:
-    """Успешное слияние (F-23 п. 1): ответ — список частей со своими title."""
+    """A successful merge (F-23 item 1): the response is a list of parts with their titles."""
     settings = make_settings(monkeypatch)
     service, _ = make_service(settings, [httpx.Response(200, json=parts_body(*COVERING))])
-    merged = service.merge(TEXT_A, TEXT_B)
+    merged = service.merge(TEXT_A, TEXT_B, title="Молоко и хлеб")
     assert [(p.title, p.text) for p in merged.parts] == COVERING
-    assert merged.rounds == 1  # дозапрос не понадобился
+    assert merged.rounds == 1  # no follow-up was needed
     assert merged.meta.operation == "merge"
     assert len(merged.metas) == 1
     assert service.last_attempt_ok is True
@@ -457,9 +487,9 @@ def test_merge_returns_parts(monkeypatch) -> None:
 
 
 def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
-    """Merge-промпт (F-23): контракт списка частей с лимитом; оба текста в
-    одном user-сообщении, помечены и в порядке «ранняя → поздняя»."""
-    settings = make_settings(monkeypatch)
+    """The merge prompt (F-23): the parts-list contract with a limit; both texts in
+    one user message, marked and in the "earlier -> later" order."""
+    settings = make_settings(monkeypatch, MERGE_BUDGET_MODE="capped")
     service, recorder = make_service(
         settings, [httpx.Response(200, json=parts_body(*COVERING))]
     )
@@ -470,14 +500,14 @@ def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
     assert "two versions of the same note" in messages[0]["content"]
     assert "state each fact once" in messages[0]["content"]
     assert "do not add anything of your own" in messages[0]["content"]
-    # контракт F-23: список частей, лимит части = мягкий лимит заметки
-    # (из настроек сборки — LSBN-T-26)
-    assert '"parts"' in messages[0]["content"]
+    # F-23 contract: parts by the delimiter line, the part limit = the soft
+    # note limit (from the build settings — LSBN-T-26)
+    assert SPLIT_PARTS_DELIMITER in messages[0]["content"]
     assert f"{get_settings().max_note_chars}-character note limit" in messages[0]["content"]
-    # числового бюджета вывода в промпте нет: потолок держит код, не модель
+    # there is no numeric output budget in the prompt: the code holds the ceiling, not the model
     assert "35000" not in messages[0]["content"]
-    # оба текста в ОДНОМ user-сообщении: ранний — TEXT 1, поздний — TEXT 2;
-    # в конце — подсказка о размере и минимальном числе частей (LSBN-D-13)
+    # both texts in ONE user message: the earlier one is TEXT 1, the later one is TEXT 2;
+    # at the end — a hint about the size and the minimum number of parts (LSBN-D-13)
     assert messages[1]["role"] == "user"
     assert messages[1]["content"].startswith(
         "TEXT 1:\n" + TEXT_A + "\n\nTEXT 2:\n" + TEXT_B
@@ -485,17 +515,18 @@ def test_merge_system_prompt_and_marked_texts(monkeypatch) -> None:
     expected_parts = -(-(len(TEXT_A) + len(TEXT_B)) // settings.max_note_chars)
     assert "SIZE:" in messages[1]["content"]
     assert f"at least {expected_parts} part" in messages[1]["content"]
-    # rest — как у summarize (та же модель и параметры, ARCH §4.7)
-    assert payload["model"] == settings.summary_model
+    # the rest is as in summarize (the same model and parameters, ARCH §4.7)
+    assert payload["model"] == settings.merge_model
     assert payload["stream"] is False
-    assert settings.merge_num_predict == 0  # №49: дефолт кода — авто
-    assert payload["options"]["num_predict"] == 35000  # legacy-потолок слияния
+    assert settings.merge_num_predict == 0  # №49: the code default is auto
+    assert payload["options"]["num_predict"] == 35000  # the legacy merge ceiling
     service.close()
 
 
 def test_merge_long_part_triggers_followup(monkeypatch) -> None:
-    """Часть длиннее лимита (F-23 п. 2): ОДИН дозапрос в том же контексте —
-    исходники → первый ответ → «часть слишком длинная»; максимум 2 раунда."""
+    """A part longer than the limit (F-23 item 2): ONE follow-up in the SAME THREAD
+    (3.10.0, FR-40.1 — exactly four messages), the claim names the part number
+    and the limit; at most 2 rounds."""
     settings = make_settings(monkeypatch)
     long_text = "ф" * (get_settings().max_note_chars + 70)
     service, recorder = make_service(
@@ -505,30 +536,33 @@ def test_merge_long_part_triggers_followup(monkeypatch) -> None:
             httpx.Response(200, json=parts_body(*COVERING)),
         ],
     )
-    merged = service.merge(TEXT_A, TEXT_B)
-    assert recorder.calls == 2  # раунд 1 + дозапрос, третьего нет
+    merged = service.merge(TEXT_A, TEXT_B, title="Молоко и хлеб")
+    assert recorder.calls == 2  # round 1 + follow-up, there is no third
     assert merged.rounds == 2
     assert [(p.title, p.text) for p in merged.parts] == COVERING
     assert len(merged.metas) == 2
-    # дозапрос несёт исходники, первый ответ и причину
+    # the follow-up: system, user with the sources, assistant with the round 1 response,
+    # user with the validator claim
     second = json.loads(recorder.requests[1].read().decode())
-    followup = second["messages"][1]["content"]
-    assert followup.startswith("TEXT 1:\n" + TEXT_A)
-    assert "YOUR ANSWER:" in followup and long_text in followup
+    messages = second["messages"]
+    assert len(messages) == 4
+    assert messages[1]["content"].startswith("TEXT 1:\n" + TEXT_A)
+    assert messages[2]["role"] == "assistant"
+    assert long_text in messages[2]["content"]
+    assert messages[3]["role"] == "user"
     assert (
-        f"exceeds the {get_settings().max_note_chars}-character note limit"
-        in followup
+        f"лимит {get_settings().max_note_chars}, раздели" in messages[3]["content"]
     )
     assert service.last_attempt_ok is True
     service.close()
 
 
 def test_merge_incomplete_after_two_rounds_deferred(monkeypatch) -> None:
-    """Полнота (F-23 п. 4): части теряют содержание исходников — дозапрос;
-    два раунда не помогли — MergeIncompleteError (пара откладывается,
-    молчаливое обрезание запрещено)."""
+    """Completeness (F-23 item 4): the parts lose the content of the sources — a follow-up;
+    two rounds did not help — MergeIncompleteError (the pair is deferred,
+    silent truncation is forbidden)."""
     settings = make_settings(monkeypatch)
-    lossy = [("Молоко", "Купил молоко.")]  # хлеб/магазин/даты потеряны
+    lossy = [("Молоко", "Купил молоко.")]  # bread/shop/dates are lost
     service, recorder = make_service(
         settings,
         [
@@ -538,14 +572,14 @@ def test_merge_incomplete_after_two_rounds_deferred(monkeypatch) -> None:
     )
     with pytest.raises(MergeIncompleteError, match="merge incomplete"):
         service.merge(TEXT_A, TEXT_B)
-    assert recorder.calls == 2  # ровно два раунда
+    assert recorder.calls == 2  # exactly two rounds
     assert service.last_attempt_ok is False
     service.close()
 
 
 def test_merge_parts_within_limit_passed_through(monkeypatch) -> None:
-    """Части в лимите отдаются как есть, без следов усечения (части
-    накрывают исходники — проверка полноты п. 4 проходит с первого раунда)."""
+    """Parts within the limit are returned as is, without traces of truncation (the parts
+    cover the sources — the completeness check of item 4 passes from the first round)."""
     settings = make_settings(monkeypatch)
     covering = (
         ("Молоко", "Купил молоко и хлеб по дороге домой."),
@@ -562,8 +596,11 @@ def test_merge_parts_within_limit_passed_through(monkeypatch) -> None:
 
 
 def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
-    """HTTP-отказ, пустой content, не-JSON и части без title/текста —
-    SummaryError (OFF_CONTRACT): повтор по back-off, не дозапрос."""
+    """An HTTP refusal, an empty content and a non-JSON body — SummaryError: a retry
+    by back-off, not a follow-up. A response without a single part (only the delimiter line)
+    is the `no_parts` violation of the repair cycle (3.10.0: an empty/unparsed response
+    is repaired in the thread, oq-resolutions); without progress —
+    MergeIncompleteError, the pair is deferred."""
     settings = make_settings(monkeypatch)
     service, recorder = make_service(settings, [httpx.Response(500, text="boom")])
     with pytest.raises(SummaryError, match="HTTP 500"):
@@ -574,7 +611,7 @@ def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
     service, _ = make_service(
         make_settings(monkeypatch), [httpx.Response(200, json=_empty_body(""))]
     )
-    with pytest.raises(SummaryError, match="пустой content"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete after"):
         service.merge(TEXT_A, TEXT_B)
 
     service, _ = make_service(
@@ -585,14 +622,14 @@ def test_merge_off_contract_structure_is_summary_error(monkeypatch) -> None:
 
     service, _ = make_service(
         make_settings(monkeypatch),
-        [httpx.Response(200, json=parts_body(("", "текст без названия")))],
+        [httpx.Response(200, json=ok_body(SPLIT_PARTS_DELIMITER))],
     )
-    with pytest.raises(SummaryError, match="нет title или текста"):
+    with pytest.raises(MergeIncompleteError, match="merge incomplete"):
         service.merge(TEXT_A, TEXT_B)
 
 
 def test_merge_empty_argument_value_error(monkeypatch) -> None:
-    """Пустой текст одной из заметок — ValueError до вызова Ollama."""
+    """An empty text of one of the notes — a ValueError before the Ollama call."""
     settings = make_settings(monkeypatch)
     service, recorder = make_service(
         settings, [httpx.Response(200, json=parts_body(*COVERING))]
@@ -600,26 +637,60 @@ def test_merge_empty_argument_value_error(monkeypatch) -> None:
     for pair in (("", TEXT_B), ("   ", TEXT_B), (TEXT_A, ""), (TEXT_A, "  ")):
         with pytest.raises(ValueError, match="пустая"):
             service.merge(*pair)
-    assert recorder.calls == 0  # в сеть ни разу не пошли
+    assert recorder.calls == 0  # never went to the network
     service.close()
 
 
 def test_merge_title_capped_to_five_words(monkeypatch) -> None:
-    """Название части длиннее 5 слов срезается до лимита (прецедент
-    title-догена: обрезка — код, валидация — точка записи)."""
+    """The title of the first part is the title of the earlier note, cut to 5 words.
+
+    In the `parts-by-delimiter` contract there are no titles in the response: the code
+    sets them (the title-dogfood precedent: cutting is code, validation is the write point).
+    """
     settings = make_settings(monkeypatch)
     service, _ = make_service(
         settings,
         [httpx.Response(200, json=parts_body(("одно два три четыре пять шесть", MERGED)))],
     )
-    merged = service.merge(TEXT_A, TEXT_B)
+    merged = service.merge(TEXT_A, TEXT_B, title="одно два три четыре пять шесть")
     assert merged.parts[0].title == "одно два три четыре пять"
     service.close()
 
 
 def test_merge_coverage_fraction() -> None:
-    """merge_coverage: нормализованное покрытие исходников частями — 1.0 на
-    копии, ниже MERGE_COVERAGE_MIN на потере содержания."""
+    """merge_coverage: the normalised coverage of the sources by the parts — 1.0 for
+    a copy, below MERGE_COVERAGE_MIN when content is lost."""
     assert merge_coverage(TEXT_A + "\n" + TEXT_B, [MERGED]) == 1.0
     assert merge_coverage(TEXT_A + "\n" + TEXT_B, ["Купил молоко."]) < MERGE_COVERAGE_MIN
-    assert merge_coverage("ок да", ["что-то совсем другое"]) == 1.0  # нет значимых токенов
+    assert merge_coverage("ок да", ["что-то совсем другое"]) == 1.0  # no significant tokens
+
+
+# --- C-1: the empty runaway stays a refusal (invariant I-13) -------------------
+
+
+@pytest.mark.parametrize("thinking", [None, "долго рассуждал о заметке"])
+def test_empty_runaway_is_a_summary_error(monkeypatch, thinking) -> None:
+    """C-1: `length` + empty content in `unlimited` is a SummaryError.
+
+    Without the fix the service returned `text=''` with `stop_reason='runaway'`
+    and the worker saved an empty summary with the status `ok` (the review's
+    reproduction). The exception keeps the base contract for the not-yet
+    migrated callers: the note stays `pending`, no `UPDATE notes` is issued.
+    """
+    settings = make_settings(monkeypatch, SUMMARIZE_BUDGET_MODE="unlimited")
+    body = {
+        "model": "lfm2.5:latest",
+        "message": {"role": "assistant", "content": ""},
+        "done": True,
+        "done_reason": "length",
+    }
+    if thinking is not None:
+        body["message"]["thinking"] = thinking
+    service, _ = make_service(settings, [httpx.Response(200, json=body)])
+    with pytest.raises(SummaryError) as excinfo:
+        service.summarize(NOTE)
+    assert excinfo.value.outcome == SlotOutcome.TIMEOUT  # outcome_for("runaway")
+    assert excinfo.value.meta is not None
+    assert excinfo.value.meta.stop_reason == "runaway"
+    assert service.last_attempt_ok is False
+    service.close()

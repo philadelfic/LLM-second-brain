@@ -26,9 +26,18 @@
       (`EmbeddingError`) there is no signal and the loop honestly goes into a wait
       with back-off (a failure is not progress, arch §3.2: the recheck gives no
       idle storm).
-    - **the summary job** (`build_summary_job`): title generation (migration, title
-      IS NULL) → summarize → merge (duplicate merging) → classification → node
-      description. The notify wakes this loop (save/update). A note's ready summary
+    - **the summary cycle** (`build_title_job`/`build_summarize_job`/
+      `build_merge_job`, release 3.9.0 LSBN-S-6): title generation (migration,
+      title IS NULL) → summarize → merge (duplicate merging) → classification →
+      node description. The chain is the INTENDED order of the jobs, not a
+      guarantee: the three loops are independent, and the summary does NOT
+      wait for the title — a title-less note gets its summary right away.
+      Release 3.9.0 only ATTEMPTED the title first (the cycle was one job,
+      `title` → `summarize` → `merge`), and the order of the two writes was a
+      race there too. LSBN-S-21 (fix cycle 2): 3.10.0 keeps the behaviour of
+      3.9.0 — the stricter rule of the fix cycle 1 was reverted after the
+      review. The notify wakes the summarize loop (save/update) and the
+      title loop (a note without a title). A note's ready summary
       wakes the `nodes` loop too (`notify_nodes_pending`, lsb-0012, modeled on
       `notify_links_pending` after vectorization): its `reclass` task is placed at
       the moment of duplicate stitching, while the merged note's summary is still
@@ -82,10 +91,12 @@
 
     Title generation (decision #9): notes with `title IS NULL` (only migration
     ones — new notes always have a title) → a thinking call of the summary slot
-    (think per the flag, like summarization); the result is trimmed to
-    TITLE_MAX_WORDS words mechanically; the title is written; the queue is filled
-    only by migration and empties after processing. The generation prompt is baked
-    into the worker (TITLE_PROMPT), never created by a file.
+    (think per the flag, like summarization); release 3.10.0: the answer is
+    validated (≤ TITLE_MAX_WORDS words, no markdown, no quotes) and repaired in
+    the same thread — the title is written only when it is VALID; a cycle
+    quarantine freezes the note-carrier row (attention). The queue is filled
+    only by migration and empties after processing. The generation prompt is
+    baked into SummaryService.title (TITLE_PROMPT), never created by a file.
 
     Guarantees:
     - a failure of any external server does not spoil the data: the status stays
@@ -138,6 +149,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import sqlite3
@@ -145,7 +157,12 @@ from typing import TYPE_CHECKING
 import threading
 import time
 
-from app.config import TITLE_MAX_WORDS, Settings
+from app.config import Settings
+from app.observability import (
+    OPERATION_API_KEY_FIELDS,
+    mask_secrets,
+    secret_values,
+)
 from app.services import history
 from app.services import jobs
 from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
@@ -163,31 +180,30 @@ from app.services.jobs import (
     JobSpec,
     build_job_specs,
     gated_queue_stat,
-    next_interval,
     queue_snapshot,
     run_loop,
 )
+from app.services.jobs import next_interval  # noqa: F401  - re-export kept for the queue-contract test (tests/test_jobs.py)
 from app.services.judge import Judge, JudgeError
 from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.operations import (
     OPERATION_REGISTRY,
-    SLOT_MODEL_OPERATION,
     breaker_key,
     pause_after,
     pause_sec,
-    slot_model,
 )
 from app.services.promotion import PromotionService
 from app.services.slot_breaker import SlotBreaker
 from app.services.slot_budget import slot_config_fingerprint
 from app.services.slot_outcome import SlotOutcome, outcome_of
+from app.services.validators import Violation
 
 if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
+from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
-    MERGE_MAX_ROUNDS,
     MergeIncompleteError,
     Summarizer,
     SummaryError,
@@ -219,22 +235,22 @@ EXPIRATION_JOB = "expiration"
 # The "node order" job (lsb-0011-01): sweeping the accumulated `default`.
 NODES_JOB = "nodes"
 
-# The split jobs of the summary cycle (release 3.9.0, LSBN-S-6): in the
-# `operation` mode the single `summary` job (title-gen → summarize → merge)
-# is cut into three jobs — one per operation. Each job has its own queue,
-# its own signal and its own breaker; in the `legacy` mode (the default)
-# the whole cycle stays in the `summary` job, as before.
+# The split jobs of the summary cycle (release 3.9.0, LSBN-S-6): the single
+# `summary` job (title-gen → summarize → merge) is cut into three jobs — one
+# per operation. Each job has its own queue, its own signal and its own
+# breaker. The mode of the slot layer is ONE (release 3.10.0, LSBN-S-21) —
+# there is no other form of the cycle.
 TITLE_JOB = "title"
 SUMMARIZE_JOB = "summarize"
 MERGE_JOB = "merge"
 
-# The jobs' LLM slots (#39, arch §6.2): the breaker lives on the SLOT, not the job —
-# the summary slot is shared by summarization/merge/classification/descriptions and the
-# `nodes` sweep; the judge slot — the dedup judge and the structure judge.
+# The values of the OLD slot groups (release 3.9.0, LSBN-S-14): they are the
+# values of the live base (`worker_jobs.slot` still carries them) — the reader
+# and the migration of the values know them. The slot layer itself is GONE
+# (LSBN-S-21, 3.10.0): the breaker of an operation is its own.
 SLOT_EMBEDDING = "embedding"
 SLOT_SUMMARY = "summary"
 SLOT_JUDGE = "judge"
-SLOT_NAMES = (SLOT_EMBEDDING, SLOT_SUMMARY, SLOT_JUDGE)
 
 # The `nodes` slot's job name after stitching (lsb-0012, arch §3.5): the merged
 # note may live in ANY node — the `default` sweep will not find it, so
@@ -307,6 +323,12 @@ _OPERATION_JOB_NAMES = {
 # the summary family (title/summarize/merge) any more: the family goes.
 _DECISION_BLOCKED_OPERATIONS = ("judge", "classify")
 
+# The secrets of the OPERATIONS that must never reach a journal text (LSBN-S-21,
+# 3.10.0). The list itself lives in `observability` (the mask is a pure function
+# there); the NAME stays here — the modules that imported it from the worker
+# keep working.
+_OPERATION_API_KEY_FIELDS: tuple[str, ...] = OPERATION_API_KEY_FIELDS
+
 # A task row → the operation that owns it (release 3.9.0, LSBN-S-7): the
 # attention state is counted and reset per OPERATION in the `operation` mode
 # (a title failure must not clear the attention of a summarize pair). The
@@ -328,7 +350,72 @@ _OPERATION_BY_TASK: dict[tuple[str, str], str] = {
     # group.
     (MERGE_JOB, "merge"): MERGE_JOB,
     ("classify", NODES_RECLASS_KIND): "classify",
+    # The note-carrier rows (release 3.10.0, P-17/D-4; the design §4.5, "обязательная
+    # регистрация"): `_quarantine_note` writes the quarantine carrier of summarize,
+    # title and the classify sweep with slot = kind = operation. The pair MUST be
+    # known here: otherwise the repeated forward run of the slot migration reads it
+    # as "unknown" and stamps attention on the carriers — they would hang forever
+    # in the "requires attention" lists. The registration makes the migration SKIP
+    # the carriers ("a known pair the map does not migrate") and makes the owner of
+    # a carrier row resolve to the operation itself.
+    (SUMMARIZE_JOB, SUMMARIZE_JOB): SUMMARIZE_JOB,
+    (TITLE_JOB, TITLE_JOB): TITLE_JOB,
+    ("classify", "classify"): "classify",
 }
+
+# The operations whose quarantine carrier is a NOTE-carrying row (release 3.10.0,
+# P-17/D-4; the design §4.5): summarize, title and the classify sweep have no task
+# rows of their own — the quarantine freezes a `worker_jobs` row written by
+# `_quarantine_note` (slot = kind = operation, note_id). A released row whose pair
+# belongs to this set IS a carrier: nobody processes it, so `_release_attention`
+# CLOSES it (`status = 'done'`) instead of leaving a `pending` row that would hang
+# forever (the purge removes only `done`). The rows of other kinds keep the
+# unchanged `_release_attention` behavior.
+_NOTE_CARRIER_OPS = frozenset({"summarize", "title", "classify"})
+
+
+def _note_carrier_free_sql(operation: str, note_ref: str = "notes.id") -> str:
+    """The SQL fragment "the note has no frozen carrier row of `operation`".
+
+            The ONE predicate of the quarantine carriers (release 3.10.0, P-17/D-4;
+            the design §4.5, "одним фрагментом SQL во всех местах"): a note frozen
+            by a carrier (`slot = kind = operation`, `status = 'pending'`,
+            `attention_at IS NOT NULL`) is not taken by the loop and is not counted
+            in `pending` — the work waits for a human. The readers: the summarize/
+            title loop samples, `_NODES_CLASSIFY_SELECT`, the pre-sleep rechecks
+            (`_summary_queue_empty`) and the queue counters. `operation` comes from
+            this module's own constants — inlined as a literal (the module's
+            existing style: `'summary'`/`'judge'` literals in the queue SQL);
+            `note_ref` — the note id reference of the OUTER query, qualified
+            (`notes.id` — every reader of this module selects `notes` without an
+            alias; the qualification is mandatory: the bare `id` inside the
+            subquery would resolve to `worker_jobs.id`, not to the outer note).
+    """
+    if operation not in _NOTE_CARRIER_OPS:
+        # An out-of-set value would build a carrier pair (slot = kind = value)
+        # that `_release_attention` does not recognize as a carrier — the row
+        # would hang `pending` forever after the release (review N-3).
+        raise ValueError(f"unsupported carrier operation: {operation!r}")
+    return (
+        "NOT EXISTS (SELECT 1 FROM worker_jobs q "
+        f"WHERE q.slot = '{operation}' AND q.kind = '{operation}' "
+        f"AND q.note_id = {note_ref} "
+        "AND q.status = 'pending' AND q.attention_at IS NOT NULL)"
+    )
+
+
+def _note_text_fingerprint(text: str | None) -> str | None:
+    """The fingerprint of a note's text (release 3.10.0, P-17/D-4).
+
+            The short digest stored in a carrier row's payload: the edit protocol
+            of `process_summary_pending` compares the stored fingerprint with the
+            note's CURRENT text and releases the carrier on a mismatch
+            (`reason = edit`). A digest, not the text itself — the payload keeps
+            diagnostics, not a copy of the note.
+    """
+    if text is None:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 # The migration of `worker_jobs.slot` to the operation names (release 3.9.0,
 # LSBN-S-14; the design, B5): the pair (slot, kind) -> the operation name.
@@ -351,41 +438,16 @@ SLOT_MIGRATION_REVERSE: dict[str, str] = {
 # The journal event of the migration (`slot_migrated`).
 SLOT_MIGRATION_EVENT = "slot_migrated"
 
+# The journal event of a FAILED migration at the start (`slot_migration_failed`).
+# The failure must be distinguishable from the success BY THE NAME of the event
+# (the style of the worker's journal: `promotion_failed`, `classify_crashed`).
+SLOT_MIGRATION_FAILED_EVENT = "slot_migration_failed"
+
 # The meta key of the forward run: the ids of the rows it moved — the reverse
 # restores exactly them ("only the rows that were moved forward", the design,
 # B5). The meta table is the project's stamp table (the embedding meta, the
 # slot config fingerprint) — the schema of `worker_jobs` does not change.
 SLOT_MIGRATION_META_KEY = "slot_migration_forward"
-
-
-# The legacy slot groups of the DEPRECATED aggregates in `/health.slots`
-# (release 3.9.0, LSBN-S-15; the design, B6). The order — the historical order
-# of the slot keys (the consumer reads them by name, the order is the stable
-# one of the `legacy` form).
-SLOT_GROUP_ORDER: tuple[str, ...] = (
-    SLOT_EMBEDDING,
-    SLOT_SUMMARY,
-    SLOT_JUDGE,
-    SLOT_DECISION,
-)
-
-
-def slot_group_operations() -> dict[str, tuple[str, ...]]:
-    """The operations of every legacy slot group (the deprecated aggregates).
-
-            Release 3.9.0 (LSBN-S-15): the group of an operation is the field
-            `legacy_slot` of its registry spec — the same mapping the `legacy`
-            mode reads the breakers by (`operations.breaker_key`). The order of
-            the operations inside a group — the registry's order (the contract
-            of `/health.operations`).
-
-    """
-    groups: dict[str, list[str]] = {}
-    for name, spec in OPERATION_REGISTRY.items():
-        if not spec.legacy_slot:
-            continue
-        groups.setdefault(spec.legacy_slot, []).append(name)
-    return {group: tuple(names) for group, names in groups.items()}
 
 
 def _oldest_of(*ages: object) -> int | None:
@@ -400,19 +462,18 @@ def _oldest_of(*ages: object) -> int | None:
     return max(values) if values else None
 
 
-def slot_values_for_queue(slot: str, kind: str, mode: str) -> tuple[str, ...]:
-    """The slot values a queue is read under (the `operation` mode reads both).
+def slot_values_for_queue(slot: str, kind: str) -> tuple[str, ...]:
+    """The slot values a queue is read under (the operation's own rule).
 
             Release 3.9.0 (LSBN-S-14): the rows keep their legacy slot value
             until the migration of `worker_jobs.slot`; the migration moves them
-            to the operation name. The `operation` mode therefore reads BOTH
-            values — the new mode accepts the old and the new ones (the design,
-            B5), so the migration orphans no task and the work is not lost.
-            The `legacy` mode reads the legacy value only (as before — the
-            migration does not run there).
+            to the operation name. The reader therefore reads BOTH values — the
+            new mode accepts the old and the new ones (the design, B5), so the
+            migration orphans no task and the work is not lost.
+
+            LSBN-S-21 (3.10.0): the mode is one — the reader covers both forms
+            always.
     """
-    if mode != SLOT_MODEL_OPERATION:
-        return (slot,)
     operation = SLOT_MIGRATION_MAP.get((slot, kind))
     if operation is None or operation == slot:
         return (slot,)
@@ -585,8 +646,8 @@ def _forward_slots(conn: sqlite3.Connection) -> dict:
         unknown.append(int(row["id"]))
     migrated = 0
     moved_ids: list[int] = []
-    for (legacy_slot, kind), operation in SLOT_MIGRATION_MAP.items():
-        if operation == legacy_slot:
+    for (old_slot, kind), operation in SLOT_MIGRATION_MAP.items():
+        if operation == old_slot:
             # The identity mapping ('judge','dedup' -> 'judge'): the rows
             # already carry the operation name — there is nothing to move.
             continue
@@ -596,12 +657,12 @@ def _forward_slots(conn: sqlite3.Connection) -> dict:
             int(row["id"])
             for row in conn.execute(
                 "SELECT id FROM worker_jobs WHERE slot = ? AND kind = ?",
-                (legacy_slot, kind),
+                (old_slot, kind),
             ).fetchall()
         ]
         cursor = conn.execute(
             "UPDATE worker_jobs SET slot = ? WHERE slot = ? AND kind = ?",
-            (operation, legacy_slot, kind),
+            (operation, old_slot, kind),
         )
         migrated += int(cursor.rowcount or 0)
         moved_ids.extend(ids)
@@ -636,11 +697,11 @@ def _restore_slot_row(conn: sqlite3.Connection, job_id: int) -> int:
     ).fetchone()
     if row is None:
         return 0
-    legacy_slot = SLOT_MIGRATION_REVERSE.get(row["kind"])
+    old_slot = SLOT_MIGRATION_REVERSE.get(row["kind"])
     operation = _OPERATION_BY_KIND.get(row["kind"])
-    if legacy_slot is None or operation is None:
+    if old_slot is None or operation is None:
         return 0
-    if legacy_slot == operation:
+    if old_slot == operation:
         return 0  # the identity mapping — nothing to restore
     if row["slot"] != operation:
         return 0  # the row does not carry the operation name
@@ -648,7 +709,7 @@ def _restore_slot_row(conn: sqlite3.Connection, job_id: int) -> int:
         return 0  # a frozen row is not touched
     cursor = conn.execute(
         "UPDATE worker_jobs SET slot = ? WHERE id = ? AND attention_at IS NULL",
-        (legacy_slot, job_id),
+        (old_slot, job_id),
     )
     return int(cursor.rowcount or 0)
 
@@ -693,12 +754,11 @@ def migrate_slots(settings: Settings, reverse: bool = False) -> dict:
             attention (`attention_at`) — the "hanging" task is visible and is
             not lost silently.
 
-            The ORDER (the design, B5): the new mode reads the old AND the new
-            values (the reader covers both pairs), THEN the migration runs,
-            THEN the flag is switched. While the flag is `legacy` the migration
-            does NOT run — the values in the DB stay the old ones and the
-            queues are read as before. The migration is called EXPLICITLY
-            (never at the start of the service).
+            LSBN-S-21 (3.10.0): the mode of the slot layer is ONE — the
+            migration is not switched off any more: the old values of the live
+            base (`summary`/`nodes`) are translated into the operation names
+            ALWAYS. The reader covers both forms in any case (the design, B5),
+            so the migration orphans no task.
 
             Idempotent: the UPDATE moves the rows once; a repeated run changes
             nothing and writes no second journal record. The journal record —
@@ -714,17 +774,6 @@ def migrate_slots(settings: Settings, reverse: bool = False) -> dict:
             `attention`, `unknown`.
     """
     direction = "reverse" if reverse else "forward"
-    if slot_model(settings) != SLOT_MODEL_OPERATION:
-        # The flag decides (the design, B5): in the `legacy` mode the values in
-        # the DB stay the old ones — the migration does not run.
-        return {
-            "direction": direction,
-            "skipped": True,
-            "reason": "legacy_mode",
-            "migrated": 0,
-            "attention": 0,
-            "unknown": 0,
-        }
     ensure_worker_jobs_schema(settings)
     with session(settings) as conn, transaction(conn):
         if reverse:
@@ -746,6 +795,41 @@ def migrate_slots(settings: Settings, reverse: bool = False) -> dict:
             },
         )
     return counters
+
+
+def migrate_slots_at_startup(settings: Settings) -> dict:
+    """The migration of `worker_jobs.slot` at the start of the contour.
+
+            LSBN-S-21 (3.10.0, S-19d9): the canon (3.3.3-Services:64; 4.4:28;
+            6.5:31) describes the migration as automatic: it runs at the start
+            of the contour, in a transaction, idempotently; the event
+            `slot_migrated` and the stamp `slot_migration_forward` go into the
+            journal. The counters of `migrate_slots` are returned.
+
+            A failure is NOT fatal: the reader of the queue covers both forms
+            (the work is not lost) - the start continues with a WARN.
+    """
+    try:
+        return migrate_slots(settings)
+    except Exception as exc:  # noqa: BLE001 - the start must survive it
+        logging.getLogger("app").warning(
+            "worker_jobs.slot: the migration at the start failed",
+            extra={
+                "event": SLOT_MIGRATION_FAILED_EVENT,
+                "job": "migration",
+                "direction": "forward",
+                "reason": "error",
+                "error": str(exc),
+            },
+        )
+        return {
+            "direction": "forward",
+            "skipped": 0,
+            "reason": "error",
+            "migrated": 0,
+            "attention": 0,
+            "unknown": 0,
+        }
 
 
 def _call_meta_fields(meta: ChatMeta) -> dict[str, object]:
@@ -822,6 +906,7 @@ _NODES_CLASSIFY_SELECT = (
     "WHERE namespace = 'default' AND deleted_at IS NULL "
     "AND node_order_at IS NULL AND classified_at IS NULL "
     "AND summary_status = 'ok' AND summary IS NOT NULL AND summary <> '' "
+    f"AND {_note_carrier_free_sql('classify')} "
     "ORDER BY updated_at DESC, id DESC LIMIT ?"
 )
 
@@ -856,10 +941,10 @@ def _nodes_queue_stat_sql(slot_values: tuple[str, ...] = (NODES_JOB,)) -> str:
             too. The `:threshold` parameter — the auto-move threshold
             (`NAMESPACE_AUTO_MOVE_MIN_CONFIDENCE`).
 
-            Release 3.9.0 (LSBN-S-14): the `reclass` tasks are read under the slot
-            values of the mode — the legacy value and the operation name in the
-            `operation` mode (the migration of `worker_jobs.slot` moves the rows
-            from one to the other; the reader covers both). The slot values are
+            Release 3.9.0 (LSBN-S-14): the `reclass` tasks are read under BOTH
+            slot values — the old value and the operation name (the migration of
+            `worker_jobs.slot` moves the rows from one to the other; the reader
+            covers both). The slot values are
             bound as `:slot0`, `:slot1`, ... — the caller passes them.
     """
     slot_bindings = ", ".join(f":slot{index}" for index in range(len(slot_values)))
@@ -888,11 +973,15 @@ def _nodes_queue_stat_sql(slot_values: tuple[str, ...] = (NODES_JOB,)) -> str:
         "AND node_order_at IS NULL AND hint_path IS NOT NULL "
         "AND confidence >= :threshold"
     )
+    # The carrier predicate (release 3.10.0, P-17/D-4): a note frozen by the
+    # classify sweep's carrier is not the pool's work — it waits for a human and
+    # is not counted (`pending`) either.
+    classifier_free = f"AND {_note_carrier_free_sql('classify')}"
     classifier_pool = (
         "SELECT COUNT(*) FROM notes WHERE namespace = 'default' "
         "AND deleted_at IS NULL AND node_order_at IS NULL "
         "AND classified_at IS NULL AND summary_status = 'ok' "
-        "AND summary IS NOT NULL AND summary <> ''"
+        f"AND summary IS NOT NULL AND summary <> '' {classifier_free}"
     )
     classifier_age = (
         "SELECT MAX(CAST(strftime('%s','now') AS INTEGER) "
@@ -900,7 +989,7 @@ def _nodes_queue_stat_sql(slot_values: tuple[str, ...] = (NODES_JOB,)) -> str:
         "WHERE namespace = 'default' AND deleted_at IS NULL "
         "AND node_order_at IS NULL AND classified_at IS NULL "
         "AND summary_status = 'ok' AND summary IS NOT NULL "
-        "AND summary <> ''"
+        f"AND summary <> '' {classifier_free}"
     )
     return (
         "SELECT "
@@ -916,7 +1005,8 @@ def _nodes_queue_stat_sql(slot_values: tuple[str, ...] = (NODES_JOB,)) -> str:
 # The title-generation prompt (decision #9): BAKED INTO SummaryService.title
 # (follow-up 6b — the Summarizer protocol gained the title method; there used to be a
 # dead duplicate of the constant here; generation ran with the summarization prompt).
-# A thinking call of the summary slot; trimming to TITLE_MAX_WORDS — the worker's mechanics.
+# A thinking call of the summary slot; release 3.10.0: the shape of the answer
+# is the title validator's business (repair in the same thread).
 
 
 def _embed_input(title: str | None, text: str) -> str:
@@ -1022,11 +1112,9 @@ class BackgroundWorker:
         # SLOT_PAUSE_AFTER (auth opens immediately). The state is in process
         # memory: no restart survival needed (the slot configuration
         # is re-evaluated by the startup check, arch §13.2).
-        # Release 3.9.0 (LSBN-S-5): the KEY of the breaker is the operation in
-        # the `operation` mode (`SLOT_MODEL=operation`) — one breaker per
-        # operation; in the `legacy` mode the key stays the slot group (the
-        # historical behaviour). The mode is read through the ONE switch
-        # (`_mode`), never inlined.
+        # Release 3.9.0 (LSBN-S-5): the KEY of the breaker is the operation —
+        # one breaker per operation. Release 3.10.0 (LSBN-S-21): the mode of
+        # the slot layer is ONE — there is no other form of the key.
         self._breakers: dict[str, SlotBreaker] = self._build_breakers(settings)
         self._stopping = False
         # The "a note with a pending vector appeared" signal — wakes the embedding loop
@@ -1128,26 +1216,12 @@ class BackgroundWorker:
         """The areas job's current interval (diagnostics, tests, substrate 3.0.0)."""
         return self._backoff[AREAS_JOB].interval
 
-    def _mode(self) -> str:
-        """The active model of the slot layer: `legacy` | `operation`.
-
-                The ONE switch of the release 3.9.0 (the design, B2): every
-                point that depends on the mode reads this value — the flag
-                lives in `Settings` (`SLOT_MODEL`) and is read once (the
-                settings are frozen).
-
-        """
-        return slot_model(self._settings)
-
     def _operation_slot(self, operation: str) -> str:
-        """The breaker key of an operation: the operation itself in the
-        `operation` mode, the slot group in the `legacy` mode.
+        """The breaker key of an operation: the operation itself.
 
-                The ONE point where the slot of an operation is resolved (the
-                design, B2): the `legacy` mode keeps the slot group (one
-                breaker per group — the historical behaviour), the `operation`
-                mode gives every operation its own breaker. The registry's
-                `breaker_key` is the mapping (S-5).
+                The ONE point where the breaker key of an operation is resolved
+                (LSBN-S-21, 3.10.0): every operation owns its breaker — the
+                registry's `breaker_key` is the mapping.
 
         """
         return breaker_key(operation, self._settings)
@@ -1155,9 +1229,9 @@ class BackgroundWorker:
     def _operation_service(self, operation: str) -> object | None:
         """The service behind an operation — the probe map (LSBN-S-7).
 
-                The breaker key of the `operation` mode is the OPERATION name,
-                so the knock (the probe) must find the service by the
-                operation and not by the slot group: the summarizer serves
+                The breaker key of an operation is the OPERATION name, so the
+                knock (the probe) must find the service by the operation and
+                not by a slot group: the summarizer serves
                 `summarize`/`title`/`merge`/`split`, the dedup judge serves
                 `judge`, the structural judge serves `structure_judge`, the
                 classifier serves `classify`, the promoter serves `describe`,
@@ -1166,37 +1240,27 @@ class BackgroundWorker:
                 caller answers `CHECK_OK` (the precedent of an absent
                 service).
 
-                The `legacy` mode keeps the slot map (`embedding`/`summary`/
-                `judge`) — the probe of a slot group is the service of that
-                group, as before.
-
         """
-        if self._mode() == SLOT_MODEL_OPERATION:
-            if operation in (SUMMARIZE_JOB, TITLE_JOB, MERGE_JOB, "split"):
-                return self._summarizer
-            if operation == SLOT_JUDGE:
-                return self._judge
-            if operation == "structure_judge":
-                # Release 3.9.0 (LSBN-S-8): the structural judge is a service of
-                # its own (it lives inside the promotion trigger) — the dedup
-                # judge is a different operation with its own breaker. No
-                # trigger (a test mode) — the dedup judge, as before.
-                structure_judge = self._structure_judge()
-                return structure_judge if structure_judge is not None else self._judge
-            if operation == "classify":
-                return self._classifier
-            if operation == "describe":
-                return self._promoter
-            if operation == "embed":
-                return self._embedding
-            if operation == SLOT_DECISION:
-                return self._decision
-            return None
-        return {
-            SLOT_EMBEDDING: self._embedding,
-            SLOT_SUMMARY: self._summarizer,
-            SLOT_JUDGE: self._judge,
-        }.get(operation)
+        if operation in (SUMMARIZE_JOB, TITLE_JOB, MERGE_JOB, "split"):
+            return self._summarizer
+        if operation == SLOT_JUDGE:
+            return self._judge
+        if operation == "structure_judge":
+            # Release 3.9.0 (LSBN-S-8): the structural judge is a service of
+            # its own (it lives inside the promotion trigger) — the dedup
+            # judge is a different operation with its own breaker. No
+            # trigger (a test mode) — the dedup judge, as before.
+            structure_judge = self._structure_judge()
+            return structure_judge if structure_judge is not None else self._judge
+        if operation == "classify":
+            return self._classifier
+        if operation == "describe":
+            return self._promoter
+        if operation == "embed":
+            return self._embedding
+        if operation == SLOT_DECISION:
+            return self._decision
+        return None
 
     def _structure_judge(self) -> object | None:
         """The structural judge service (the `structure_judge` operation).
@@ -1208,29 +1272,25 @@ class BackgroundWorker:
         return getattr(self._promoter, "structure_judge", None)
 
     def _task_operation(self, slot: str, kind: str | None = None) -> str:
-        """The owner of a task row: the operation in the `operation` mode, the
-                slot group in the `legacy` mode.
+        """The owner of a task row: the operation.
 
                 The attention state is per PAIR (a `worker_jobs` row), but the
-                wholesale reset ("the reason is gone") is per breaker key: in
-                the `operation` mode that is the operation — a title failure
-                must not clear the attention of a summarize pair (LSBN-S-7).
+                wholesale reset ("the reason is gone") is per breaker key: that
+                is the operation — a title failure must not clear the attention
+                of a summarize pair (LSBN-S-7).
 
         """
-        if self._mode() != SLOT_MODEL_OPERATION:
-            return slot
         return _OPERATION_BY_TASK.get((slot, kind or ""), slot)
 
     def _queue_slot_values(self, slot: str, kind: str) -> tuple[str, ...]:
-        """The slot values a queue is read under (the mode's own rule).
+        """The slot values a queue is read under.
 
-                Release 3.9.0 (LSBN-S-14): the `operation` mode reads both the
-                legacy value and the operation name — the rows keep the legacy
-                value until the migration of `worker_jobs.slot`, and the
-                migration moves them to the operation name. The `legacy` mode
-                reads the legacy value only (as before).
+                Release 3.9.0 (LSBN-S-14): the reader covers both the legacy
+                value and the operation name — the rows keep the legacy value
+                until the migration of `worker_jobs.slot`, and the migration
+                moves them to the operation name.
         """
-        return slot_values_for_queue(slot, kind, self._mode())
+        return slot_values_for_queue(slot, kind)
 
     def _task_slot(self, slot: str, kind: str) -> str:
         """The slot value a NEW task row is written with.
@@ -1245,27 +1305,18 @@ class BackgroundWorker:
                 value — the work is not lost (the same rule as for the
                 "hanging" rows of the migration).
 
-                The `legacy` mode writes the slot group, as before — the legacy
-                mode changes in nothing.
         """
-        if self._mode() != SLOT_MODEL_OPERATION:
-            return slot
         return _OPERATION_BY_TASK.get((slot, kind), slot)
 
     def _job_name(self, operation: str) -> str:
-        """The job name of an operation: the operation's own job in the
-        `operation` mode (`title`/`summarize`/`merge`), the legacy `summary`
-        job in the `legacy` mode (one job for the whole cycle).
+        """The job name of an operation: the operation's own job.
 
                 The journal field `job` and the breaker key travel together:
-                in the `legacy` mode the whole summary family belongs to the
-                `summary` job and to the `summary` slot group; in the
-                `operation` mode every operation is a job of its own.
+                every operation is a job of its own (`title`/`summarize`/
+                `merge`).
 
         """
-        if self._mode() == SLOT_MODEL_OPERATION:
-            return operation
-        return SUMMARY_JOB
+        return operation
 
     def _breaker_paused(self, key: str) -> bool:
         """Is the breaker under the key paused right now? No breaker under the
@@ -1285,12 +1336,11 @@ class BackgroundWorker:
     def _operation_blocked(self, operation: str) -> bool:
         """Is the operation's work blocked for its loop?
 
-                The breaker of the operation (its own key in the `operation`
-                mode) plus the decision rule (no39-05): with the decision slot
-                unavailable and the fallback off, the operations whose path
-                goes through the decision slot wait — the classifier walks
-                into the decision slot. The `legacy` mode keeps the whole
-                summary cycle under one rule (as before the split).
+                The breaker of the operation (its own key) plus the decision
+                rule (no39-05): with the decision slot unavailable and the
+                fallback off, the operations whose path goes through the
+                decision slot wait — the classifier walks into the decision
+                slot.
 
         """
         return self._slot_blocked(self._operation_slot(operation))
@@ -1309,25 +1359,16 @@ class BackgroundWorker:
                 stays unclassified (the sweep of the `nodes` job takes it
                 later), the reclass task stays `pending`.
 
-                The `legacy` mode: False — the shared breaker of the `summary`
-                slot group is read by the gate of the job (as before): the
-                pause stopped the `summary` job as a whole, and it still does
-                (the classifier is not called, but the job is not the one
-                that is gated by the `classify` operation there).
-
         """
-        if self._mode() != SLOT_MODEL_OPERATION:
-            return False
         return self._operation_blocked("classify")
 
     def _build_breakers(self, settings: Settings) -> dict[str, SlotBreaker]:
-        """The breaker dictionary: one breaker per SLOT GROUP (`legacy` mode)
-        or one per OPERATION (`operation` mode).
+        """The breaker dictionary: one breaker per OPERATION.
 
-                The thresholds of the `operation` mode are the per-operation
-                ones (base + override: `<OP>_PAUSE_AFTER`/`<OP>_PAUSE_SEC`,
-                else the global base); the `legacy` mode keeps the global
-                values of the slot group.
+                The thresholds are the per-operation ones (base + override:
+                `<OP>_PAUSE_AFTER`/`<OP>_PAUSE_SEC`, else the global base).
+                The breakers of the operations are isolated: a failure of one
+                operation never touches the breaker of a neighbour.
 
                 Release 3.9.0 (LSBN-S-13): the `decision` operation is NOT
                 here — its breaker lives in the decision SERVICE (arch §13.8,
@@ -1338,23 +1379,14 @@ class BackgroundWorker:
                 assembled from the service (`_decision_operation_health`).
 
         """
-        if self._mode() == SLOT_MODEL_OPERATION:
-            return {
-                operation: SlotBreaker(
-                    operation,
-                    pause_sec(operation, settings),
-                    open_after=pause_after(operation, settings),
-                )
-                for operation in OPERATION_REGISTRY
-                if operation != SLOT_DECISION
-            }
         return {
-            name: SlotBreaker(
-                name,
-                settings.slot_pause_sec,
-                open_after=settings.slot_pause_after,
+            operation: SlotBreaker(
+                operation,
+                pause_sec(operation, settings),
+                open_after=pause_after(operation, settings),
             )
-            for name in SLOT_NAMES
+            for operation in OPERATION_REGISTRY
+            if operation != SLOT_DECISION
         }
 
     def stop(self) -> None:
@@ -1395,13 +1427,12 @@ class BackgroundWorker:
                     signal — at the merge job's creation.
         """
         self._summary_event.set()
-        if self._mode() == SLOT_MODEL_OPERATION:
-            # The split summary cycle (release 3.9.0, LSBN-S-6): the signal
-            # wakes the title loop too — a saved note without a title (the
-            # migration path) waits for the title operation, and the note
-            # service knows only one "summary pending" signal. The merge loop
-            # has its own signal — at the merge job's creation.
-            self._title_event.set()
+        # The split summary cycle (release 3.9.0, LSBN-S-6): the signal wakes
+        # the title loop too — a saved note without a title (the migration
+        # path) waits for the title operation, and the note service knows only
+        # one "summary pending" signal. The merge loop has its own signal — at
+        # the merge job's creation.
+        self._title_event.set()
 
     def notify_merge_pending(self) -> None:
         """Wake the merge loop: a merge job appeared.
@@ -1489,6 +1520,13 @@ class BackgroundWorker:
                     independent: the interval and draining are separate (a `BackoffState`
                     per job).
         """
+        # LSBN-S-21 (3.10.0, S-19d9): the migration of `worker_jobs.slot`
+        # runs at the start of the contour (the canon 3.3.3-Services:64):
+        # the legacy rows of the live base (`summary`/`nodes`) become the
+        # operation names. Idempotent - the second start changes nothing
+        # and writes no second journal record. A failure is not fatal: the
+        # reader of the queue covers both forms (the work is not lost).
+        await asyncio.to_thread(migrate_slots_at_startup, self._settings)
         specs = build_job_specs(self, self._settings)
         await asyncio.gather(
             *(
@@ -1510,13 +1548,12 @@ class BackgroundWorker:
                     middleware of the "warn your human" hint. The full `/health.slots`
                     surface and queue observability — the no39-03 brief.
 
-                    Release 3.9.0 (LSBN-S-13): in the `operation` mode the
-                    `decision` operation's breaker lives in the service (§13.8)
-                    — its own snapshot is added here, so no operation is lost in
-                    the hint. The `legacy` mode is unchanged.
+                    Release 3.9.0 (LSBN-S-13): the `decision` operation's
+                    breaker lives in the service (§13.8) — its own snapshot is
+                    added here, so no operation is lost in the hint.
         """
         states = {name: breaker.snapshot() for name, breaker in self._breakers.items()}
-        if self._mode() == SLOT_MODEL_OPERATION and SLOT_DECISION not in states:
+        if SLOT_DECISION not in states:
             service = self._decision
             if service is not None:
                 snapshot = service.snapshot()
@@ -1539,59 +1576,34 @@ class BackgroundWorker:
                     Models are NOT called: only in-memory state and SQL over `worker_jobs`
                     (assembling `/health` must not wake slots).
 
-                    The `operation` mode (release 3.9.0, LSBN-S-7): the entries are
-                    the OPERATIONS (the breakers are keyed by operation) — the block
-                    must not fall over and must not lose an operation. The full
-                    form of the operations block — the step S-15; the legacy slot
-                    keys are NOT added here.
+                    The entries are the OPERATIONS (the breakers are keyed by
+                    operation) — the block must not fall over and must not lose
+                    an operation.
+
+                    LSBN-S-21 (3.10.0): the DEPRECATED aggregates of the old
+                    slot groups are GONE with the groups themselves — the
+                    block carries the operation keys only.
         """
-        if self._mode() == SLOT_MODEL_OPERATION:
-            return self._operations_health()
-        attention = self._attention_by_slot()
-        services = {
-            SLOT_EMBEDDING: self._embedding,
-            SLOT_SUMMARY: self._summarizer,
-            SLOT_JUDGE: self._judge,
-        }
-        health: dict[str, dict] = {}
-        for name in SLOT_NAMES:
-            snapshot = dict(self._breakers[name].snapshot())
-            service = services.get(name)
-            snapshot["ok"] = getattr(service, "last_attempt_ok", None)
-            snapshot["attention"] = attention.get(name, 0)
-            meta = getattr(service, "last_meta", None)
-            snapshot["last_finish_reason"] = meta.finish_reason if meta else None
-            snapshot["last_budget"] = meta.budget if meta else None
-            snapshot["last_budget_source"] = meta.budget_source if meta else None
-            snapshot["last_had_thinking"] = meta.had_thinking if meta else None
-            # LSBN-T-33: separate budgets of the last call — "eaten by
-            # reasoning" is visible via the pair `last_outcome=truncated` +
-            # `last_had_thinking=true` + the budget split.
-            snapshot["last_answer_budget"] = meta.answer_budget if meta else None
-            snapshot["last_reasoning_budget"] = meta.reasoning_budget if meta else None
-            snapshot["last_sent_budget"] = meta.sent_budget if meta else None
-            health[name] = snapshot
-        health[SLOT_DECISION] = self._decision_slot_health(attention)
-        return health
+        return self._operations_health()
 
     def _operations_health(self) -> dict[str, dict]:
         """`/health.slots` in the `operation` mode: one entry per OPERATION.
 
-                    The breakers are keyed by operation there, so the entries are
-                    the operations: every breaker of the mode gets an entry (no
-                    operation is lost) and the block never falls over (the
-                    legacy slot keys are not looked up — LSBN-S-7).
+                    The breakers are keyed by operation, so the entries are the
+                    operations: every breaker gets an entry (no operation is
+                    lost) and the block never falls over (the slot keys of the
+                    removed groups are never looked up — LSBN-S-7).
 
                     Release 3.9.0 (LSBN-S-13): the `decision` operation's entry
                     comes from the SERVICE — the breaker of the operation lives
                     there (§13.8), so its own state is the truthful one (the
                     worker keeps no second breaker for it).
 
-                    Release 3.9.0 (LSBN-S-15): the four legacy slot keys are
-                    added as DEPRECATED aggregates (the worst operation of the
-                    group) — see `_deprecated_slot_aggregates`; the `split`
-                    entry carries the marker of the nested `title` calls (the
-                    accumulated point of the previous steps).
+                    The `split` entry carries the marker of the nested `title`
+                    calls (the accumulated point of the previous steps).
+
+                    LSBN-S-21 (3.10.0): the deprecated aggregates of the old
+                    slot groups are gone with the groups themselves.
 
         """
         attention = self._attention_by_operation()
@@ -1618,67 +1630,7 @@ class BackgroundWorker:
         # operation (its breaker), and one failure is counted once.
         if "split" in health:
             health["split"]["nested_calls"] = ["title"]
-        health.update(self._deprecated_slot_aggregates(health))
         return health
-
-    def _deprecated_slot_aggregates(self, operations: dict[str, dict]) -> dict[str, dict]:
-        """The DEPRECATED aggregates of the legacy slot groups (`/health.slots`).
-
-                    Release 3.9.0 (LSBN-S-15; the design, B6): the old slot keys
-                    (`embedding`/`summary`/`judge`/`decision`) STAY — the consumers
-                    of the old form (the healthcheck, the canon 6.4) must not
-                    break. Each of them is the AGGREGATE of its group: the
-                    entry of the WORST operation of the group, marked with
-                    `deprecated` and carrying the list of the group's
-                    operations (`operations`).
-
-                    THE RULE OF THE AGGREGATE ("the worst of the group"):
-                    the operations of a group are compared by their severity,
-                    and the aggregate is the entry of the most severe one:
-                    (1) a PAUSED breaker is worse than a closed one — its work
-                        is blocked right now;
-                    (2) then the bigger failure counter of the series;
-                    (3) then the registry order — the first operation of the
-                        group wins a tie (the choice is deterministic).
-
-                    The aggregate is a COPY of that operation's entry: the
-                    fields of the worst operation (`ok`/`last_outcome`/
-                    `paused_until`/`attention`/the last call's diagnostics) —
-                    the group is never better than its worst member. The
-                    `legacy` mode does not use this form at all (there the
-                    entries ARE the slot groups).
-
-        """
-        groups = slot_group_operations()
-        aggregates: dict[str, dict] = {}
-        for group in SLOT_GROUP_ORDER:
-            members = [name for name in groups.get(group, ()) if name in operations]
-            if not members:
-                continue
-            worst = self._worst_operation(members, operations)
-            entry = dict(operations[worst])
-            entry["slot"] = group  # the key's own name (the entry is the group's)
-            entry["deprecated"] = True
-            entry["operations"] = list(groups[group])
-            aggregates[group] = entry
-        return aggregates
-
-    @staticmethod
-    def _worst_operation(names: list[str], entries: dict[str, dict]) -> str:
-        """The most severe operation of the group — the rule of the aggregate.
-
-                    The severity — a paused breaker first (the work is blocked
-                    now), then the failure counter; a tie — the first name of
-                    the list (the registry order). See
-                    `_deprecated_slot_aggregates` — the rule of the aggregate.
-
-        """
-        def severity(name: str) -> tuple[int, int]:
-            entry = entries[name]
-            paused = 1 if entry.get("state") == "paused" else 0
-            return paused, int(entry.get("failures") or 0)
-
-        return max(names, key=severity)
 
     def slot_migration_pending(self) -> int:
         """The `worker_jobs` rows that the slot migration would still move.
@@ -1706,33 +1658,18 @@ class BackgroundWorker:
             self._ensure_job_table()
             with session(self._settings) as conn:
                 total = 0
-                for (legacy_slot, kind), operation in SLOT_MIGRATION_MAP.items():
-                    if operation == legacy_slot:
+                for (old_slot, kind), operation in SLOT_MIGRATION_MAP.items():
+                    if operation == old_slot:
                         continue  # the identity pair — nothing to move
                     row = conn.execute(
                         "SELECT COUNT(*) AS c FROM worker_jobs "
                         "WHERE slot = ? AND kind = ?",
-                        (legacy_slot, kind),
+                        (old_slot, kind),
                     ).fetchone()
                     total += int(row["c"])
             return total
         except Exception:  # noqa: BLE001 — observability does not crash /health
             return 0
-
-    def _attention_by_slot(self) -> dict[str, int]:
-        """The tasks in attention per SLOT group (the `legacy` form)."""
-        attention: dict[str, int] = {}
-        try:
-            self._ensure_job_table()
-            with session(self._settings) as conn:
-                rows = conn.execute(
-                    "SELECT slot, COUNT(*) AS c FROM worker_jobs "
-                    "WHERE attention_at IS NOT NULL GROUP BY slot"
-                ).fetchall()
-            attention = {rows[i]["slot"]: int(rows[i]["c"]) for i in range(len(rows))}
-        except Exception:  # noqa: BLE001 — observability does not crash /health
-            attention = {}
-        return attention
 
     def _attention_by_operation(self) -> dict[str, int]:
         """The tasks in attention per OPERATION (the `operation` mode).
@@ -1867,8 +1804,7 @@ class BackgroundWorker:
     def _probe_slot(self, slot: str) -> str:
         """One cheap probe call of a slot (no generation, #39 §6.2).
 
-                    By breaker key: the SLOT name in the `legacy` mode, the
-                    OPERATION name in the `operation` mode (release 3.9.0,
+                    By breaker key: the OPERATION name (release 3.9.0,
                     LSBN-S-7) — the service behind the key is resolved by
                     `_operation_service`. A missing service or a fake without
                     `probe` (a test mode) — the `CHECK_OK` stub (the
@@ -1954,30 +1890,23 @@ class BackgroundWorker:
     def _note_classify_failure(self, job: str, outcome: SlotOutcome) -> None:
         """A classifier failure of a job → the breaker of the `classify` operation.
 
-                Release 3.9.0 (LSBN-S-9): in the `operation` mode the failure
-                of the classifier of the `warnings` job is recorded at the
-                breaker of the `classify` operation — the operation owns the
-                failure, its own breaker (the design, B4). The `legacy` mode:
-                nothing — the `warnings` job never touched the breaker (the
-                failure stayed in the journal, the `warnings_classifier_failed`
-                event).
+                Release 3.9.0 (LSBN-S-9): the failure of the classifier of the
+                `warnings` job is recorded at the breaker of the `classify`
+                operation — the operation owns the failure, its own breaker
+                (the design, B4).
 
                 The job name stays the factual one (`warnings`); the operation
                 is visible by the breaker key.
         """
-        if self._mode() != SLOT_MODEL_OPERATION:
-            return
         self._note_slot_outcome(job, self._operation_slot("classify"), outcome)
 
     def _note_split_failure(self, job: str, outcome: SlotOutcome) -> None:
         """A splitting failure of a job → the breaker of the `split` operation.
 
-                Release 3.9.0 (LSBN-S-11): in the `operation` mode the failure
-                of the splitting of the `migration` job is recorded at the
-                breaker of the `split` operation — the operation owns the
-                failure, its own breaker (the design, B4). The `legacy` mode:
-                nothing — the job never touched the breaker (the failure stayed
-                in the journal, the `migration_split_failed` event).
+                Release 3.9.0 (LSBN-S-11): the failure of the splitting of the
+                `migration` job is recorded at the breaker of the `split`
+                operation — the operation owns the failure, its own breaker
+                (the design, B4).
 
                 The failure of the title generation INSIDE the split is a
                 failure of the split too (the unit of work is the split): it
@@ -1987,8 +1916,6 @@ class BackgroundWorker:
                 The job name stays the factual one (`migration`); the operation
                 is visible by the breaker key.
         """
-        if self._mode() != SLOT_MODEL_OPERATION:
-            return
         self._note_slot_outcome(job, self._operation_slot("split"), outcome)
 
     def _note_embed_failure(
@@ -2001,20 +1928,13 @@ class BackgroundWorker:
     ) -> None:
         """A vectorization failure → the breaker of the `embed` operation.
 
-                Release 3.9.0 (LSBN-S-13): in the `operation` mode the failure
-                of the vectorization (the notes queue and the chunk queue) is a
-                failure of the `embed` OPERATION — it goes to the breaker of
-                that operation (its own pause, its own counter). The areas
-                path writes there through `_log_slot_failure` (as before).
-
-                The `legacy` mode keeps the path exactly as it was: the
-                vectorization failure was not a slot failure there (no event,
-                no breaker) — the `legacy` mode changes in nothing (the pilot's
-                decision 1).
+                Release 3.9.0 (LSBN-S-13): the failure of the vectorization
+                (the notes queue and the chunk queue) is a failure of the
+                `embed` OPERATION — it goes to the breaker of that operation
+                (its own pause, its own counter). The areas path writes there
+                through `_log_slot_failure` (as before).
 
         """
-        if self._mode() != SLOT_MODEL_OPERATION:
-            return
         self._log_slot_failure(
             job,
             self._operation_slot("embed"),
@@ -2125,22 +2045,22 @@ class BackgroundWorker:
     def _mask_detail(self, detail: str | None) -> str | None:
         """A reason fragment ≤160 chars with secrets masked (4 chars + ***).
 
-                    Secrets (slot API keys, the MCP token) can end up in a failure text
-                    (URL/echo) — they never reach the journal in any form.
+                    Secrets (the API keys of the OPERATIONS, the MCP token) can
+                    end up in a failure text (URL/echo) — they never reach the
+                    journal in any form. LSBN-S-21 (3.10.0): the mask covers every
+                    `<OP>_API_KEY` — the group keys are gone with the group layer,
+                    and the keys that act are the keys of the operations.
+
+                    Release 3.10.0 (P-24): the mask itself is the pure function
+                    `observability.mask_secrets` (the journal of the rounds needs
+                    the whole text — only the secret is cut there); the worker
+                    keeps the cut to the 160 characters.
         """
         if detail is None:
             return None
-        fragment = " ".join(str(detail).split())[:160]
-        secrets = (
-            self._settings.embedding_api_key,
-            self._settings.summary_api_key,
-            self._settings.judge_api_key,
-            self._settings.mcp_auth_token,
-        )
-        for secret in secrets:
-            if secret and secret.strip() and secret.strip() in fragment:
-                fragment = fragment.replace(secret.strip(), secret.strip()[:4] + "***")
-        return fragment
+        fragment = " ".join(str(detail).split())
+        masked = mask_secrets(fragment, secret_values(self._settings))
+        return masked[:160]
 
     # --- the pair attempt counter and "needs attention" (#39, arch §6.8) ------
 
@@ -2165,17 +2085,15 @@ class BackgroundWorker:
     def _job_for_slot(self, slot: str) -> str:
         """The owning job's name of a slot's queue (for events and /jobs/attention).
 
-                The `operation` mode: the owner of a task row is an OPERATION,
-                not a slot group — the job of the operation comes from
-                `_OPERATION_JOB_NAMES` (the factual job: the reclass tasks
-                belong to the `nodes` job, the merge tasks — to the `merge`
-                job; the journal never names a job that does not exist).
-                The `legacy` mode: the slot group → its job, as before.
+                The owner of a task row is an OPERATION, not a slot group —
+                the job of the operation comes from `_OPERATION_JOB_NAMES`
+                (the factual job: the reclass tasks belong to the `nodes` job,
+                the merge tasks — to the `merge` job; the journal never names
+                a job that does not exist).
         """
-        if self._mode() == SLOT_MODEL_OPERATION:
-            job = _OPERATION_JOB_NAMES.get(slot)
-            if job is not None:
-                return job
+        job = _OPERATION_JOB_NAMES.get(slot)
+        if job is not None:
+            return job
         return _SLOT_JOB_NAMES.get(slot, slot)
 
     def _log_attention_event(self, event: str, **fields: object) -> None:
@@ -2263,8 +2181,7 @@ class BackgroundWorker:
             note_id = row["note_id"]
             older_id = pair.get("older_id")
         if nontransient and attention:
-            # The owner of the pair: the operation in the `operation` mode, the
-            # slot group in the `legacy` mode (LSBN-S-7).
+            # The owner of the pair: the operation (LSBN-S-7).
             owner = self._task_operation(slot, row["kind"])
             self._log_attention_event(
                 "job_attention",
@@ -2276,6 +2193,205 @@ class BackgroundWorker:
                 attempts=attempts,
             )
         return {"job_id": job_id, "attempts": attempts, "attention": attention}
+
+    def _quarantine_note(
+        self,
+        operation: str,
+        note_id: int,
+        reason: str,
+        violation: Violation | None = None,
+        rounds: int = 0,
+        text: str | None = None,
+    ) -> dict:
+        """Freeze a note-carrier row (release 3.10.0, P-17/D-4; design §4.5).
+
+                    The quarantine carrier of the operations WITHOUT task rows of their
+                    own (`_NOTE_CARRIER_OPS`: summarize, title, the classify sweep):
+                    one transaction — INSERT of the row `(slot = kind = operation,
+                    note_id)` if no frozen row of the pair exists, then
+                    `attempts = slot_max_attempts`, `attention_at = now`,
+                    `last_outcome`, `last_error` (masked, ≤ 160) and a `payload` with
+                    the reason, the violation's numbers, the rounds count and the
+                    FINGERPRINT of the note's text (the edit protocol reads it). The
+                    event — `job_attention`, as in `_note_attempt`. Model answers are
+                    NOT written to the database. The caller resolves this AFTER the
+                    repair loop (the carrier chooses the calling side — D-4(a)); the
+                    loop itself knows nothing of the carriers.
+
+                    `text` — the text the model FAILED on (the processed version the
+                    caller still holds); the fingerprint is taken from it, NOT from
+                    the note's current text: an edit inside the model-call window
+                    must keep the processed version as the quarantine's baseline,
+                    or the edit protocol would never see a mismatch. None (the
+                    default) — the note's current text, as before. A missing note
+                    creates NO row (nothing would ever close it) — `found: False`.
+        """
+        self._ensure_job_table()
+        masked = self._mask_detail(
+            None if violation is None else (violation.detail or violation.kind)
+        )
+        written = self._task_slot(operation, operation)
+        attempts = self._settings.slot_max_attempts
+        with session(self._settings) as conn, transaction(conn):
+            note = conn.execute(
+                "SELECT text FROM notes WHERE id = ?", (note_id,)
+            ).fetchone()
+            if note is None:
+                # No orphan row (review N-2): neither the carriers' hygiene
+                # nor the retention delete would ever close it.
+                return {"note_id": note_id, "found": False, "attention": False}
+            payload = json.dumps(
+                {
+                    "reason": reason,
+                    "kind": violation.kind if violation is not None else None,
+                    "need": violation.need if violation is not None else None,
+                    "got": violation.got if violation is not None else None,
+                    "rounds": rounds,
+                    "note_text_fp": _note_text_fingerprint(
+                        text if text is not None else note["text"]
+                    ),
+                },
+                ensure_ascii=False,
+            )
+            conn.execute(
+                "INSERT INTO worker_jobs (slot, kind, note_id, payload) "
+                "SELECT ?, ?, ?, ? WHERE NOT EXISTS ("
+                "SELECT 1 FROM worker_jobs WHERE slot = ? AND kind = ? "
+                "AND note_id = ? AND status = 'pending' "
+                "AND attention_at IS NOT NULL)",
+                (written, operation, note_id, payload, written, operation, note_id),
+            )
+            conn.execute(
+                "UPDATE worker_jobs SET attempts = ?, last_outcome = ?, "
+                "last_error = ?, payload = ?, attention_at = "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now'), updated_at = "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+                "WHERE slot = ? AND kind = ? AND note_id = ? "
+                "AND status = 'pending'",
+                (attempts, reason, masked, payload, written, operation, note_id),
+            )
+        owner = self._task_operation(written, operation)
+        self._log_attention_event(
+            "job_attention",
+            job=self._job_for_slot(owner),
+            slot=owner,
+            note_id=note_id,
+            outcome=reason,
+            attempts=attempts,
+        )
+        return {"note_id": note_id, "attempts": attempts, "attention": True}
+
+    def _quarantine_job(
+        self,
+        job_id: int,
+        reason: str,
+        violation: Violation | None = None,
+        rounds: int = 0,
+    ) -> dict:
+        """Freeze an EXISTING task row (release 3.10.0, P-17/D-4; design §4.5).
+
+                    The carrier variant for rows that already exist (the judge pairs, the
+                    reclass task): the same fields as `_quarantine_note`, written onto
+                    the row — `attempts = slot_max_attempts`, `attention_at = now`,
+                    `last_outcome`, `last_error` (masked, ≤ 160) — WITHOUT the
+                    `_note_attempt` counter (FR-40.15: a repair-loop outcome freezes
+                    directly, it does not count attempts). The row's payload is
+                    MERGED, not overwritten: the pair identity (`older_id`,
+                    `candidate_id`, the stamps) must survive — the attention lists and
+                    the pair-review protocol read it. A row that has left `pending`
+                    (done/cancelled) is NOT frozen: `attention: False` and no
+                    `job_attention` event — a freeze that reports success on a row
+                    the loop no longer owns would lie to the attention handlers.
+        """
+        self._ensure_job_table()
+        masked = self._mask_detail(
+            None if violation is None else (violation.detail or violation.kind)
+        )
+        attempts = self._settings.slot_max_attempts
+        with session(self._settings) as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT slot, kind, note_id, payload FROM worker_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return {"job_id": job_id, "found": False, "attention": False}
+            payload = self._load_payload(row["payload"])
+            payload.update(
+                {
+                    "reason": reason,
+                    "kind": violation.kind if violation is not None else None,
+                    "need": violation.need if violation is not None else None,
+                    "got": violation.got if violation is not None else None,
+                    "rounds": rounds,
+                }
+            )
+            cursor = conn.execute(
+                "UPDATE worker_jobs SET attempts = ?, last_outcome = ?, "
+                "last_error = ?, payload = ?, attention_at = "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now'), updated_at = "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+                "WHERE id = ? AND status = 'pending'",
+                (
+                    attempts,
+                    reason,
+                    masked,
+                    json.dumps(payload, ensure_ascii=False),
+                    job_id,
+                ),
+            )
+            frozen = cursor.rowcount > 0
+            slot = row["slot"]
+            kind = row["kind"]
+            note_id = row["note_id"]
+            older_id = payload.get("older_id")
+        if not frozen:
+            # The row left `pending` before the freeze landed: nothing was
+            # written, the row keeps its status — report it honestly (no
+            # `job_attention` in the journal, no `attention: True`).
+            return {"job_id": job_id, "attempts": 0, "attention": False}
+        owner = self._task_operation(slot, kind)
+        self._log_attention_event(
+            "job_attention",
+            job=self._job_for_slot(owner),
+            slot=owner,
+            note_id=note_id,
+            older_id=older_id,
+            outcome=reason,
+            attempts=attempts,
+        )
+        return {"job_id": job_id, "attempts": attempts, "attention": True}
+
+    def _release_edited_carriers(self, operation: str) -> int:
+        """Release the carriers whose note text changed since the freeze (P-17).
+
+                    The edit protocol (the design §4.5, "правка текста"): at the
+                    beginning of `process_summary_pending` the frozen carriers of
+                    `operation` are compared by the stored text fingerprint with the
+                    note's CURRENT text; a mismatch means the reason is gone —
+                    `_release_attention(..., "edit")` (which CLOSES the carrier row).
+                    A note in the trash goes through the SAME comparison (the JOIN
+                    does not filter `deleted_at`): an edited trashed note is
+                    released here too — harmless, the row closes either way; the
+                    UNedited trashed ones are the purge's case (`_purge_done_jobs`).
+                    No model calls. Returns the released count.
+        """
+        self._ensure_job_table()
+        with session(self._settings) as conn:
+            rows = conn.execute(
+                "SELECT j.id, j.payload, n.text FROM worker_jobs j "
+                "JOIN notes n ON n.id = j.note_id "
+                "WHERE j.slot = ? AND j.kind = ? AND j.status = 'pending' "
+                "AND j.attention_at IS NOT NULL ORDER BY j.id",
+                (operation, operation),
+            ).fetchall()
+        released = 0
+        for row in rows:
+            stored = self._load_payload(row["payload"]).get("note_text_fp")
+            if stored is None or stored == _note_text_fingerprint(row["text"]):
+                continue
+            if self._release_attention(int(row["id"]), "edit")["released"]:
+                released += 1
+        return released
 
     def _release_attention(self, job_id: int, reason: str) -> dict:
         """Reset the pair counter and clear attention (#39, arch §6.8/§13.3).
@@ -2297,17 +2413,32 @@ class BackgroundWorker:
             if row is None:
                 return {"job_id": job_id, "released": False, "found": False}
             was_attention = row["attention_at"] is not None
-            conn.execute(
-                "UPDATE worker_jobs SET attempts = 0, attention_at = NULL, "
-                "last_error = NULL, updated_at = "
-                "strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?",
-                (job_id,),
-            )
+            # The note-carrier row (release 3.10.0, P-17/D-4; the design §4.5,
+            # "снятая строка носителя закрывается"): nobody processes a carrier, so
+            # a released carrier is CLOSED (`status = 'done'`) — a `pending` row
+            # would hang forever (the purge removes only `done`). The pair test is
+            # the membership of the row's OWN (slot, kind) in `_NOTE_CARRIER_OPS`:
+            # the task rows (the judge pairs, the reclass task) keep the unchanged
+            # release behavior — they return to their queues.
+            carrier = row["kind"] in _NOTE_CARRIER_OPS and row["slot"] == row["kind"]
+            if carrier:
+                conn.execute(
+                    "UPDATE worker_jobs SET status = 'done', attempts = 0, "
+                    "attention_at = NULL, last_error = NULL, updated_at = "
+                    "strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?",
+                    (job_id,),
+                )
+            else:
+                conn.execute(
+                    "UPDATE worker_jobs SET attempts = 0, attention_at = NULL, "
+                    "last_error = NULL, updated_at = "
+                    "strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?",
+                    (job_id,),
+                )
             slot = row["slot"]
             note_id = row["note_id"]
             older_id = self._load_payload(row["payload"]).get("older_id")
-        # The owner of the pair: the operation in the `operation` mode, the slot
-        # group in the `legacy` mode (LSBN-S-7).
+        # The owner of the pair: the operation (LSBN-S-7).
         owner = self._task_operation(slot, row["kind"])
         self._log_attention_event(
             "job_attention_released",
@@ -2349,8 +2480,7 @@ class BackgroundWorker:
                     MORE (no39-04): "the slot revived" is not "the pair's reason is
                     gone".
 
-                    The key is the breaker key: the SLOT group in the `legacy`
-                    mode, the OPERATION in the `operation` mode (release 3.9.0,
+                    The key is the breaker key: the OPERATION (release 3.9.0,
                     LSBN-S-7) — the neighbour operation keeps its attention.
 
         """
@@ -2362,13 +2492,12 @@ class BackgroundWorker:
                 rows = conn.execute(
                     "SELECT id FROM worker_jobs WHERE attention_at IS NOT NULL"
                 ).fetchall()
-            elif self._mode() == SLOT_MODEL_OPERATION:
-                # The `operation` mode: the reset is per OPERATION (the breaker
-                # key) — the tasks of a neighbour operation keep their
-                # attention (a title failure must not clear the attention of a
-                # summarize pair). The rows keep their legacy slot values
-                # until the migration (LSBN-S-14) — the owner of a row is read
-                # through `_task_operation`.
+            else:
+                # The reset is per OPERATION (the breaker key) — the tasks of a
+                # neighbour operation keep their attention (a title failure
+                # must not clear the attention of a summarize pair). The rows
+                # may keep their legacy slot values (LSBN-S-14) — the owner of
+                # a row is read through `_task_operation`.
                 rows = conn.execute(
                     "SELECT id, slot, kind FROM worker_jobs "
                     "WHERE attention_at IS NOT NULL"
@@ -2378,12 +2507,6 @@ class BackgroundWorker:
                     for row in rows
                     if self._task_operation(row["slot"], row["kind"]) == slot
                 ]
-            else:
-                rows = conn.execute(
-                    "SELECT id FROM worker_jobs WHERE attention_at IS NOT NULL "
-                    "AND slot = ?",
-                    (slot,),
-                ).fetchall()
         released = 0
         for row in rows:
             if self._release_attention(int(row["id"]), reason)["released"]:
@@ -2444,10 +2567,10 @@ class BackgroundWorker:
                     SQL and vector reads only — no models called. Returns the unfrozen
                     count.
 
-                    Release 3.9.0 (LSBN-S-14): the queue is read under the slot values
-                    of the mode — the legacy value and the operation name in the
-                    `operation` mode (the migration of `worker_jobs.slot` moves the rows
-                    from one to the other; the reader covers both).
+                    Release 3.9.0 (LSBN-S-14): the queue is read under BOTH slot
+                    values — the old value and the operation name (the migration
+                    of `worker_jobs.slot` moves the rows from one to the other;
+                    the reader covers both).
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(slot, kind)
@@ -2628,34 +2751,12 @@ class BackgroundWorker:
     async def _run_embedding_single(self) -> None:
         """Serve the embedding job with the framework loop (a single-job run).
 
-                    See `_run_summary`: one job's isolation — for the pool-6 tests
+                    See `_run_summarize`: one job's isolation — for the pool-6 tests
                     (lost wakeup) over the vectorization queue (LSBN-T-30: the
                     `_embedding_queue_empty` recheck against an erased `clear()` signal).
         """
         spec = build_embedding_job(self, self._settings)
         await run_loop(spec, self._is_stopping, self._backoff[EMBEDDING_JOB])
-
-    async def _process_summary(self) -> int:
-        """The summary job's run: title-gen → summarize → merge (three steps).
-
-                    Each step — synchronous SQL/LLM, goes into `to_thread`; the step order
-                    is preserved (as in the original loop). Returns the number of
-                    processed tasks: 0 sends the framework loop to waiting for the
-                    `notify_summary_pending` signal (the "on demand" form, pool 6) or a
-                    timeout. The summary slot breaker is checked by the framework gate
-                    (`JobSpec.gate`, 3.4.1, LSBN-T-29) — the manual `if` is gone.
-
-                    The `legacy` mode only (release 3.9.0, LSBN-S-6): in the
-                    `operation` mode the cycle is cut into three jobs — the
-                    title, the summarize and the merge loops (`_process_title`,
-                    `_process_summarize`, `_process_merge`), each with its own
-                    breaker.
-        """
-        with history.bind_origin(f"job:{SUMMARY_JOB}"):
-            processed = await asyncio.to_thread(self.process_title_pending)
-            processed += await asyncio.to_thread(self.process_summary_pending)
-            processed += await asyncio.to_thread(self.process_merge_pending)
-        return processed
 
     async def _process_title(self) -> int:
         """The `title` job's run: the title generation (the `title IS NULL` work).
@@ -2693,28 +2794,15 @@ class BackgroundWorker:
         with history.bind_origin(f"job:{MERGE_JOB}"):
             return await asyncio.to_thread(self.process_merge_pending)
 
-    async def _run_summary(self) -> None:
-        """Serve the summary job with the framework loop (a single-job run).
-
-                    The loop body lives in the framework; the method is kept for an
-                    isolated run of one job — this is how the pool-6 tests (lost wakeup)
-                    check the queue select and the signal's `clear()` without the other
-                    loops.
-        """
-        spec = build_summary_job(self, self._settings)
-        if spec is None:
-            return  # without a summarizer the job is not applicable (a test mode)
-        await run_loop(spec, self._is_stopping, self._backoff[SUMMARY_JOB])
-
     async def _run_title(self) -> None:
         """Serve the `title` job with the framework loop (a single-job run).
 
-                    See `_run_summary`: an isolated run of one job of the split
-                    summary cycle (the `operation` mode).
+                    See `_run_summarize`: an isolated run of one job of the split
+                    summary cycle.
         """
         spec = build_title_job(self, self._settings)
         if spec is None:
-            return  # the `legacy` mode (or a test mode without a summarizer)
+            return  # a test mode without a summarizer
         await run_loop(spec, self._is_stopping, self._job_backoff(spec))
 
     async def _run_summarize(self) -> None:
@@ -2724,7 +2812,7 @@ class BackgroundWorker:
         """
         spec = build_summarize_job(self, self._settings)
         if spec is None:
-            return  # the `legacy` mode (or a test mode without a summarizer)
+            return  # a test mode without a summarizer
         await run_loop(spec, self._is_stopping, self._job_backoff(spec))
 
     async def _run_merge(self) -> None:
@@ -2734,7 +2822,7 @@ class BackgroundWorker:
         """
         spec = build_merge_job(self, self._settings)
         if spec is None:
-            return  # the `legacy` mode (or a test mode without a summarizer)
+            return  # a test mode without a summarizer
         await run_loop(spec, self._is_stopping, self._job_backoff(spec))
 
     async def _process_judge(self) -> int:
@@ -2751,7 +2839,7 @@ class BackgroundWorker:
     async def _run_judge(self) -> None:
         """Serve the judge job with the framework loop (a single-job run).
 
-                    See `_run_summary`: one job's isolation — for the pool-6 tests
+                    See `_run_summarize`: one job's isolation — for the pool-6 tests
                     (lost wakeup) over the judge queue.
         """
         spec = build_judge_job(self, self._settings)
@@ -2874,6 +2962,21 @@ class BackgroundWorker:
         """
         self._ensure_job_table()
         with session(self._settings) as conn, transaction(conn):
+            # The carriers' hygiene (release 3.10.0, P-17/D-4; the design §4.5,
+            # "гигиена"): a note gone to the trash will never be summarized/titled/
+            # classified again — its carrier rows are CLOSED here (`status = 'done'`,
+            # `attention_at = NULL`), or they would hang in the attention lists
+            # forever. The pair `kind IN (...) AND slot = kind` is exactly the set
+            # `_quarantine_note` writes; the task rows (judge/merge/reclass) of the
+            # trashed notes keep the existing behavior (the pair-review protocol).
+            carrier_kinds = ", ".join(f"'{op}'" for op in sorted(_NOTE_CARRIER_OPS))
+            conn.execute(
+                "UPDATE worker_jobs SET status = 'done', attention_at = NULL, "
+                "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+                f"WHERE kind IN ({carrier_kinds}) AND slot = kind "
+                "AND status = 'pending' AND note_id IN "
+                "(SELECT id FROM notes WHERE deleted_at IS NOT NULL)"
+            )
             cursor = conn.execute(
                 "DELETE FROM worker_jobs WHERE status = 'done' AND updated_at < "
                 "strftime('%Y-%m-%dT%H:%M:%SZ','now',"
@@ -2896,9 +2999,8 @@ class BackgroundWorker:
         """Place a job into a slot's queue (the dependency dispatcher).
 
                 Release 3.9.0 (LSBN-S-14): the row carries the OPERATION name
-                in the `operation` mode (`worker_jobs.slot` = the operation) and
-                the slot group in the `legacy` mode (as before — the legacy mode
-                changes in nothing).
+                (`worker_jobs.slot` = the operation). The reader covers the old
+                slot values too — a row of the live base is not orphaned.
         """
         self._ensure_job_table()
         written = self._task_slot(slot, kind)
@@ -2909,13 +3011,13 @@ class BackgroundWorker:
                 (written, kind, note_id, payload),
             )
         if kind == "merge" and written in (SLOT_SUMMARY, self._operation_slot("merge")):
-            # A merge job appeared (release 3.9.0, LSBN-S-6): the merge loop of
-            # the `operation` mode has its own signal — the job is taken at
-            # once, not after the grown back-off. The signal is set HERE — at
-            # the creation of the merge task — so every path that creates one
-            # wakes the loop. Release 3.9.0 (LSBN-S-14): the value of the task
-            # is the operation name in the `operation` mode (the legacy one in
-            # the `legacy` mode) — the check answers both.
+            # A merge job appeared (release 3.9.0, LSBN-S-6): the merge loop
+            # has its own signal — the job is taken at once, not after the
+            # grown back-off. The signal is set HERE — at the creation of the
+            # merge task — so every path that creates one wakes the loop.
+            # Release 3.9.0 (LSBN-S-14): the value of the task is the operation
+            # name (the old slot value is read as its operation too) — the
+            # check answers both.
             self.notify_merge_pending()
 
     def _ensure_job(
@@ -2930,12 +3032,11 @@ class BackgroundWorker:
                     there — the "later ↔ earlier" pair and the judge's verdict give their
                     own invariants.
 
-                    Release 3.9.0 (LSBN-S-14): the row carries the OPERATION name in
-                    the `operation` mode; the "already there" check covers BOTH forms
-                    (the legacy value and the operation name) — the task is not
-                    multiplied in the window between the migration of the values and
-                    the switch of the flag. The `legacy` mode writes and checks the
-                    slot group, as before.
+                    Release 3.9.0 (LSBN-S-14): the row carries the OPERATION name;
+                    the "already there" check covers BOTH forms (the old slot
+                    value and the operation name) — the task is not multiplied in
+                    the window between the migration of the values and the
+                    switch of the flag.
         """
         self._ensure_job_table()
         written = self._task_slot(slot, kind)
@@ -2959,11 +3060,10 @@ class BackgroundWorker:
                     repeating non-transient failure stops burning model calls until the
                     reason is gone (the job stays `pending`).
 
-                    Release 3.9.0 (LSBN-S-14): the queue is read under the slot values
-                    of the mode — the legacy value and the operation name in the
-                    `operation` mode (the migration of `worker_jobs.slot` moves the
-                    rows from one to the other; the reader covers both, so no task is
-                    orphaned).
+                    Release 3.9.0 (LSBN-S-14): the queue is read under BOTH slot
+                    values — the old value and the operation name (the migration
+                    of `worker_jobs.slot` moves the rows from one to the other;
+                    the reader covers both, so no task is orphaned).
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(slot, kind)
@@ -3027,12 +3127,23 @@ class BackgroundWorker:
                     without attention (`attention_at IS NULL`). A frozen task
                     (`attention_at`, no39-02) cannot be taken by the loop, and if the
                     queue counted it non-empty the loop would spin idly (busy-loop).
+                    The same for the quarantine carriers (release 3.10.0, P-17/D-4):
+                    a note frozen by a summarize/title carrier is not the loop's work
+                    — the carrier predicate (one fragment, `_note_carrier_free_sql`)
+                    excludes it from the count. The predicate is PER WORK: each
+                    branch of the note's condition carries its own operation's
+                    predicate — a note frozen for ONE operation still counts its
+                    other work (AC-40.9: `pending` equals the number of the
+                    sample rows).
         """
         self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT (SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL "
-                "  AND (title IS NULL OR summary_status = 'pending')) "
+                "  AND ((title IS NULL "
+                f"  AND {_note_carrier_free_sql(TITLE_JOB)}) "
+                "  OR (summary_status = 'pending' "
+                f"  AND {_note_carrier_free_sql(SUMMARIZE_JOB)}))) "
                 "+ (SELECT COUNT(*) FROM worker_jobs "
                 "  WHERE slot = 'summary' AND status = 'pending' "
                 "  AND attention_at IS NULL) AS c"
@@ -3042,11 +3153,10 @@ class BackgroundWorker:
         # The same — with decision unavailable and fallback off: there is
         # nowhere to get a decision; the work waits (no39-05, `_decision_blocks_work`).
         # Release 3.9.0 (LSBN-S-6): the breaker is read through the operation's
-        # key — the operation itself in the `operation` mode, the slot group in
-        # the `legacy` mode (the slot name `summary` has no breaker there —
+        # key — the operation itself (the slot name `summary` has no breaker —
         # the S-5 finding M1: a direct lookup raised `KeyError`).
-        # Release 3.9.0 (LSBN-S-7): the decision rule is per operation — in the
-        # `operation` mode the summary family goes (only `judge`/`classify` wait).
+        # Release 3.9.0 (LSBN-S-7): the decision rule is per operation — the
+        # summary family goes (only `judge`/`classify` wait).
         return (
             int(row["c"]) == 0
             or self._breaker_paused(self._operation_slot("summarize"))
@@ -3061,13 +3171,21 @@ class BackgroundWorker:
                     predicate is the title work ONLY — the summarization and
                     the merge have their own predicates (each loop takes its
                     own work; a failure of one operation does not stop the
-                    others).
+                    others). A note frozen by a title carrier is not the
+                    loop's work — the carrier predicate (one fragment,
+                    `_note_carrier_free_sql`, release 3.10.0, P-17/D-4)
+                    excludes it: a frozen-only queue is EMPTY for the loop
+                    (the design §4.5, the pre-sleep rechecks).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE title IS NULL "
-                "AND deleted_at IS NULL"
+                "AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(TITLE_JOB)}"
             ).fetchone()
         return int(row[0]) == 0 or self._operation_blocked("title")
 
@@ -3077,13 +3195,21 @@ class BackgroundWorker:
 
                     The summarize queue of the split summary cycle (release
                     3.9.0, LSBN-S-6): its own predicate — the pending
-                    summarizations only.
+                    summarizations only. A note frozen by a summarize
+                    carrier is not the loop's work — the carrier predicate
+                    (one fragment, `_note_carrier_free_sql`, release 3.10.0,
+                    P-17/D-4) excludes it: a frozen-only queue is EMPTY for
+                    the loop (the design §4.5, the pre-sleep rechecks).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE summary_status = 'pending' "
-                "AND deleted_at IS NULL"
+                "AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)}"
             ).fetchone()
         return int(row[0]) == 0 or self._operation_blocked("summarize")
 
@@ -3092,12 +3218,12 @@ class BackgroundWorker:
 
                     The merge queue of the split summary cycle (release 3.9.0,
                     LSBN-S-6): the merge jobs live in `worker_jobs` — under the
-                    slot value `summary` (the legacy slot group) until the
+                    slot value `summary` (the old slot group) until the
                     migration of the slot values (release 3.9.0, LSBN-S-14), and
-                    under the operation name `merge` after it. The `operation`
-                    mode reads BOTH values (the migration moves the rows from one
-                    to the other; the reader covers both) — no work is orphaned
-                    by the migration.
+                    under the operation name `merge` after it. BOTH values are
+                    read (the migration moves the rows from one to the other;
+                    the reader covers both) — no work is orphaned by the
+                    migration.
 
                     #39 (arch §6.9/§13.9): only TAKEABLE work is counted — a
                     frozen job (`attention_at`) cannot be taken by the loop.
@@ -3133,9 +3259,8 @@ class BackgroundWorker:
         # #39 (arch §6.9): with the judge breaker open no batch is taken —
         # the queue is empty for the loop (no busy-loop); the same with decision
         # unavailable and fallback off (no39-05). Release 3.9.0 (LSBN-S-7): the
-        # breaker is read through the operation's key (the operation itself in
-        # the `operation` mode, the slot group in the `legacy` mode) and the
-        # decision rule is per operation there.
+        # breaker is read through the operation's key (the operation itself)
+        # and the decision rule is per operation there.
         return (
             int(row[0]) == 0
             or self._breaker_paused(self._operation_slot("judge"))
@@ -3201,8 +3326,7 @@ class BackgroundWorker:
                     `gate`'s concern, i.e. `worker._slot_gate`, in the framework
                     `run_loop`).
 
-                    The key is the breaker key: the SLOT group in the `legacy`
-                    mode, the OPERATION in the `operation` mode (release 3.9.0,
+                    The key is the breaker key: the OPERATION (release 3.9.0,
                     LSBN-S-7) — the decision rule is per operation there (the
                     design, B4): only `judge` and `classify` wait for the
                     decision slot.
@@ -3221,16 +3345,12 @@ class BackgroundWorker:
                     only the operations whose path goes through the decision
                     slot wait — `judge` and `classify` (the classifier walks
                     into the decision slot). The `summarize`/`title`/`merge`/
-                    `describe`/`embed` operations go. The `legacy` mode keeps
-                    the historical rule: the whole `summary` slot family and
-                    the `judge` slot wait.
+                    `describe`/`embed` operations go.
 
         """
         if not self._decision_blocks_work():
             return False
-        if self._mode() == SLOT_MODEL_OPERATION:
-            return key in _DECISION_BLOCKED_OPERATIONS
-        return key in (SLOT_SUMMARY, SLOT_JUDGE)
+        return key in _DECISION_BLOCKED_OPERATIONS
 
     def queues_health(self) -> dict[str, dict]:
         """Assemble `/health.queues` over the job registry (FR-2.2): SQL only.
@@ -3251,8 +3371,7 @@ class BackgroundWorker:
                     `warnings` — the consumers of the old form must not break) and
                     the keys of the OPERATIONS are added (`title`/`summarize`/
                     `merge`/`judge`/`embed`/`classify` — the counters of a key are
-                    the counters of its operation). The `legacy` mode keeps the
-                    registry's form in every respect.
+                    the counters of its operation).
 
         """
         queues: dict[str, dict] = {}
@@ -3263,8 +3382,7 @@ class BackgroundWorker:
             if spec.is_gated is not None and spec.is_gated():
                 stat = gated_queue_stat(stat)
             queues[spec.queue] = stat
-        if self._mode() == SLOT_MODEL_OPERATION:
-            queues.update(self._operation_queues(queues))
+        queues.update(self._operation_queues(queues))
         return queues
 
     def _operation_queues(self, queues: dict[str, dict]) -> dict[str, dict]:
@@ -3281,13 +3399,13 @@ class BackgroundWorker:
                     vectorization (the `vector` key) and the area records (the
                     `areas` key) — the sum of the two;
                     `classify` — the `reclass` tasks of `worker_jobs` (the
-                    classifier's own tasks), read under the slot values of the
-                    mode (`nodes` legacy / `classify` migrated — LSBN-S-14).
+                    classifier's own tasks), read under BOTH slot values
+                    (`nodes` legacy / `classify` migrated — LSBN-S-14).
 
                     The legacy `summary` key — the summary cycle's aggregate — is
-                    restored here: in the `operation` mode the `summary` job does
-                    not exist (the cycle is cut into three jobs), but the old key
-                    must stay (the consumers of the old form). Its value is the
+                    restored here: the `summary` job does not exist (the cycle is
+                    cut into three jobs), but the old key must stay (the
+                    consumers of the old form). Its value is the
                     historical one — the notes awaiting a title or a summary plus
                     the merge jobs.
 
@@ -3315,7 +3433,7 @@ class BackgroundWorker:
 
                     The classifier's own tasks — the `reclass` rows of
                     `worker_jobs` (the reclassification after stitching) — read
-                    under the slot values of the mode (`nodes` legacy /
+                    under BOTH slot values (`nodes` legacy /
                     `classify` migrated — the migration of LSBN-S-14). The sweep
                     pools of the `nodes` job are NOT counted here: they are the
                     nodes job's work (its own key `nodes`).
@@ -3374,21 +3492,33 @@ class BackgroundWorker:
                     LSBN-T-29) — the method's own waiting/attention computation is
                     untouched.
 
-                    Release 3.9.0 (LSBN-S-15): the merge jobs are read under the slot
-                    values of the MODE — the legacy value `summary` and the operation
-                    name `merge` in the `operation` mode (the migration of
-                    `worker_jobs.slot` — LSBN-S-14). The `legacy` mode reads the
-                    legacy value only (as before — the same rows, the same
-                    counters).
+                    Release 3.9.0 (LSBN-S-15): the merge jobs are read under BOTH
+                    slot values — the old value `summary` and the operation name
+                    `merge` (the migration of `worker_jobs.slot` — LSBN-S-14):
+                    the same rows, the same counters. A note frozen by a
+                    summarize/title carrier is not the counted work — the carrier
+                    predicate (one fragment, `_note_carrier_free_sql`) excludes it
+                    from the count and from the age (release 3.10.0, P-17/D-4).
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(SLOT_SUMMARY, "merge")
         bindings = ", ".join("?" * len(slot_values))
+        # Per-work predicates (AC-40.9: `pending` equals the number of the
+        # sample rows): the title work and the summarize work are independent —
+        # a note frozen for ONE of them still counts the other (a whole-note
+        # AND of the two predicates would drop a mixed note from the counter).
+        notes_free = (
+            "AND ((title IS NULL "
+            f"AND {_note_carrier_free_sql(TITLE_JOB)}) "
+            "OR (summary_status = 'pending' "
+            f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)}))"
+        )
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT "
                 "(SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL "
-                "  AND (title IS NULL OR summary_status = 'pending')) "
+                "  AND (title IS NULL OR summary_status = 'pending') "
+                f"  {notes_free}) "
                 f"+ (SELECT COUNT(*) FROM worker_jobs WHERE slot IN ({bindings}) "
                 "  AND status = 'pending' AND attention_at IS NULL) AS pending, "
                 f"(SELECT COUNT(*) FROM worker_jobs WHERE slot IN ({bindings}) "
@@ -3398,7 +3528,7 @@ class BackgroundWorker:
                 "COALESCE((SELECT MAX(CAST(strftime('%s','now') AS INTEGER) - "
                 "  CAST(strftime('%s', updated_at) AS INTEGER)) FROM notes "
                 "  WHERE deleted_at IS NULL AND (title IS NULL OR "
-                "  summary_status = 'pending')), 0), "
+                f"  summary_status = 'pending') {notes_free}), 0), "
                 "COALESCE((SELECT MAX(CAST(strftime('%s','now') AS INTEGER) - "
                 "  CAST(strftime('%s', created_at) AS INTEGER)) FROM worker_jobs "
                 f"  WHERE slot IN ({bindings}) AND status = 'pending'), 0)"
@@ -3421,15 +3551,21 @@ class BackgroundWorker:
                     title work), `oldest_pending_sec` — their age. The pending
                     → waiting move on a breaker is done by the framework
                     (`is_gated` → `gated_queue_stat`, 3.4.1, LSBN-T-29).
+                    A note frozen by a title carrier is not the queue's work —
+                    the carrier predicate excludes it (release 3.10.0, P-17/D-4).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS pending, "
                 "MAX(CAST(strftime('%s','now') AS INTEGER) - "
                 "CAST(strftime('%s', updated_at) AS INTEGER)) "
                 "AS oldest_pending_sec FROM notes "
-                "WHERE title IS NULL AND deleted_at IS NULL"
+                f"WHERE title IS NULL AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(TITLE_JOB)}"
             ).fetchone()
         return queue_snapshot(row["pending"], row["oldest_pending_sec"])
 
@@ -3439,16 +3575,22 @@ class BackgroundWorker:
                     The summarize queue of the split summary cycle (release
                     3.9.0, LSBN-S-6): `pending` — the notes with
                     `summary_status='pending'`, `oldest_pending_sec` — their
-                    age.
+                    age. A note frozen by a summarize carrier is not the
+                    queue's work — the carrier predicate excludes it
+                    (release 3.10.0, P-17/D-4).
 
         """
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS pending, "
                 "MAX(CAST(strftime('%s','now') AS INTEGER) - "
                 "CAST(strftime('%s', updated_at) AS INTEGER)) "
                 "AS oldest_pending_sec FROM notes "
-                "WHERE summary_status = 'pending' AND deleted_at IS NULL"
+                "WHERE summary_status = 'pending' AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)}"
             ).fetchone()
         return queue_snapshot(row["pending"], row["oldest_pending_sec"])
 
@@ -3461,10 +3603,9 @@ class BackgroundWorker:
                     waiting for a human); `waiting = attention`. The age
                     (3.3.1, LSBN-S-3) — over ALL of the pending jobs (an
                     attention-only state must not give `null`). The jobs are
-                    read under the slot values of the mode — the legacy value
-                    `summary` and the operation name `merge` in the `operation`
-                    mode (the migration of the values is release 3.9.0,
-                    LSBN-S-14; the reader covers both).
+                    read under the operation name `merge`; the reader also
+                    covers the old value `summary` of the database (the
+                    migration of the values is release 3.9.0, LSBN-S-14).
 
         """
         self._ensure_job_table()
@@ -3629,9 +3770,8 @@ class BackgroundWorker:
                 [_embed_input(row["title"], row["text"]) for row in rows]
             )
         except EmbeddingError as exc:
-            # Release 3.9.0 (LSBN-S-13): in the `operation` mode the failure is
-            # a failure of the `embed` operation (its own breaker); the `legacy`
-            # mode keeps the path as it was (no event, no breaker).
+            # Release 3.9.0 (LSBN-S-13): the failure is a failure of the `embed`
+            # operation (its own breaker).
             self._note_embed_failure(
                 EMBEDDING_JOB,
                 exc,
@@ -3715,8 +3855,7 @@ class BackgroundWorker:
         except EmbeddingError as exc:
             # #39: an embedding slot failure carries the outcome type (the records — pending).
             # Release 3.9.0 (LSBN-S-7): the breaker key is the operation — the
-            # `embed` operation in the `operation` mode, the `embedding` slot in
-            # the `legacy` mode.
+            # `embed` operation.
             self._log_slot_failure(
                 AREAS_JOB,
                 self._operation_slot("embed"),
@@ -3793,7 +3932,14 @@ class BackgroundWorker:
                     also releases the batch — the other positions stay pending and are
                     picked up on back-off after the slot returns (the migration
                     retry-later precedent); otherwise a "hanging" provider would burn up
-                    to 32 × 900 s per batch. A stale note (deleted/the vector not ready) —
+                    to 32 × 900 s per batch. Release 3.10.0 (P-19, FR-40.15): a repair-loop
+                    quarantine stop (`QUARANTINE_STOPS`) freezes the PAIR row right away
+                    (`_quarantine_job`, `attention`, no attempt counter). The routes differ:
+                    `no_progress`/`rounds_exhausted`/`budget_eaten_by_reasoning` — the
+                    sibling jobs keep going; `runaway`/`timeout` — the batch is released
+                    (the outcome is in `_BATCH_ABORT_OUTCOMES`): the sibling jobs stay
+                    pending and are picked up on the next pass. A stale note (deleted/the
+                    vector not ready) —
                     the job is released.
                     A note with a timer (TTL, no46-03) — also released, but BEFORE the
                     judge and without model calls (a `dedup_skipped` event,
@@ -3909,12 +4055,25 @@ class BackgroundWorker:
                 except JudgeError as exc:
                     # #39 (§6.7): a slot failure carries the outcome type and a reason fragment.
                     # Release 3.9.0 (LSBN-S-7): the breaker key is the operation.
+                    # Release 3.10.0 (P-19, FR-40.15; design §4.5): a repair-loop
+                    # stop freezes the PAIR row — attention immediately, without
+                    # the `_note_attempt` counter (the row carries the pair
+                    # identity in its payload; `_quarantine_job` merges it).
+                    quarantined = (
+                        getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
+                    )
                     self._log_slot_failure(
                         JUDGE_JOB,
                         self._operation_slot("judge"),
                         outcome_of(exc),
                         event="dedup_judge_failed",
-                        message="dedup: judge undecidable — both notes kept, retry queued",
+                        message=(
+                            "dedup: repair quarantined — pair frozen for "
+                            "attention, both notes kept"
+                            if quarantined
+                            else "dedup: judge undecidable — both notes kept, "
+                            "retry queued"
+                        ),
                         note_id=note_id,
                         detail=str(exc),
                         candidates=[
@@ -3922,11 +4081,19 @@ class BackgroundWorker:
                         ],
                         meta=getattr(exc, "meta", None),
                     )
-                    self._note_attempt(
-                        job["id"],
-                        outcome_of(exc),
-                        detail=str(exc),
-                    )
+                    if quarantined:
+                        self._quarantine_job(
+                            int(job["id"]),
+                            str(getattr(exc, "stop_reason", None)),
+                            violation=getattr(exc, "violation", None),
+                            rounds=int(getattr(exc, "rounds", 0) or 0),
+                        )
+                    else:
+                        self._note_attempt(
+                            job["id"],
+                            outcome_of(exc),
+                            detail=str(exc),
+                        )
                     if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                         # transient/auth: release the batch; the rest — a retry on
                         # back-off (the migration retry-later precedent).
@@ -3986,7 +4153,6 @@ class BackgroundWorker:
                     the earlier note (the decision O. Q1 of 15.11.2026 — a merge
                     does not create a new entity, no model call is made), the other
                     parts are written with a NULL title and go to the `title` queue.
-                    The `legacy` mode is unchanged.
         """
         if self._summarizer is None:
             return 0  # a test mode without a summarizer: merging is impossible
@@ -4119,11 +4285,12 @@ class BackgroundWorker:
                     done += 1
                     continue
             except MergeIncompleteError as exc:
-                # F-23 p. 6: the merge did not converge within MERGE_MAX_ROUNDS (the model
-                # loses content). A retry would give the same two rounds — the pair is
+                # F-23 p. 6 (release 3.10.0, P-18/OQ-4): the merge never produced
+                # a valid answer on the shared repair loop (rounds exhausted or
+                # no progress). A retry would give the same rounds — the pair is
                 # DEFERRED: the job is released, BOTH notes are alive, an event
-                # into the jobs journal and a warnings record (the subject — the pair's earlier note,
-                # the payload carries the later one and the reason).
+                # into the jobs journal and a warnings record with the numbers
+                # (the rounds, the stop reason, the last violation).
                 self._mark_job_done(job["id"])
                 done += 1
                 self._log_slot_failure(
@@ -4133,7 +4300,8 @@ class BackgroundWorker:
                     event="dedup_merge_deferred",
                     message=(
                         "dedup: merge incomplete after "
-                        f"{getattr(exc, 'rounds', MERGE_MAX_ROUNDS)} rounds — "
+                        f"{getattr(exc, 'rounds', 0)} round(s) "
+                        f"({getattr(exc, 'stop_reason', None)}) — "
                         "pair deferred, both notes kept"
                     ),
                     older_id=older_id,
@@ -4145,10 +4313,45 @@ class BackgroundWorker:
                     older_id,
                     note_id,
                     reason=str(exc),
-                    rounds=int(getattr(exc, "rounds", MERGE_MAX_ROUNDS)),
+                    rounds=int(getattr(exc, "rounds", 0) or 0),
+                    stop_reason=getattr(exc, "stop_reason", None),
+                    violation=getattr(exc, "violation", None),
                 )
                 continue
             except SummaryError as exc:
+                if getattr(exc, "stop_reason", None) in QUARANTINE_STOPS:
+                    # I-1 (release 3.10.0 review; FR-40.14): the cycle
+                    # quarantine of merge (a timeout / eaten budget — one
+                    # round) carries `deferred` (OQ-4) in repair_result: the
+                    # pair is DEFERRED with the numbers, not retried as
+                    # dedup_merge_failed.
+                    self._mark_job_done(job["id"])
+                    done += 1
+                    self._log_slot_failure(
+                        self._job_name("merge"),
+                        self._operation_slot("merge"),
+                        outcome_of(exc),
+                        event="dedup_merge_deferred",
+                        message=(
+                            "dedup: merge quarantined by the repair cycle "
+                            f"after {getattr(exc, 'rounds', 0)} round(s) "
+                            f"({getattr(exc, 'stop_reason', None)}) — "
+                            "pair deferred, both notes kept"
+                        ),
+                        older_id=older_id,
+                        note_id=note_id,
+                        detail=str(exc),
+                        meta=getattr(exc, "meta", None),
+                    )
+                    self._defer_merge_pair(
+                        older_id,
+                        note_id,
+                        reason=str(exc),
+                        rounds=int(getattr(exc, "rounds", 0) or 0),
+                        stop_reason=getattr(exc, "stop_reason", None),
+                        violation=getattr(exc, "violation", None),
+                    )
+                    continue
                 self._log_slot_failure(
                     self._job_name("merge"),
                     self._operation_slot("merge"),
@@ -4198,29 +4401,48 @@ class BackgroundWorker:
         return done
 
     def _defer_merge_pair(
-        self, older_id: int, note_id: int, *, reason: str, rounds: int
+        self,
+        older_id: int,
+        note_id: int,
+        *,
+        reason: str,
+        rounds: int,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
-        """Defer a merge pair (F-23 p. 6): a warnings record.
+        """Defer a merge pair (F-23 p. 6; OQ-4): a warnings record.
 
                     An open kind=`merge_deferred` warning on the pair's earlier note
                     (upsert: re-deferring the same pair moves updated_at, does not
-                    multiply rows); the payload carries the later note, the rounds count
-                    and the reason. With the warnings service unavailable (test DI builds)
-                    the deferring remains a journal event only — it does not spoil the
-                    data.
+                    multiply rows); the payload carries the later note, the rounds
+                    count, the reason and the loop's numbers (the stop reason and
+                    the last violation — OQ-4 "отложение с числами"). With the
+                    warnings service unavailable (test DI builds) the deferring
+                    remains a journal event only — it does not spoil the data.
         """
         if self._warnings is None:
             return
+        payload: dict = {
+            "newer_id": note_id,
+            "rounds": rounds,
+            "reason": reason[:500],
+        }
+        if stop_reason:
+            payload["stop_reason"] = stop_reason
+        if violation is not None:
+            payload["violation_kind"] = violation.kind
+            payload["need"] = violation.need
+            payload["got"] = violation.got
         try:
             self._warnings.open(
                 MERGE_DEFERRED_WARNING,
                 "note",
                 older_id,
                 (
-                    f"merge deferred after {rounds} rounds: parts do not fully "
+                    f"merge deferred after {rounds} round(s): parts do not fully "
                     "cover the sources — both notes kept"
                 ),
-                {"newer_id": note_id, "rounds": rounds, "reason": reason[:500]},
+                payload,
             )
         except Exception:  # noqa: BLE001 — a warning does not break the loop
             logging.getLogger("app").warning(
@@ -4291,8 +4513,9 @@ class BackgroundWorker:
                     sorted).
 
                     JudgeError is propagated — process_judge_pending treats a judge
-                    failure as a merge failure (the work stays pending, a retry on
-                    back-off, NFR-3): uncertainty is never turned into "not duplicate".
+                    failure as a merge failure: the work stays pending (NFR-3) or, for
+                    a repair-loop quarantine stop (P-19), the PAIR row is frozen for
+                    attention: uncertainty is never turned into "not duplicate".
 
                     by_id — freshly read notes rows (id → row): the judge compares the
                     pair's texts (the fresh one, the candidate) — the argument order is
@@ -4343,11 +4566,14 @@ class BackgroundWorker:
                     Only migration notes (new ones always have a title — the decision-#9
                     contract); the queue is filled only by migration and empties after
                     processing. A thinking call of the summary slot (SummaryService.title
-                    — the prompt baked in as TITLE_PROMPT, Phase 11); the result is
-                    trimmed to TITLE_MAX_WORDS words mechanically; the title is written.
-                    A generation failure (SummaryError) — the note stays titleless, a
-                    retry on back-off (NFR-3); a wait-class outcome
-                    (unavailable/timeout/auth, `_BATCH_ABORT_OUTCOMES`, LSBN-T-28) also
+                    — the prompt baked in as TITLE_PROMPT, Phase 11); release 3.10.0:
+                    the answer is validated and repaired in the same thread — the
+                    title is written only when it is VALID (the mechanical trimming
+                    `_truncate_title` is deleted). A generation failure (SummaryError)
+                    — the note stays titleless, a retry on back-off (NFR-3); a cycle
+                    quarantine freezes the note-carrier row (`_quarantine_note`,
+                    attention immediately — FR-40.15, per-item — FR-40.8); a wait-class
+                    outcome (unavailable/timeout/auth, `_BATCH_ABORT_OUTCOMES`, LSBN-T-28) also
                     releases the batch — the other positions stay titleless and are picked
                     up on back-off after the slot returns (the migration retry-later
                     precedent). Returns the number of written titles (up to the failure,
@@ -4357,17 +4583,24 @@ class BackgroundWorker:
                     title takes part in encoding) — in the same transaction vectorization
                     returns to 'pending' and notes_vec is reset; the notes-queue worker
                     re-encodes with the title (_embed_input). Chunk vectors are untouched
-                    (decision D1: the title does not affect them).
+                    (decision D1: the title does not affect them). A note frozen by a
+                    title carrier (`_quarantine_note`) is not the batch's work — the
+                    carrier predicate excludes it from the sample (release 3.10.0,
+                    P-17/D-4); the note waits for a human.
         """
         if self._summarizer is None:
             return 0
         batch = (
             limit if limit is not None else self._settings.embedding_batch_size
         )
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             rows = conn.execute(
                 "SELECT id, text FROM notes "
                 "WHERE title IS NULL AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(TITLE_JOB)} "
                 "ORDER BY id LIMIT ?",
                 (batch,),
             ).fetchall()
@@ -4376,16 +4609,36 @@ class BackgroundWorker:
             try:
                 generated = self._summarizer.title(row["text"])
             except SummaryError as exc:
+                # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
+                # the acting `title_failed` first; a QUARANTINE_STOPS stop freezes
+                # the note-carrier row — attention immediately, the title stays
+                # NULL; the quarantine is per-item (FR-40.8) and a wait-class
+                # outcome releases the batch, as before.
+                quarantined = getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
                 self._log_slot_failure(
                     self._job_name("title"),
                     self._operation_slot("title"),
                     outcome_of(exc),
                     event="title_failed",
-                    message="title: generation failed — kept null, retry by back-off",
+                    message=(
+                        "title: repair quarantined — note frozen for attention, "
+                        "title kept null"
+                        if quarantined
+                        else "title: generation failed — kept null, retry by back-off"
+                    ),
                     note_id=row["id"],
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
                 )
+                if quarantined:
+                    self._quarantine_note(
+                        TITLE_JOB,
+                        int(row["id"]),
+                        str(getattr(exc, "stop_reason", None)),
+                        violation=getattr(exc, "violation", None),
+                        rounds=int(getattr(exc, "rounds", 0) or 0),
+                        text=row["text"],
+                    )
                 if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                     # transient/auth: release the batch; the rest — a retry on
                     # back-off (the migration retry-later precedent).
@@ -4397,9 +4650,11 @@ class BackgroundWorker:
                 generated.meta,
                 note_id=row["id"],
             )
-            title = self._truncate_title(generated.text)
-            if not title:
-                continue
+            # The VALIDATED answer verbatim (release 3.10.0, P-16): the title
+            # validator holds the shape (≤ title_max_words words, no markdown,
+            # no quotes) and the repair loop brings the answer to it — there is
+            # nothing left to trim mechanically (`_truncate_title` is deleted).
+            title = generated.text
             with session(self._settings) as conn, transaction(conn):
                 cursor = conn.execute(
                     "UPDATE notes SET title = ? "
@@ -4436,16 +4691,6 @@ class BackgroundWorker:
                     },
                 )
         return done
-
-    @staticmethod
-    def _truncate_title(text: str) -> str:
-        """Trim a generated title to TITLE_MAX_WORDS words (decision #9).
-
-                    Words = len(title.split()) — as in the validation contract
-                    (notes.py).
-        """
-        words = text.split()
-        return " ".join(words[:TITLE_MAX_WORDS])
 
     def process_summary_pending(self, limit: int | None = None) -> int:
         """Summarize one pending batch; the count brought to 'ok'.
@@ -4488,16 +4733,29 @@ class BackgroundWorker:
                     position that released the batch (a wait class, `break` — its status
                     also stays pending), and an empty run give no signal: "models
                     unavailable → the task waits" holds.
+
+                    The edit protocol of the carriers (release 3.10.0, P-17/D-4): at
+                    the BEGINNING the run releases the summarize carriers whose note
+                    text changed since the freeze (`_release_edited_carriers`,
+                    `reason = edit` — the design §4.5); a released note (its carrier
+                    row closed) is taken by THIS run's sample at once. A note with a
+                    live carrier is not the batch's work at all — the carrier
+                    predicate excludes it from the sample; it waits for a human.
         """
+        self._release_edited_carriers(SUMMARIZE_JOB)
         if self._summarizer is None:
             return 0
         batch = (
             limit if limit is not None else self._settings.embedding_batch_size
         )
+        # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
+        # created table exists (memoized, cheap; the release step already did).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             rows = conn.execute(
                 "SELECT id, text, namespace, classified_at FROM notes "
                 "WHERE summary_status = 'pending' AND deleted_at IS NULL "
+                f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)} "
                 "ORDER BY id LIMIT ?",
                 (batch,),
             ).fetchall()
@@ -4525,19 +4783,41 @@ class BackgroundWorker:
                 try:
                     summary_result = self._summarizer.summarize(text)
                 except SummaryError as exc:
+                    # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
+                    # write the acting `summary_failed` (the event and the breaker)
+                    # first; then — if the cycle stopped on a QUARANTINE_STOPS
+                    # reason — freeze the note-carrier row: attention IMMEDIATELY,
+                    # not after slot_max_attempts (FR-40.15). Nothing was saved or
+                    # trimmed. The quarantine is per-item (FR-40.8): the batch goes
+                    # on; a wait-class outcome (timeout/runaway) still releases it.
+                    quarantined = getattr(exc, "stop_reason", None) in QUARANTINE_STOPS
                     self._log_slot_failure(
                         self._job_name("summarize"),
                         self._operation_slot("summarize"),
                         outcome_of(exc),
                         event="summary_failed",
                         message=(
-                            "summary: generation failed — kept pending, "
-                            "retry by back-off"
+                            "summary: repair quarantined — note frozen for "
+                            "attention, nothing saved"
+                            if quarantined
+                            else (
+                                "summary: generation failed — kept pending, "
+                                "retry by back-off"
+                            )
                         ),
                         note_id=row["id"],
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
                     )
+                    if quarantined:
+                        self._quarantine_note(
+                            SUMMARIZE_JOB,
+                            int(row["id"]),
+                            str(getattr(exc, "stop_reason", None)),
+                            violation=getattr(exc, "violation", None),
+                            rounds=int(getattr(exc, "rounds", 0) or 0),
+                            text=text,
+                        )
                     if outcome_of(exc) in _BATCH_ABORT_OUTCOMES:
                         # transient/auth: release the batch; the rest — a retry on
                         # back-off (the migration retry-later precedent).
@@ -4706,16 +4986,19 @@ class BackgroundWorker:
         """Mark a default note after summarization; the auto-move.
 
                     Only default notes (placed ones are not shaken up, §5.7) and only one
-                    pass (classified_at — anti-looping; a retry — after memory_update,
-                    which resets the summary to pending). A classifier failure
+                    pass (classified_at — anti-looping). A classifier failure
                     (ClassificationError) does not spoil the data: the note stays in
-                    default, classified_at is not set — a retry at the next update.
+                    default, classified_at is not set — a repair quarantine freezes
+                    the note-carrier for attention (a human decides), a plain
+                    failure keeps the note for the next update (the fix-cycle 1
+                    review, N-3).
 
                     The auto-move into an existing node — at confidence ≥
-                    NAMESPACE_AUTO_MOVE_MIN_CONFIDENCE: into an existing leaf (if the
-                    subdomain_hint matched a registered one), else into the domain's root;
-                    a new leaf (the subdomain_hint not registered) stays in default — the
-                    trigger (Step 5) will create it and move the notes by a retro-move.
+                    NAMESPACE_AUTO_MOVE_MIN_CONFIDENCE, into an EXISTING node only:
+                    the hint must be a registered path (spec 6.2 — the model takes
+                    the path verbatim from the list, a new slug is not a valid
+                    answer), a generic/null result keeps the note in default (the
+                    fix-cycle 1 review, N-3).
                     The move sets vector_status='pending' — the worker re-encodes the
                     vector into the new namespace's partition (the old vector goes
                     DELETE+INSERT).
@@ -4741,23 +5024,49 @@ class BackgroundWorker:
             # the model is NOT called. The note stays unclassified (the work is
             # not lost: the sweep of the `nodes` job takes it after the pause).
             return
+        if self._classify_carrier_frozen(note_id):
+            # The carrier check (release 3.10.0, P-17/D-4; the review of tray W):
+            # a note frozen by the `classify` carrier is NOT the grooming's work —
+            # the grooming runs right after the summary write and the summarize
+            # sample does not exclude the classify carriers; without this check
+            # the grooming would bypass the quarantine. The note waits for a human
+            # (the same rule the sweep sample applies through the SQL predicate).
+            return
         known = self._namespaces.list_all()["namespaces"]
         try:
             result = self._classifier.classify(text, known)
         except ClassificationError as exc:
             # Release 3.9.0 (LSBN-S-7): the breaker key is the operation — the
-            # `classify` operation in the `operation` mode, the `summary` slot
-            # in the `legacy` mode.
+            # `classify` operation. The repair-loop route (release 3.10.0,
+            # FR-40.15; design §4.4): the acting failure is journaled first; a
+            # cycle quarantine freezes the note-carrier row of `classify` —
+            # attention IMMEDIATELY; the note stays in default and the sweep
+            # sample excludes it (P-17/D-4).
+            quarantined = exc.stop_reason in QUARANTINE_STOPS
             self._log_slot_failure(
                 SUMMARY_JOB,
                 self._operation_slot("classify"),
                 outcome_of(exc),
                 event="classify_failed",
-                message="classify: failed — note stays in default, retry on next update",
+                message=(
+                    "classify: repair quarantined — note frozen for attention, "
+                    "stays in default"
+                    if quarantined
+                    else "classify: failed — note stays in default, retry on next update"
+                ),
                 note_id=note_id,
                 detail=str(exc),
                 meta=getattr(exc, "meta", None),
             )
+            if quarantined:
+                self._quarantine_note(
+                    "classify",
+                    note_id,
+                    str(exc.stop_reason),
+                    violation=exc.violation,
+                    rounds=exc.rounds,
+                    text=text,
+                )
             return
         self._log_slot_call(
             SUMMARY_JOB, self._operation_slot("classify"), result.meta, note_id=note_id
@@ -4783,6 +5092,27 @@ class BackgroundWorker:
         # over the threshold — run the promotion pipeline (auto-create/merge).
         self._run_promotion()
 
+    def _classify_carrier_frozen(self, note_id: int) -> bool:
+        """The note carries a live `classify` quarantine row (P-17/D-4).
+
+                    The single-note form of `_note_carrier_free_sql('classify')`
+                    (the fix-cycle 1 review, M-1: ONE carrier predicate
+                    everywhere): the grooming samples no queue (it walks the
+                    just-summarized note), so the frozen check runs per note.
+                    The predicate reads `worker_jobs` (P-17) — the table is
+                    ensured first (memoized, cheap).
+        """
+        self._ensure_job_table()
+        # `NOT <fragment>` — "the note HAS a frozen `classify` carrier":
+        # frozen when the carrier-free check finds no free state.
+        with session(self._settings) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM notes WHERE notes.id = ? "
+                f"AND NOT ({_note_carrier_free_sql('classify')}) LIMIT 1",
+                (note_id,),
+            ).fetchone()
+        return row is not None
+
     def _run_promotion(self, job: str = SUMMARY_JOB) -> None:
         """The domain trigger (Step 5) after a default note's classification.
 
@@ -4802,32 +5132,24 @@ class BackgroundWorker:
                     the next default-note classification or the next sweep run: groups are
                     not lost, they just reach the threshold later.
 
-                    Release 3.9.0 (LSBN-S-8): in the `operation` mode the structural
-                    judge has its OWN breaker — while it is closed the judge is not
-                    called (the candidate waits), and its failure is recorded at that
-                    breaker (the dedup judge's breaker is not touched). The `legacy`
-                    mode is unchanged: the failures stay inside the trigger and the
-                    whole slot group shares one breaker.
+                    Release 3.9.0 (LSBN-S-8): the structural judge has its OWN
+                    breaker — while it is closed the judge is not called (the
+                    candidate waits), and its failure is recorded at that
+                    breaker (the dedup judge's breaker is not touched).
 
                     Release 3.9.0 (LSBN-S-10): the same for the `describe`
                     operation — its own breaker: while it is closed the
                     description model is not called (the candidate waits), and
                     its failure is recorded at that breaker (the neighbours —
-                    `classify`, `summarize`, `judge` — are not touched). The
-                    `legacy` mode is unchanged: the description is attempted as
-                    before (the pause of the slot group stops the job).
+                    `classify`, `summarize`, `judge` — are not touched).
         """
         if self._promoter is None:
             return  # a test mode without the trigger
-        is_operation_mode = self._mode() == SLOT_MODEL_OPERATION
         try:
-            if is_operation_mode:
-                report = self._promoter.run(
-                    judge_enabled=not self._operation_blocked("structure_judge"),
-                    describe_enabled=not self._operation_blocked("describe"),
-                )
-            else:
-                report = self._promoter.run()
+            report = self._promoter.run(
+                judge_enabled=not self._operation_blocked("structure_judge"),
+                describe_enabled=not self._operation_blocked("describe"),
+            )
         except Exception:
             logging.getLogger("app").warning(
                 "promotion: run failed — trigger deferred to next classification",
@@ -4839,9 +5161,8 @@ class BackgroundWorker:
                 exc_info=True,
             )
             return
-        if is_operation_mode:
-            self._note_structure_judge_failures(job)
-            self._note_describe_failures(job)
+        self._note_structure_judge_failures(job)
+        self._note_describe_failures(job)
         if any(report.values()):
             # The summary — under one key: 'created' clashes with the LogRecord
             # attribute (the creation time) — extra does not accept it.
@@ -4983,13 +5304,20 @@ class BackgroundWorker:
             return 0
         done = 0
         for job in self._pending_jobs(NODES_JOB, NODES_RECLASS_KIND, limit):
-            if self._process_reclass_job(int(job["note_id"])):
+            if self._process_reclass_job(int(job["note_id"]), job_id=int(job["id"])):
                 self._mark_job_done(job["id"])
                 done += 1
         return done
 
-    def _process_reclass_job(self, note_id: int) -> bool:
+    def _process_reclass_job(self, note_id: int, *, job_id: int) -> bool:
         """Parse one after-stitching task; True — the task left the queue.
+
+                    `job_id` — the id of the task row in the queue snapshot (release
+                    3.10.0, FR-40.15); REQUIRED (the fix-cycle 1 review, N-2: a
+                    caller without a queue row cannot be frozen honestly): a cycle
+                    quarantine freezes THAT row through `_quarantine_job` — attention
+                    immediately; the frozen row is not re-taken (`_pending_jobs`
+                    reads `attention_at IS NULL` only).
 
                     We read the note and decide (FR-2.2/FR-2.5 of lsb-0012, arch §3.5):
 
@@ -5041,18 +5369,34 @@ class BackgroundWorker:
             # A classifier failure does not spoil the data (FR-3.1): the note stays
             # in its current node, no markup is written, the task — pending. #39:
             # the event carries the outcome type of the summary slot's failure.
-            # Release 3.9.0 (LSBN-S-7): the breaker key is the operation.
+            # Release 3.9.0 (LSBN-S-7): the breaker key is the operation. The
+            # repair-loop route (release 3.10.0, FR-40.15; design §4.4): a cycle
+            # quarantine freezes the EXISTING reclass task row — attention
+            # IMMEDIATELY, the task waits for a human (`_pending_jobs` does not
+            # take frozen rows).
+            quarantined = exc.stop_reason in QUARANTINE_STOPS
             self._log_slot_failure(
                 NODES_JOB,
                 self._operation_slot("classify"),
                 outcome_of(exc),
                 event="node_order_failed",
-                message="nodes: reclass failed — note stays in its node, retry by back-off",
+                message=(
+                    "nodes: reclass quarantined — task frozen for attention"
+                    if quarantined
+                    else "nodes: reclass failed — note stays in its node, retry by back-off"
+                ),
                 note_id=note_id,
                 detail=str(exc),
                 source="after_merge",
                 meta=getattr(exc, "meta", None),
             )
+            if quarantined:
+                self._quarantine_job(
+                    job_id,
+                    str(exc.stop_reason),
+                    violation=exc.violation,
+                    rounds=exc.rounds,
+                )
             return False
         self._log_slot_call(
             NODES_JOB, self._operation_slot("classify"), result.meta, note_id=note_id
@@ -5099,8 +5443,11 @@ class BackgroundWorker:
                     summary, newest first; the classifier's input — `title` + `summary`
                     (arch §3.4; the full `text` is not given). The classifier call count
                     per run is limited by the `JOB_NODES_CLASSIFIER_BUDGET` budget and the
-                    shared budget's remainder. A classifier failure does not mark the note
-                    — it stays a candidate of the next run (FR-3.2).
+                    shared budget's remainder. A classifier failure does not mark the
+                    note: a repair quarantine freezes the note-carrier for attention
+                    and the sample excludes it on the next runs, a plain failure keeps
+                    it a candidate of the next run (FR-3.2; the fix-cycle 1 review,
+                    N-3).
         """
         limit = min(budget, self._settings.job_nodes_classifier_budget)
         if limit <= 0 or self._classifier is None:
@@ -5110,6 +5457,9 @@ class BackgroundWorker:
             # the model is NOT called, the notes stay candidates of the next
             # run (the work is not lost).
             return 0
+        # The carrier predicate reads worker_jobs (P-17) — the table exists
+        # lazily; make sure it is there before the sample (memoized, cheap).
+        self._ensure_job_table()
         with session(self._settings) as conn:
             rows = conn.execute(_NODES_CLASSIFY_SELECT, (limit,)).fetchall()
         known = self._namespaces.list_all()["namespaces"]
@@ -5121,17 +5471,37 @@ class BackgroundWorker:
             try:
                 result = self._classifier.classify(text, known)
             except ClassificationError as exc:
-                # Release 3.9.0 (LSBN-S-7): the breaker key is the operation.
+                # Release 3.9.0 (LSBN-S-7): the breaker key is the operation. The
+                # repair-loop route (release 3.10.0, FR-40.15; design §4.4): a
+                # cycle quarantine freezes the note-carrier row of `classify` —
+                # attention IMMEDIATELY; the sample excludes the frozen note on
+                # the next runs (P-17/D-4), the batch goes on (per-item).
+                quarantined = exc.stop_reason in QUARANTINE_STOPS
                 self._log_slot_failure(
                     NODES_JOB,
                     self._operation_slot("classify"),
                     outcome_of(exc),
                     event="classify_failed",
-                    message="nodes: classify failed — note stays in default, retry later",
+                    message=(
+                        "nodes: classify quarantined — note frozen for attention"
+                        if quarantined
+                        else "nodes: classify failed — note stays in default, retry later"
+                    ),
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
                 )
+                if quarantined:
+                    # `text` — the model's input (title+summary): the fingerprint
+                    # of the PROCESSED version is the quarantine's baseline.
+                    self._quarantine_note(
+                        "classify",
+                        note_id,
+                        str(exc.stop_reason),
+                        violation=exc.violation,
+                        rounds=exc.rounds,
+                        text=text,
+                    )
                 continue  # no marker: the note is a sweep candidate again
             self._log_slot_call(
                 NODES_JOB, self._operation_slot("classify"), result.meta, note_id=note_id
@@ -5347,9 +5717,8 @@ class BackgroundWorker:
         written = 0
         for batch, result in zip(batches, results):
             if isinstance(result, EmbeddingError):
-                # Release 3.9.0 (LSBN-S-13): in the `operation` mode the failure
-                # is a failure of the `embed` operation (its own breaker); the
-                # `legacy` mode keeps the path as it was.
+                # Release 3.9.0 (LSBN-S-13): the failure is a failure of the
+                # `embed` operation (its own breaker).
                 self._note_embed_failure(
                     EMBEDDING_JOB,
                     result,
@@ -5446,43 +5815,6 @@ def build_embedding_job(worker: BackgroundWorker, settings: Settings) -> JobSpec
     )
 
 
-def build_summary_job(
-    worker: BackgroundWorker, settings: Settings
-) -> JobSpec | None:
-    """The `summary` job: title-gen → summarize → merge, the `summary` signal.
-
-                The slot gate (3.4.1, LSBN-T-29): `gate` — `_slot_gate` (with a probe
-                knock), `is_gated` — `_slot_blocked` (snapshots without models).
-                Without a summarizer (the Phase-3 test mode) the job is not
-                applicable — the builder returns None and it does not enter the
-                registry (the loop did not exist before either).
-
-                The `legacy` mode only (release 3.9.0, LSBN-S-6): in the
-                `operation` mode the cycle is cut into three jobs — the
-                `title`, `summarize` and `merge` ones (their own builders
-                below); the combined job does not exist there.
-    """
-    if worker._mode() == SLOT_MODEL_OPERATION:
-        return None  # the split jobs take its place (LSBN-S-6)
-    if worker._summarizer is None:
-        return None
-    return JobSpec(
-        name=SUMMARY_JOB,
-        queue="summary",
-        interval_sec=settings.pending_retry_sec,
-        batch=None,
-        enabled=True,
-        process=worker._process_summary,
-        queue_empty=worker._summary_queue_empty,
-        wait_event=worker._summary_event,
-        idle_hook=None,
-        queue_stat=worker._summary_queue_stat,
-        slot=SLOT_SUMMARY,
-        gate=lambda: worker._slot_gate(SLOT_SUMMARY, SUMMARY_JOB),
-        is_gated=lambda: worker._slot_blocked(SLOT_SUMMARY),
-    )
-
-
 def build_title_job(
     worker: BackgroundWorker, settings: Settings
 ) -> JobSpec | None:
@@ -5494,12 +5826,7 @@ def build_title_job(
                 `_slot_gate` with the operation's breaker (with a probe knock),
                 `is_gated` — the same condition without models.
 
-                The `operation` mode only: in the `legacy` mode the whole cycle
-                is the `summary` job (as before) — the builder returns None and
-                the job does not enter the registry.
     """
-    if worker._mode() != SLOT_MODEL_OPERATION:
-        return None
     if worker._summarizer is None:
         return None
     return JobSpec(
@@ -5528,10 +5855,8 @@ def build_summarize_job(
                 LSBN-S-6): its own queue (`summary_status='pending'`), its own
                 signal, its own breaker (the `summarize` operation).
 
-                The `operation` mode only — see `build_title_job`.
+                See `build_title_job`.
     """
-    if worker._mode() != SLOT_MODEL_OPERATION:
-        return None
     if worker._summarizer is None:
         return None
     return JobSpec(
@@ -5561,10 +5886,8 @@ def build_merge_job(worker: BackgroundWorker, settings: Settings) -> JobSpec | N
                 own signal (set at the merge job's creation), its own breaker
                 (the `merge` operation).
 
-                The `operation` mode only — see `build_title_job`.
+                See `build_title_job`.
     """
-    if worker._mode() != SLOT_MODEL_OPERATION:
-        return None
     if worker._summarizer is None:
         return None
     return JobSpec(
@@ -5600,9 +5923,8 @@ def build_judge_job(worker: BackgroundWorker, settings: Settings) -> JobSpec:
                 Release 3.9.0 (LSBN-S-8): the judge operation goes through the
                 operation API (`_operation_slot`/`_operation_blocked`): the gate
                 and the blocked check are read from the breaker of the
-                `judge` operation — in the `operation` mode its own breaker
-                (the dedup judge and the structural judge do not share one),
-                in the `legacy` mode the `judge` slot group (as before).
+                `judge` operation — its own breaker (the dedup judge and the
+                structural judge do not share one).
     """
     return JobSpec(
         name=JUDGE_JOB,
@@ -5731,13 +6053,11 @@ def build_nodes_job(worker: BackgroundWorker, settings: Settings) -> JobSpec:
 # Registering the worker's loops in the framework registry (FR-1.1): the framework assembles jobs
 # from `JOB_BUILDERS`; one's own module appends its builders after their definitions
 # (the import is one-way — worker → jobs, no cycle). The order — as the loops had:
-# embedding, summary, judge, areas, expiration, nodes. Release 3.9.0 (LSBN-S-6): the
-# three split jobs of the summary cycle stand where the `summary` job stands — in the
-# `legacy` mode they do not enter the registry (the builders return None), so the
-# registry of the default mode is unchanged.
+# embedding, the three jobs of the summary cycle, judge, areas, expiration, nodes.
+# Release 3.10.0 (LSBN-S-21): the combined `summary` job is GONE with the legacy
+# mode — the cycle is the three jobs (`title`/`summarize`/`merge`) of the split.
 jobs.JOB_BUILDERS += (
     build_embedding_job,
-    build_summary_job,
     build_title_job,
     build_summarize_job,
     build_merge_job,

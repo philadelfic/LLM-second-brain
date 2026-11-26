@@ -232,8 +232,11 @@ class TestVisibility:
         """F-23 replaced S-1's temporary truncation marker with a list of parts:
                     a truncated merge no longer exists — an incomplete merge is not saved
                     at all (a follow-up call → deferring the pair, F-23 pp. 2/6).
+                    Release 3.10.0 (P-18, FR-40.12): the private cycle constant is
+                    gone with the cycle — merge/split run on the shared repair
+                    loop, the rounds come from the `<OP>_MAX_ROUNDS` env.
         """
         import app.services.summary as summary_module
 
         assert not hasattr(summary_module, "MERGE_TRUNCATION_MARKER")
-        assert summary_module.MERGE_MAX_ROUNDS == 2
+        assert not hasattr(summary_module, "MERGE_MAX_ROUNDS")
