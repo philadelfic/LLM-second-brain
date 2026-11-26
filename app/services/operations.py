@@ -502,6 +502,13 @@ def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object
             live in `ChatMeta` and the journal (`slot_call`). `think=None`/True -
             thinking allowed (the reserve counts); False - not (sent = the answer).
 
+            M-4 (release 3.10.0, the gate decision): `sent_budget` is the
+            operation's CONFIGURED ceiling (the same value the call would carry
+            in `capped`). It does NOT follow the call's `budget_mode`: in
+            `unlimited` the limit is not sent to the provider at all
+            (`budget_mode` next to it says so), so `sent_budget` here is the
+            ceiling, never the "room" the unlimited check targets (spec 6.9).
+
     """
     values, _sources = resolve_operation(operation, settings)
 
@@ -742,8 +749,14 @@ def _operation_repair(
         # `embed` (a vector) and `decision` (a probability) have no repair
         # cycle: no rounds, no counters, no soft deadline (design 4.7).
         return entry
+    # M-5 (release 3.10.0): the READ does not mutate the watchdog state - the
+    # explicit base is used for the computation but is not registered; only a
+    # real call registers it (`register_base` default in `watchdog_deadline`).
     deadline, kind = llm_client.watchdog_deadline(
-        operation, spec.read_timeout, spec.watchdog_sec or None
+        operation,
+        spec.read_timeout,
+        spec.watchdog_sec or None,
+        register_base=False,
     )
     entry["max_rounds"] = spec.max_rounds
     entry["watchdog_sec"] = deadline if kind == "soft" else None

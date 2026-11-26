@@ -552,3 +552,44 @@ def clear_seeded_skills(settings) -> None:
                 (int(seeded["id"]),),
             )
         conn.execute("INSERT INTO skills_fts(skills_fts) VALUES('rebuild')")
+
+
+def _expected_fields(name: str) -> set[str]:
+    """The fields of the entry of the operation (spec 6.9, design 4.7).
+
+    The shared helper of the tests (nit 1, P-23): the composition used to be
+    copied word for word in test_api.py, test_api_health_slots.py,
+    test_operations.py and test_health_repair.py - a new field meant four
+    edits. The repair part belongs to the eight generative operations; `embed`
+    has no repair cycle (design 4.7); the defects belong to the summary alone.
+    The import is lazy: `fakes` stays importable by the lightest unit test.
+    """
+    from app.services.operations import GENERATIVE_OPERATIONS
+
+    fields = {
+        "model",
+        "provider",
+        "source",
+        "answer_budget",
+        "reasoning_budget",
+        "sent_budget",
+        "answer_source",
+        "reasoning_source",
+        "budget_mode",
+        "budget_mode_reason",
+        "context_tokens",
+        "context_source",
+    }
+    if name in GENERATIVE_OPERATIONS:
+        fields |= {
+            "max_rounds",
+            "watchdog_sec",
+            "rounds_last",
+            "rounds_avg",
+            "last_repair_reason",
+            "last_repair_detail",
+            "counters",
+        }
+    if name == "summarize":
+        fields |= {"defects"}
+    return fields
