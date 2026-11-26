@@ -11,7 +11,7 @@ from app import __version__
 from app.config import get_settings
 from app.main import create_app
 from app.services.notes import NoteService
-from app.services.worker import BackgroundWorker, build_judge_job
+from app.services.worker import SHARED_SERVICE_OPERATIONS, BackgroundWorker, build_judge_job
 from app.storage.db import init_db, session, transaction
 from app.transport.auth import BearerAuthMiddleware
 from fakes import HashEmbedder, RecordingDedup, _expected_fields, clear_seeded_skills
@@ -86,7 +86,11 @@ class TestHealth:
             },
             "slots": {
                 slot: {
-                    "ok": None,
+                    # LSBN-D-32: the `ok` of an operation is its OWN state — the quartet
+                    # of the shared summarizer service reads its own traces: a clean
+                    # breaker before the first attempt is an available channel (`True`).
+                    # The dedicated services keep `last_attempt_ok` (no attempt yet — `None`).
+                    "ok": True if slot in SHARED_SERVICE_OPERATIONS else None,
                     "last_outcome": None,
                     "paused_until": None,
                     "attention": 0,
@@ -109,7 +113,8 @@ class TestHealth:
                 # The `split` operation carries its nested calls (the operation
                 # splits the note and asks the model for the titles).
                 "split": {
-                    "ok": None,
+                    # LSBN-D-32: `split` is in the quartet — a clean breaker = `True`.
+                    "ok": True,
                     "last_outcome": None,
                     "paused_until": None,
                     "attention": 0,
