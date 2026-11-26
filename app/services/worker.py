@@ -912,7 +912,7 @@ _NODES_SWEEP_SELECT = (
 # waits and gets no marker (FR-2.4). The call count is limited by the budget
 # `JOB_NODES_CLASSIFIER_BUDGET`.
 _NODES_CLASSIFY_SELECT = (
-    "SELECT id, title, summary FROM notes "
+    "SELECT id, title, summary, text FROM notes "
     "WHERE namespace = 'default' AND deleted_at IS NULL "
     "AND node_order_at IS NULL AND classified_at IS NULL "
     "AND summary_status = 'ok' AND summary IS NOT NULL AND summary <> '' "
@@ -2282,13 +2282,15 @@ class BackgroundWorker:
                     repair loop (the carrier chooses the calling side — D-4(a)); the
                     loop itself knows nothing of the carriers.
 
-                    `text` — the text the model FAILED on (the processed version the
-                    caller still holds); the fingerprint is taken from it, NOT from
-                    the note's current text: an edit inside the model-call window
-                    must keep the processed version as the quarantine's baseline,
-                    or the edit protocol would never see a mismatch. None (the
-                    default) — the note's current text, as before. A missing note
-                    creates NO row (nothing would ever close it) — `found: False`.
+                    `text` — the text version whose fingerprint becomes the edit
+                    baseline (the processed version the caller still holds): an edit
+                    inside the model-call window must keep the processed version as
+                    the quarantine's baseline, or the edit protocol would never see a
+                    mismatch. The classify sweep passes the NOTE text read for the
+                    attempt, because its model input (title+summary) is not the text a
+                    human edits. None (the default) — the note's current text, as
+                    before. A missing note creates NO row (nothing would ever close
+                    it) — `found: False`.
         """
         self._ensure_job_table()
         masked = self._mask_detail(
@@ -2429,8 +2431,9 @@ class BackgroundWorker:
         """Release the carriers whose note text changed since the freeze (P-17).
 
                     The edit protocol (the design §4.5, "правка текста"): at the
-                    beginning of `process_summary_pending` the frozen carriers of
-                    `operation` are compared by the stored text fingerprint with the
+                    beginning of the carrier's run (`process_summary_pending`,
+                    `process_title_pending`, `_sweep_classifier`) the frozen carriers
+                    of `operation` are compared by the stored text fingerprint with the
                     note's CURRENT text; a mismatch means the reason is gone —
                     `_release_attention(..., "edit")` (which CLOSES the carrier row).
                     A note in the trash goes through the SAME comparison (the JOIN
@@ -4661,7 +4664,14 @@ class BackgroundWorker:
                     title carrier (`_quarantine_note`) is not the batch's work — the
                     carrier predicate excludes it from the sample (release 3.10.0,
                     P-17/D-4); the note waits for a human.
+
+                    The edit protocol of the carriers (release 3.10.0, P-17/D-4): at
+                    the BEGINNING the run releases the title carriers whose note text
+                    changed since the freeze (`_release_edited_carriers`,
+                    `reason = edit` — the design §4.5); a released note (its carrier
+                    row closed) is taken by THIS run's sample at once.
         """
+        self._release_edited_carriers(TITLE_JOB)
         if self._summarizer is None:
             return 0
         batch = (
@@ -5522,7 +5532,14 @@ class BackgroundWorker:
                     and the sample excludes it on the next runs, a plain failure keeps
                     it a candidate of the next run (FR-3.2; the fix-cycle 1 review,
                     N-3).
+
+                    The edit protocol of the carriers (release 3.10.0, P-17/D-4): at
+                    the BEGINNING the sweep releases the classify carriers whose note
+                    text changed since the freeze (`_release_edited_carriers`,
+                    `reason = edit` — the design §4.5); a released note (its carrier
+                    row closed) is a candidate of THIS sweep at once.
         """
+        self._release_edited_carriers("classify")
         limit = min(budget, self._settings.job_nodes_classifier_budget)
         if limit <= 0 or self._classifier is None:
             return 0
@@ -5566,15 +5583,16 @@ class BackgroundWorker:
                     meta=getattr(exc, "meta", None),
                 )
                 if quarantined:
-                    # `text` — the model's input (title+summary): the fingerprint
-                    # of the PROCESSED version is the quarantine's baseline.
+                    # The edit-protocol baseline is the NOTE text read for this
+                    # attempt (not the model input title+summary): the human edits
+                    # the note's text, and that edit must release the carrier.
                     self._quarantine_note(
                         "classify",
                         note_id,
                         str(exc.stop_reason),
                         violation=exc.violation,
                         rounds=exc.rounds,
-                        text=text,
+                        text=row["text"],
                     )
                 continue  # no marker: the note is a sweep candidate again
             self._log_slot_call(
