@@ -364,6 +364,7 @@ async def test_embedding_outage_no_idle_storm(settings, monkeypatch) -> None:
     async def spy_wait_for(awaitable, timeout=None, *args: object, **kwargs: object):  # noqa: ANN001, ANN202
         if getattr(awaitable, "__qualname__", "") == "Event.wait":
             waits.append(float(timeout) if timeout is not None else -1.0)
+            awaitable.close()  # the coroutine is not awaited - as on a real timeout
             raise asyncio.TimeoutError()
         return await real_wait_for(awaitable, timeout, *args, **kwargs)
 

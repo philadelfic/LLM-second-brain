@@ -69,10 +69,10 @@ INTERVAL_SEC = 30
 
 
 class QuietPromoter:
-    """The promotion trigger's stand-in: the run does nothing."""
+    """The promotion trigger's stand-in: the run reports an empty report."""
 
-    def run(self, *args, **kwargs) -> None:
-        return None
+    def run(self, *args, **kwargs) -> dict:
+        return {}
 
 
 class ScriptedSummarizer:
@@ -304,6 +304,11 @@ async def test_fresh_note_is_processed_in_one_run_on_the_grown_ladder(
                 ).fetchone()
         elapsed = time.monotonic() - started
         assert elapsed < 5.0  # one run, not the 640 s ladder step
+        # The run finishes AFTER the batch write (the second note, the
+        # grooming) — wait for the loop to settle before reading the ladder.
+        await wait_until(
+            lambda: state.interval == float(spec.interval_sec), timeout=5.0
+        )
         # The productive run reset the ladder (progress), the flags follow.
         assert state.interval == float(spec.interval_sec)
         assert worker.slots_health()["summarize"]["ok"] is True

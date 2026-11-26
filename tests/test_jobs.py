@@ -126,6 +126,7 @@ def patch_wait(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     async def spy(awaitable, timeout=None, *args: object, **kwargs: object):  # noqa: ANN001, ANN202
         if getattr(awaitable, "__qualname__", "") == "Event.wait":
             timeouts.append(float(timeout) if timeout is not None else -1.0)
+            awaitable.close()  # the coroutine is not awaited - as on a real timeout
             raise asyncio.TimeoutError()
         return await real_wait_for(awaitable, timeout, *args, **kwargs)
 
