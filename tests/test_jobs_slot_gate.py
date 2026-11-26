@@ -252,7 +252,7 @@ class _ProbeSummarizer:
         self.probe_calls += 1
         return CHECK_AUTH_FAILED
 
-    def summarize(self, text: str) -> None:
+    def summarize(self, text: str, *, note_id=None) -> None:
         raise AssertionError("снимок очереди не зовёт модель")
 
     def close(self) -> None:  # the compatibility with the SummaryService interface

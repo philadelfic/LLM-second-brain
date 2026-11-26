@@ -104,11 +104,11 @@ class OutcomeSummarizer:
             text="Фикс-суммари одной строкой.", meta=fake_meta("summary", operation)
         )
 
-    def summarize(self, text: str) -> SummaryResult:
+    def summarize(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         self.calls.append(text)
         return self._fail_or_result(text, "summary")
 
-    def title(self, text: str) -> SummaryResult:
+    def title(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         self.calls.append(text)
         return self._fail_or_result(text, "title")
 

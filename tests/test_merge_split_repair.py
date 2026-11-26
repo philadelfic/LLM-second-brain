@@ -17,6 +17,7 @@ frozen reference of the pair 2000 + 2000. The provider here is scripted
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -266,3 +267,68 @@ def test_split_valid_with_nested_titles(
     assert [part.title for part in result.parts] == ["Сводка", "Сводка"]
     assert result.meta.rounds == 1
     assert len(result.metas) == 1
+
+
+class _RoundsCapture(logging.Handler):
+    """The collector of the `app.rounds` records (the proof of M-4)."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def events(self, name: str) -> list[logging.LogRecord]:
+        return [r for r in self.records if getattr(r, "event", None) == name]
+
+
+def test_repair_job_record_carries_the_pair_address(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-4 (review G1): the `repair_job` record of merge carries BOTH ids of
+    the pair - `note_id` (the newer note) and `older_id` (the earlier one)."""
+    settings = _settings(tmp_path, monkeypatch)
+    provider = _ScriptedProvider({"merge": [f"{TEXT_A}\n{DELIMITER}\n{TEXT_B}"]})
+    service = SummaryService(settings, transport=provider.transport)
+
+    rounds = _RoundsCapture()
+    logging.getLogger("app.rounds").addHandler(rounds)
+    try:
+        service.merge(TEXT_A, TEXT_B, note_id=42, older_id=7)
+    finally:
+        logging.getLogger("app.rounds").removeHandler(rounds)
+
+    jobs = rounds.events("repair_job")
+    assert len(jobs) == 1
+    assert getattr(jobs[0], "note_id", None) == 42
+    assert getattr(jobs[0], "older_id", None) == 7
+
+
+def test_repair_job_record_carries_the_split_address(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-4 (review G1): the `repair_job` record of split carries the address
+    (`note_id` and `older_id`: the note under the split is both the job's
+    note and the old row the parts replace); the nested titles inherit
+    `note_id` (the same address, one record per part)."""
+    settings = _settings(tmp_path, monkeypatch)
+    source = f"{TEXT_A}{TEXT_B}"
+    provider = _ScriptedProvider(
+        {"split": [f"{TEXT_A}\n{DELIMITER}\n{TEXT_B}"], "title": ["Сводка"]}
+    )
+    service = SummaryService(settings, transport=provider.transport)
+
+    rounds = _RoundsCapture()
+    logging.getLogger("app.rounds").addHandler(rounds)
+    try:
+        service.split(source, note_id=42, older_id=42)
+    finally:
+        logging.getLogger("app.rounds").removeHandler(rounds)
+
+    split_jobs = [j for j in rounds.events("repair_job") if j.job == "split"]
+    title_jobs = [j for j in rounds.events("repair_job") if j.job == "title"]
+    assert len(split_jobs) == 1 and len(title_jobs) == 2
+    assert getattr(split_jobs[0], "note_id", None) == 42
+    assert getattr(split_jobs[0], "older_id", None) == 42
+    assert all(getattr(j, "note_id", None) == 42 for j in title_jobs)

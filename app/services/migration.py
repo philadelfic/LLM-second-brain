@@ -467,7 +467,12 @@ class MigrationService:
         result: "MergeResult | None" = None
         if parts is None:
             try:
-                result = self._summarizer.split(text)
+                # The address of the job (M-4 of the review G1): the note
+                # under the split is both the job's note (`note_id`) and the
+                # old row the parts replace (`older_id`) - one id, both keys.
+                result = self._summarizer.split(
+                    text, note_id=old_id, older_id=old_id
+                )
             except MergeIncompleteError as exc:
                 # F-22 design §4; release 3.10.0 (P-18, OQ-5): the split never
                 # produced a valid answer on the shared repair loop — attention
@@ -1244,10 +1249,13 @@ class _ReportingSplitter:
         self._summarizer = summarizer
         self._report = report
 
-    def split(self, text: str) -> Any:
-        """The splitting call — the failure is reported and re-raised."""
+    def split(self, text: str, **kwargs: Any) -> Any:
+        """The splitting call — the failure is reported and re-raised.
+
+        The address kwargs (`note_id`/`older_id`, M-4 of the review G1) pass
+        through to the summarizer: the `repair_job` record carries them."""
         try:
-            return self._summarizer.split(text)
+            return self._summarizer.split(text, **kwargs)
         except SummaryError as exc:
             self._report(outcome_of(exc))
             raise

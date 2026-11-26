@@ -214,7 +214,7 @@ class TitleFailingSummarizer(ProbingSummarizer):
     `SLOT_PAUSE_AFTER=1`).
     """
 
-    def title(self, text: str):  # noqa: ANN201 — the fake's signature
+    def title(self, text: str, *, note_id=None):  # noqa: ANN201 — the fake's signature
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError("the model returned not-a-title")

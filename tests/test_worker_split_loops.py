@@ -69,7 +69,7 @@ class TitleFailingSummarizer(FixedSummarizer):
     on the first such failure (with `SLOT_PAUSE_AFTER=1`).
     """
 
-    def title(self, text: str):  # noqa: ANN201 — the signature of the fake
+    def title(self, text: str, *, note_id=None):  # noqa: ANN201 — the signature of the fake
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError("модель вернула не-заголовок")

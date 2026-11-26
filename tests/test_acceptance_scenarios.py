@@ -86,15 +86,23 @@ class BrokenSummarizer:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    def summarize(self, text: str):
+    def summarize(self, text: str, *, note_id=None):
         self.calls.append(text)
         raise SummaryError("the connection is broken", outcome=SlotOutcome.UNAVAILABLE)
 
-    def title(self, text: str):
+    def title(self, text: str, *, note_id=None):
         self.calls.append(text)
         raise SummaryError("the connection is broken", outcome=SlotOutcome.UNAVAILABLE)
 
-    def merge(self, text_a: str, text_b: str, *, title: str | None = None):
+    def merge(
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
+    ):
         self.calls.append(text_a)
         raise SummaryError("the connection is broken", outcome=SlotOutcome.UNAVAILABLE)
 
