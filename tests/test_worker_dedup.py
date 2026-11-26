@@ -1,29 +1,29 @@
-"""Фоновый дедуп в воркере (Фаза 8, Этап 2.1; Фаза 11, решение №10).
+"""Background dedup in the worker (Phase 8, Stage 2.1; Phase 11, decision №10).
 
-С Фазы 11 (решение №10) воркер — три петли по слотам: embedding-петля
-векторизует заметки и создаёт judge-работы (дедуп) в очередь слота judge;
-judge-петля (process_judge_pending) ищет косинус-кандидатов и принимает
-приговор (LLM-судья или косинус-фоллбек), при признанном дубле создаёт
-merge-работу в очередь слота summary; summary-петля (process_merge_pending)
-выполняет слияние (merge суммаризатором, ранний обновляется, поздний — trash).
+Since Phase 11 (decision №10) the worker has three slot loops: the embedding loop
+vectorises the notes and creates judge jobs (dedup) in the judge slot queue;
+the judge loop (process_judge_pending) searches cosine candidates and takes
+the verdict (the LLM judge or the cosine fallback), an admitted duplicate creates a
+merge job in the summary slot queue; the summary loop (process_merge_pending)
+performs the merge (merge by the summarizer, the earlier note is updated, the later one goes to trash).
 
-Здесь проверяем: факт вызова поиска кандидатов для каждой довекторизованной
-заметки (RecordingDedup), фильтр «только id < note_id» (пара обрабатывается
-единожды — защита от зацикливания), пропуск дедупа при отказе векторизации и
-связку с реальным DeduplicationService (критерий приёмки Этапа 2.1: после
-довекторизации перефраз дал кандидата).
+Here we check: the fact of a candidate search for every re-vectorised
+note (RecordingDedup), the "only id < note_id" filter (a pair is processed
+once — protection against looping), the dedup being skipped when vectorisation fails and
+the coupling with the real DeduplicationService (the Stage 2.1 acceptance criterion: after
+re-vectorisation a paraphrase produced a candidate).
 
-Этап 2.2 (фоллбек без судьи): приговор «дубль» по косинусу DEDUP_SIMILARITY —
-merge-промпт суммаризатором (FixedSummarizer/MergeFailingSummarizer), ранний
-дубликат обновляется объединённым текстом (ре-векторизация/ре-суммаризация
-штатно), поздний — soft delete; отказ слияния оставляет обе заметки, merge-
-работа остаётся pending (NFR-3).
+Stage 2.2 (the fallback without a judge): the verdict "duplicate" by the cosine DEDUP_SIMILARITY —
+the merge prompt by the summarizer (FixedSummarizer/MergeFailingSummarizer), the earlier
+duplicate is updated with the merged text (re-vectorisation/re-summarisation
+as usual), the later one — soft delete; a merge refusal keeps both notes, the merge
+job stays pending (NFR-3).
 
-Этап 3.2 (судья): косинус — лишь предфильтр, финальный вердикт — за
-JudgeService (ScriptedJudge): каждого живого кандидата спрашивают про пару
-текстов (text_new = свежая, text_candidate = ранняя), сводится первый
-признанный «ДУБЛЬ»; «НЕ ДУБЛЬ» всем — обе живы; отказ судьи (JudgeError) —
-judge-работа остаётся pending, повтор по back-off (NFR-3).
+Stage 3.2 (the judge): the cosine is only a prefilter, the final verdict belongs to
+JudgeService (ScriptedJudge): every live candidate is asked about a pair of
+texts (text_new = the fresh one, text_candidate = the earlier one), the first
+admitted "DUPLICATE" is merged; "NOT A DUPLICATE" to all — both stay alive; a judge refusal (JudgeError) —
+the judge job stays pending, a repeat by back-off (NFR-3).
 """
 
 from __future__ import annotations
@@ -56,8 +56,8 @@ def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     monkeypatch.setenv("PENDING_RETRY_SEC", "0")
-    # LSBN-T-37 (3.6.3): этот набор проверяет модельный путь выжимки — правило
-    # короткого текста здесь выключено; его собственный набор —
+    # LSBN-T-37 (3.6.3): this set checks the model path of the summary — the short-text
+    # rule is off here; its own set is
     # tests/test_summary_short.py.
     monkeypatch.setenv("SUMMARY_SHORT_TEXT_CHARS", "0")
     get_settings.cache_clear()
@@ -67,7 +67,7 @@ def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _dedup_records(caplog) -> list:
-    """Лог-записи с event=dedup_candidates (поиск кандидатов в judge-петле)."""
+    """Log records with event=dedup_candidates (the candidate search in the judge loop)."""
     return [
         record
         for record in caplog.records
@@ -76,15 +76,15 @@ def _dedup_records(caplog) -> list:
 
 
 def test_process_pending_searches_candidates_for_each_note(dim8) -> None:
-    """Каждая довекторизованная заметка ищет кандидатов с exclude_id = её id."""
-    notes = NoteService(dim8, FailingEmbedder())  # save → pending, без векторов
+    """Every re-vectorised note searches candidates with exclude_id = its id."""
+    notes = NoteService(dim8, FailingEmbedder())  # save -> pending, no vectors
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     for text in texts:
         notes.save(text)
-    dedup = RecordingDedup()  # кандидатов не даёт — проверяем только вызовы
+    dedup = RecordingDedup()  # gives no candidates — we check only the calls
     worker = BackgroundWorker(dim8, HashEmbedder(8), dedup=dedup)
-    assert worker.process_pending() == 2  # embedding-петля: вектора + judge-работы
-    assert worker.process_judge_pending() == 2  # judge-петля: поиск кандидатов
+    assert worker.process_pending() == 2  # embedding loop: vectors + judge jobs
+    assert worker.process_judge_pending() == 2  # judge loop: the candidate search
     assert [call[0] for call in dedup.calls] == [1, 2]
     for exclude_id, vector, _namespace in dedup.calls:
         expected = HashEmbedder(8).embed(texts[exclude_id - 1])
@@ -92,12 +92,12 @@ def test_process_pending_searches_candidates_for_each_note(dim8) -> None:
 
 
 def test_process_pending_keeps_only_older_candidates(dim8, caplog) -> None:
-    """Пара «поздняя ↔ ранняя» обрабатывается единожды: id ≥ note_id отрезаны.
+    """The "later <-> earlier" pair is processed once: ids >= note_id are cut off.
 
-    Фейк возвращает обе заметки-«кандидата» для каждого вызова: при обработке
-    id=1 остаётся пусто (оба не раньше), при id=2 — только ранняя (id=1).
-    Найденный кандидат логируется (event dedup_candidates) — наблюдаемость
-    предфильтра и точка подключения сведения (Этап 2.2).
+    The fake returns both "candidate" notes for every call: while processing
+    id=1 nothing remains (both are not earlier), for id=2 — only the earlier one (id=1).
+    A found candidate is logged (event dedup_candidates) — the observability
+    of the prefilter and the merge hookup point (Stage 2.2).
     """
     notes = NoteService(dim8, FailingEmbedder())
     notes.save("ранняя заметка про бэкапы")
@@ -114,7 +114,7 @@ def test_process_pending_keeps_only_older_candidates(dim8, caplog) -> None:
 
 
 def test_embedding_failure_skips_dedup(dim8) -> None:
-    """Отказ кодирования — 0 векторов, judge-работ нет, до дедупа не доходим."""
+    """An encoding refusal — 0 vectors, no judge jobs, we never reach the dedup."""
     notes = NoteService(dim8, FailingEmbedder())
     notes.save("заметка без векторизатора")
     dedup = RecordingDedup(candidates=[(0, 0.95)])
@@ -125,26 +125,26 @@ def test_embedding_failure_skips_dedup(dim8) -> None:
 
 
 def test_worker_builds_dedup_by_default(dim8) -> None:
-    """Без DI воркер сам строит реальный DeduplicationService (связка жива)."""
+    """Without DI the worker builds the real DeduplicationService itself (the coupling is alive)."""
     worker = BackgroundWorker(dim8, HashEmbedder(8))
     assert isinstance(worker._dedup, DeduplicationService)
 
 
 def test_vectorized_paraphrase_yields_candidates(dim8, caplog) -> None:
-    """Критерий приёмки 2.1: после довекторизации перефраз дал кандидата.
+    """The 2.1 acceptance criterion: after re-vectorisation a paraphrase produced a candidate.
 
-    Обе заметки pending → воркер довекторизует партией → у поздней кандидатом
-    числится ранняя (cos ≈ 0.94 > DEDUP_CANDIDATE_SIMILARITY 0.80; что обе
-    сохранились, а не отсечены, — следствие того, что косинус-дедуп в save
-    исчез: решает фоновый конвейер).
+    Both notes are pending -> the worker re-vectorises them in a batch -> the later one
+    counts the earlier one as a candidate (cos ≈ 0.94 > DEDUP_CANDIDATE_SIMILARITY 0.80; the fact that both
+    were kept rather than cut off follows from the cosine dedup in save
+    being gone: the background pipeline decides).
     """
     embedder = HashEmbedder(8)
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
-    notes = NoteService(dim8, FailingEmbedder())  # save мгновенный
+    notes = NoteService(dim8, FailingEmbedder())  # the save is instant
     first = notes.save(texts[0])
     second = notes.save(texts[1])
     assert "duplicated" not in first and "duplicated" not in second
-    # Предпосылка: перефраз выше кандидата-порога.
+    # The premise: the paraphrase is above the candidate threshold.
     pair_cos = cosine(embedder.embed(texts[0]), embedder.embed(texts[1]))
     assert pair_cos >= dim8.dedup_candidate_similarity
     worker = BackgroundWorker(dim8, embedder)
@@ -159,14 +159,14 @@ def test_vectorized_paraphrase_yields_candidates(dim8, caplog) -> None:
     ]
 
 
-# --- сведение дублей (Этап 2.2): merge-промпт, ранний обновлён, поздний в trash
+# --- merging duplicates (Stage 2.2): the merge prompt, the earlier updated, the later to trash
 
 
 def test_merge_updates_earlier_and_soft_deletes_later(dim8, caplog) -> None:
-    """Критерий приёмки 2.2: пара-перефраз (косинус реального дедупа
-    0.94 > DEDUP_SIMILARITY 0.92) сводится: merge(sum(ранняя, поздняя))
-    уходит в раннюю (pending на ре-векторизацию/ре-суммаризацию),
-    поздняя — в trash; повторный прогон не сливает пару второй раз."""
+    """The 2.2 acceptance criterion: the paraphrase pair (the cosine of the real dedup
+    0.94 > DEDUP_SIMILARITY 0.92) is merged: merge(sum(earlier, later))
+    goes into the earlier note (pending for re-vectorisation/re-summarisation),
+    the later one — to trash; a repeated run does not merge the pair a second time."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     notes = NoteService(dim8, FailingEmbedder())  # save мгновенный
     notes.save(texts[0])
@@ -175,10 +175,10 @@ def test_merge_updates_earlier_and_soft_deletes_later(dim8, caplog) -> None:
     summarizer = FixedSummarizer("Фикс-суммари.", merged=merged_text)
     worker = BackgroundWorker(dim8, HashEmbedder(8), summarizer)
     with caplog.at_level(logging.INFO, logger="app"):
-        assert worker.process_pending() == 2  # embedding: вектора + judge-работы
-        assert worker.process_judge_pending() == 2  # judge: вердикт → merge-работа
-        assert worker.process_merge_pending() == 1  # summary: слияние
-    # merge вызван ровно один раз, порядок аргументов: (ранняя, поздняя)
+        assert worker.process_pending() == 2  # embedding: vectors + judge jobs
+        assert worker.process_judge_pending() == 2  # judge: the verdict -> a merge job
+        assert worker.process_merge_pending() == 1  # summary: the merge
+    # merge is called exactly once, the argument order: (earlier, later)
     assert summarizer.merge_calls == [(texts[0], texts[1])]
     merged_log = [
         record
@@ -187,7 +187,7 @@ def test_merge_updates_earlier_and_soft_deletes_later(dim8, caplog) -> None:
     ]
     assert len(merged_log) == 1
     assert merged_log[0].older_id == 1 and merged_log[0].note_id == 2
-    # F-23 п. 7: журнал несёт раунды, модель, число частей.
+    # F-23 item 7: the journal carries the rounds, the model, the number of parts.
     assert merged_log[0].rounds == 1
     assert merged_log[0].model == "fake-model"
     assert merged_log[0].parts == 1
@@ -196,18 +196,18 @@ def test_merge_updates_earlier_and_soft_deletes_later(dim8, caplog) -> None:
             "SELECT id, text, vector_status, summary_status, deleted_at "
             "FROM notes ORDER BY id"
         ).fetchall()
-    assert len(rows) == 3  # две исходные + часть
-    assert rows[0]["text"] == texts[0]  # исходники не переписываются
-    assert rows[0]["deleted_at"] is not None  # ранняя — в корзине (F-23 п. 5)
-    assert rows[1]["deleted_at"] is not None  # поздняя — тоже
+    assert len(rows) == 3  # the two sources + the part
+    assert rows[0]["text"] == texts[0]  # the sources are not rewritten
+    assert rows[0]["deleted_at"] is not None  # the earlier one — in trash (F-23 item 5)
+    assert rows[1]["deleted_at"] is not None  # the later one — too
     part = rows[2]
-    assert part["text"] == merged_text  # текст живёт в части
-    assert part["vector_status"] == "pending"  # векторизация части — фон
-    assert part["summary_status"] == "pending"  # суммаризация части — фон
+    assert part["text"] == merged_text  # the text lives in the part
+    assert part["vector_status"] == "pending"  # vectorisation of the part is background
+    assert part["summary_status"] == "pending"  # summarisation of the part is background
     assert part["deleted_at"] is None
-    # воркер догоняет часть, второй пары нет (нет зацикливания)
+    # the worker catches up the part, there is no second pair (no looping)
     assert worker.process_pending() == 1
-    assert worker.process_judge_pending() == 1  # дедуп-работа части: кандидатов нет
+    assert worker.process_judge_pending() == 1  # the dedup job of the part: no candidates
     assert worker.process_summary_pending() == 1
     with session(dim8) as conn:
         row = conn.execute(
@@ -217,24 +217,24 @@ def test_merge_updates_earlier_and_soft_deletes_later(dim8, caplog) -> None:
     assert row["text"] == merged_text
     assert row["vector_status"] == "ok" and row["summary_status"] == "ok"
     assert row["summary"] == "Фикс-суммари." and row["deleted_at"] is None
-    assert len(summarizer.merge_calls) == 1  # сведение не повторилось
+    assert len(summarizer.merge_calls) == 1  # the merge was not repeated
 
 
 def test_merge_failure_keeps_both_and_retries(dim8, caplog) -> None:
-    """Отказ слияния (NFR-3): обе заметки живы, merge-работа остаётся pending
-    (back-off очереди держится); после восстановления суммаризатора повтор
-    завершает сведение."""
+    """A merge refusal (NFR-3): both notes are alive, the merge job stays pending
+    (the queue back-off holds); after the summarizer recovers, a repeat
+    completes the merge."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     notes = NoteService(dim8, FailingEmbedder())
     notes.save(texts[0])
     notes.save(texts[1])
-    summarizer = MergeFailingSummarizer()  # merge отказывает, пока fail
+    summarizer = MergeFailingSummarizer()  # merge refuses while fail is True
     worker = BackgroundWorker(dim8, HashEmbedder(8), summarizer)
     with caplog.at_level(logging.WARNING, logger="app"):
         assert worker.process_pending() == 2
-        assert worker.process_judge_pending() == 2  # вердикт → merge-работа
-        assert worker.process_merge_pending() == 0  # слияние отказало
-    assert len(summarizer.merge_calls) == 1  # попытка слияния была
+        assert worker.process_judge_pending() == 2  # verdict -> merge job
+        assert worker.process_merge_pending() == 0  # the merge refused
+    assert len(summarizer.merge_calls) == 1  # there was a merge attempt
     warnings = [
         record
         for record in caplog.records
@@ -245,31 +245,31 @@ def test_merge_failure_keeps_both_and_retries(dim8, caplog) -> None:
         rows = conn.execute(
             "SELECT id, text, vector_status, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert rows[0]["vector_status"] == "ok"  # ранняя не тронута
-    assert rows[1]["vector_status"] == "ok"  # свежая тоже (merge-работа pending)
-    assert all(row["deleted_at"] is None for row in rows)  # обе живы (NFR-3)
-    # «чиним» суммаризатор — повтор из очереди доводит сведение до конца
+    assert rows[0]["vector_status"] == "ok"  # the earlier one is untouched
+    assert rows[1]["vector_status"] == "ok"  # the fresh one too (the merge job is pending)
+    assert all(row["deleted_at"] is None for row in rows)  # both alive (NFR-3)
+    # we "fix" the summarizer — a repeat from the queue completes the merge
     summarizer.fail = False
     assert worker.process_merge_pending() == 1
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, text, vector_status, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert len(rows) == 3  # две исходные + часть
-    assert rows[0]["text"] == texts[0]  # исходная ранняя не переписывается
-    assert rows[0]["deleted_at"] is not None  # обе исходные — в корзине (F-23)
+    assert len(rows) == 3  # the two sources + the part
+    assert rows[0]["text"] == texts[0]  # the original earlier one is not rewritten
+    assert rows[0]["deleted_at"] is not None  # both sources — in trash (F-23)
     assert rows[1]["deleted_at"] is not None
-    assert rows[2]["text"] == summarizer.merge_result  # текст живёт в части
-    assert rows[2]["vector_status"] == "pending"  # и в очереди на догонку
+    assert rows[2]["text"] == summarizer.merge_result  # the text lives in the part
+    assert rows[2]["vector_status"] == "pending"  # and in the catch-up queue
     assert rows[2]["deleted_at"] is None
-    assert len(summarizer.merge_calls) == 2  # отказ + успешный повтор
+    assert len(summarizer.merge_calls) == 2  # a refusal + a successful repeat
 
 
 def test_candidate_below_fallback_threshold_keeps_pair(dim8) -> None:
-    """Фоллбек без судьи (DI None — тестовый режим): кандидат в зоне
-    [DEDUP_CANDIDATE_SIMILARITY, DEDUP_SIMILARITY) — не приговор: слияния
-    нет, обе заметки остаются со статусом ok (с судьёй этот кандидат
-    разбирается по вердикту — тесты Этапа 3.2 ниже)."""
+    """The fallback without a judge (DI None — the test mode): a candidate in the
+    [DEDUP_CANDIDATE_SIMILARITY, DEDUP_SIMILARITY) zone is not a verdict: there is no merging,
+    both notes stay with the status ok (with a judge this candidate
+    is decided by the verdict — the Stage 3.2 tests below)."""
     notes = NoteService(dim8, FailingEmbedder())
     notes.save("ранняя заметка про бэкапы")
     notes.save("поздняя заметка про деплои")
@@ -279,7 +279,7 @@ def test_candidate_below_fallback_threshold_keeps_pair(dim8) -> None:
     )
     assert worker.process_pending() == 2
     assert worker.process_judge_pending() == 2
-    assert summarizer.merge_calls == []  # 0.80 ≤ 0.85 < 0.92 — не дубль
+    assert summarizer.merge_calls == []  # 0.80 ≤ 0.85 < 0.92 — not a duplicate
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, vector_status, deleted_at FROM notes ORDER BY id"
@@ -287,17 +287,17 @@ def test_candidate_below_fallback_threshold_keeps_pair(dim8) -> None:
     assert [(row["vector_status"], row["deleted_at"]) for row in rows] == [
         ("ok", None),
         ("ok", None),
-    ]  # без requeue: векторизованный статус устоял
+    ]  # no requeue: the vectorised status held
 
 
 def test_merge_verdict_uses_dedup_similarity_env(tmp_path, monkeypatch) -> None:
-    """Порог вердикта — DEDUP_SIMILARITY (env): 0.99 прижимает кандидата
-    0.95 в зону ожидания судьи — слияния нет."""
+    """The verdict threshold — DEDUP_SIMILARITY (env): 0.99 pushes the candidate
+    0.95 into the judge's waiting zone — no merging."""
     for name, value in {
         "DB_PATH": str(tmp_path / "notes.db"),
         "EMBEDDING_DIM": "8",
         "PENDING_RETRY_SEC": "0",
-        # LSBN-T-37: модельный путь выжимки, правило короткого текста выключено.
+        # LSBN-T-37: the model path of the summary, the short-text rule is off.
         "SUMMARY_SHORT_TEXT_CHARS": "0",
         "DEDUP_SIMILARITY": "0.99",
     }.items():
@@ -314,24 +314,24 @@ def test_merge_verdict_uses_dedup_similarity_env(tmp_path, monkeypatch) -> None:
     )
     assert worker.process_pending() == 2
     assert worker.process_judge_pending() == 2
-    assert summarizer.merge_calls == []  # 0.92 < 0.95 < 0.99 — зона суда
+    assert summarizer.merge_calls == []  # 0.92 < 0.95 < 0.99 — the judge zone
     get_settings.cache_clear()
 
 
 def test_merge_skips_when_candidate_vanishes(dim8) -> None:
-    """Кандидат ушёл в trash до слияния — пара протухла, сведение отменяется
-    без потери данных (свежая остаётся обработанной)."""
+    """The candidate went to trash before the merge — the pair is stale, the merging is cancelled
+    without data loss (the fresh note stays processed)."""
     notes = NoteService(dim8, FailingEmbedder())
     notes.save("ранняя заметка про бэкапы")
     notes.save("поздняя заметка про деплои")
-    notes.delete(1)  # ранняя стала trash — до векторизации партии
+    notes.delete(1)  # the earlier one became trash — before the batch vectorisation
     summarizer = FixedSummarizer("Фикс-суммари.", merged="слитый текст")
     worker = BackgroundWorker(
         dim8, HashEmbedder(8), summarizer, RecordingDedup(candidates=[(1, 0.95)])
     )
-    assert worker.process_pending() == 1  # trash не векторизуется
-    assert worker.process_judge_pending() == 1  # кандидат протух — сведение нет
-    assert summarizer.merge_calls == []  # сведение отменено
+    assert worker.process_pending() == 1  # trash is not vectorised
+    assert worker.process_judge_pending() == 1  # the candidate is stale — no merging
+    assert summarizer.merge_calls == []  # the merging is cancelled
     with session(dim8) as conn:
         row = conn.execute(
             "SELECT vector_status, deleted_at FROM notes WHERE id = 2"
@@ -340,8 +340,8 @@ def test_merge_skips_when_candidate_vanishes(dim8) -> None:
 
 
 def test_candidates_without_summarizer_stay_unmerged(dim8) -> None:
-    """Без суммаризатора (тестовый режим Фазы 3) сведение невозможно:
-    merge-работа остаётся pending, обе заметки живы со статусом ok."""
+    """Without a summarizer (the Phase 3 test mode) merging is impossible:
+    the merge job stays pending, both notes are alive with the status ok."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     notes = NoteService(dim8, FailingEmbedder())
     notes.save(texts[0])
@@ -350,8 +350,8 @@ def test_candidates_without_summarizer_stay_unmerged(dim8) -> None:
         dim8, HashEmbedder(8), None, RecordingDedup(candidates=[(1, 0.95)])
     )
     assert worker.process_pending() == 2
-    assert worker.process_judge_pending() == 2  # вердикт → merge-работа
-    assert worker.process_merge_pending() == 0  # без суммаризатора слияния нет
+    assert worker.process_judge_pending() == 2  # verdict -> merge job
+    assert worker.process_merge_pending() == 0  # without a summarizer there is no merging
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, vector_status, deleted_at FROM notes ORDER BY id"
@@ -362,16 +362,16 @@ def test_candidates_without_summarizer_stay_unmerged(dim8) -> None:
     ]
 
 
-# --- судья дедупа (Этап 3.2): вердикт LLM поверх косинус-предфильтра --------
+# --- the dedup judge (Stage 3.2): the LLM verdict on top of the cosine prefilter --------
 
 
 def test_judge_merges_paraphrase_below_cosine_threshold(dim8, caplog) -> None:
-    """Критерий приёмки 3.2: перефраз, которого порог «дубля» 0.92 не ловит
-    (кандидат с cosine 0.85 в зоне [0.80, 0.92)), судья признаёт дублем —
-    сведение: merge в раннюю (ре-векторизация/ре-суммаризация штатно),
-    поздняя — trash; логи вердикта и сведения содержат cosine кандидата."""
+    """The 3.2 acceptance criterion: a paraphrase the 0.92 "duplicate" threshold does not catch
+    (a candidate with cosine 0.85 in the [0.80, 0.92) zone) is admitted as a duplicate by the judge —
+    merging: merge into the earlier note (re-vectorisation/re-summarisation as usual),
+    the later one — trash; the verdict and merge logs carry the cosine of the candidate."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
-    notes = NoteService(dim8, FailingEmbedder())  # save мгновенный
+    notes = NoteService(dim8, FailingEmbedder())  # the save is instant
     notes.save(texts[0])
     notes.save(texts[1])
     summarizer = FixedSummarizer("Фикс-суммари.", merged="слитый текст")
@@ -387,7 +387,7 @@ def test_judge_merges_paraphrase_below_cosine_threshold(dim8, caplog) -> None:
         assert worker.process_pending() == 2
         assert worker.process_judge_pending() == 2
         assert worker.process_merge_pending() == 1
-    # Судья опрошен парой текстов: text_new = свежая, text_candidate = ранняя.
+    # The judge is asked with a pair of texts: text_new = the fresh one, text_candidate = the earlier one.
     assert judge.judge_calls == [(texts[1], texts[0])]
     verdict_log = [
         record
@@ -398,7 +398,7 @@ def test_judge_merges_paraphrase_below_cosine_threshold(dim8, caplog) -> None:
     assert verdict_log[0].candidate_id == 1
     assert verdict_log[0].cosine == pytest.approx(0.85)
     assert verdict_log[0].verdict is True
-    # merge вызвался с (ранняя, поздняя), сведение в логе с cosine 0.85.
+    # merge was called with (earlier, later), the merge in the log with cosine 0.85.
     assert summarizer.merge_calls == [(texts[0], texts[1])]
     merged_log = [
         record
@@ -412,20 +412,20 @@ def test_judge_merges_paraphrase_below_cosine_threshold(dim8, caplog) -> None:
         rows = conn.execute(
             "SELECT id, text, vector_status, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert len(rows) == 3  # две исходные + часть
-    assert rows[0]["text"] == texts[0]  # исходники не переписываются
-    assert rows[0]["deleted_at"] is not None  # ранняя — в корзине (F-23 п. 5)
-    assert rows[1]["deleted_at"] is not None  # поздняя — тоже
-    assert rows[2]["text"] == "слитый текст"  # текст живёт в части
-    assert rows[2]["vector_status"] == "pending"  # векторизация части — фон
+    assert len(rows) == 3  # the two sources + the part
+    assert rows[0]["text"] == texts[0]  # the sources are not rewritten
+    assert rows[0]["deleted_at"] is not None  # the earlier one — in trash (F-23 item 5)
+    assert rows[1]["deleted_at"] is not None  # the later one — too
+    assert rows[2]["text"] == "слитый текст"  # the text lives in the part
+    assert rows[2]["vector_status"] == "pending"  # vectorisation of the part is background
     assert rows[2]["deleted_at"] is None
 
 
 def test_judge_verdict_keeps_distinct_notes(dim8) -> None:
-    """Критерий приёмки 3.2: разные заметки судьёй не сводятся — «НЕ ДУБЛЬ»:
-    merge не зовётся, обе живы с 'ok'. Случай проверяет «финальное решение —
-    судья, а не косинус»: 0.94 ≥ DEDUP_SIMILARITY — косинус-фоллбек слил бы,
-    судья удержал."""
+    """The 3.2 acceptance criterion: distinct notes are not merged by the judge — "NOT A DUPLICATE":
+    merge is not called, both are alive with 'ok'. The case checks "the final decision is
+    the judge, not the cosine": 0.94 >= DEDUP_SIMILARITY — the cosine fallback would have merged,
+    the judge held."""
     texts = ["ранняя заметка про бэкапы", "поздняя заметка про деплои"]
     notes = NoteService(dim8, FailingEmbedder())
     notes.save(texts[0])
@@ -442,7 +442,7 @@ def test_judge_verdict_keeps_distinct_notes(dim8) -> None:
     assert worker.process_pending() == 2
     assert worker.process_judge_pending() == 2
     assert judge.judge_calls == [(texts[1], texts[0])]
-    assert summarizer.merge_calls == []  # вердикт «НЕ ДУБЛЬ» — сведение нет
+    assert summarizer.merge_calls == []  # the verdict "NOT A DUPLICATE" — no merging
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, vector_status, deleted_at FROM notes ORDER BY id"
@@ -450,13 +450,13 @@ def test_judge_verdict_keeps_distinct_notes(dim8) -> None:
     assert [(row["vector_status"], row["deleted_at"]) for row in rows] == [
         ("ok", None),
         ("ok", None),
-    ]  # статусы устояли — без requeue (текст не менялся)
+    ]  # the statuses held — no requeue (the text did not change)
 
 
 def test_judge_failure_keeps_both_and_retries(dim8, caplog) -> None:
-    """Отказ судьи (JudgeError, NFR-3): обе заметки живы, judge-работа
-    остаётся pending (back-off очереди держится); после восстановления судьи
-    повтор из очереди завершает сведение."""
+    """A judge refusal (JudgeError, NFR-3): both notes are alive, the judge job
+    stays pending (the queue back-off holds); after the judge recovers,
+    a repeat from the queue completes the merge."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     notes = NoteService(dim8, FailingEmbedder())
     notes.save(texts[0])
@@ -472,43 +472,43 @@ def test_judge_failure_keeps_both_and_retries(dim8, caplog) -> None:
     )
     with caplog.at_level(logging.WARNING, logger="app"):
         assert worker.process_pending() == 2
-        assert worker.process_judge_pending() == 1  # id=2 работа остаётся pending
-    assert len(judge.judge_calls) == 1  # вопрос был задан до отказа
+        assert worker.process_judge_pending() == 1  # the job of id=2 stays pending
+    assert len(judge.judge_calls) == 1  # the question was asked before the refusal
     warnings = [
         record
         for record in caplog.records
         if getattr(record, "event", None) == "dedup_judge_failed"
     ]
     assert len(warnings) == 1 and warnings[0].candidates == [1]
-    assert summarizer.merge_calls == []  # до слияния судья не довёл
+    assert summarizer.merge_calls == []  # the judge never got to the merge
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, text, vector_status, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert rows[0]["vector_status"] == "ok"  # ранняя не тронута
-    assert rows[1]["vector_status"] == "ok"  # свежая тоже (работа pending)
-    assert all(row["deleted_at"] is None for row in rows)  # обе живы (NFR-3)
-    # «Чиним» судью — повтор из очереди доводит дедуп до сведения.
+    assert rows[0]["vector_status"] == "ok"  # the earlier one is untouched
+    assert rows[1]["vector_status"] == "ok"  # the fresh one too (the job is pending)
+    assert all(row["deleted_at"] is None for row in rows)  # both alive (NFR-3)
+    # We "fix" the judge — a repeat from the queue brings the dedup to merging.
     judge.fail = False
-    assert worker.process_judge_pending() == 1  # повтор pending-работы
+    assert worker.process_judge_pending() == 1  # a repeat of the pending job
     assert worker.process_merge_pending() == 1
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, text, vector_status, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert len(rows) == 3  # две исходные + часть
-    assert rows[0]["text"] == texts[0]  # исходная ранняя не переписывается
-    assert rows[0]["deleted_at"] is not None  # обе исходные — в корзине (F-23)
+    assert len(rows) == 3  # the two sources + the part
+    assert rows[0]["text"] == texts[0]  # the original earlier one is not rewritten
+    assert rows[0]["deleted_at"] is not None  # both sources — in trash (F-23)
     assert rows[1]["deleted_at"] is not None
-    assert rows[2]["text"] == summarizer.merge_result  # текст живёт в части
-    assert rows[2]["vector_status"] == "pending"  # и в очереди на догонку
+    assert rows[2]["text"] == summarizer.merge_result  # the text lives in the part
+    assert rows[2]["vector_status"] == "pending"  # and in the catch-up queue
     assert rows[2]["deleted_at"] is None
-    assert len(judge.judge_calls) == 2  # отказ + вердикт на повторе
+    assert len(judge.judge_calls) == 2  # a refusal + a verdict on the repeat
 
 
 def test_judge_picks_second_candidate_after_first_rejects(dim8) -> None:
-    """Кандидаты опрашиваются по убыванию косинуса; «НЕ ДУБЛЬ» первому не
-    останавливает опрос — сводится первый признанный (тут — второй)."""
+    """Candidates are polled by descending cosine; "NOT A DUPLICATE" to the first one does not
+    stop the polling — the first admitted one is merged (here — the second)."""
     texts = [
         "ранняя заметка про бэкапы",
         "близкая заметка про бэкапы",
@@ -518,8 +518,8 @@ def test_judge_picks_second_candidate_after_first_rejects(dim8) -> None:
     for text in texts:
         notes.save(text)
     summarizer = FixedSummarizer("Фикс-суммари.", merged="слитый текст")
-    # Вызовы идут в порядке обработки: id=2 (против 1), затем id=3
-    # (против 1, потом против 2) — очередь точно им соответствует.
+    # The calls go in processing order: id=2 (against 1), then id=3
+    # (against 1, then against 2) — the queue matches them exactly.
     judge = ScriptedJudge([False, False, True])
     worker = BackgroundWorker(
         dim8,
@@ -532,26 +532,26 @@ def test_judge_picks_second_candidate_after_first_rejects(dim8) -> None:
     assert worker.process_judge_pending() == 3
     assert worker.process_merge_pending() == 1
     assert judge.judge_calls == [
-        (texts[1], texts[0]),  # id=2 против id=1: «НЕ ДУБЛЬ»
-        (texts[2], texts[0]),  # id=3 против id=1: «НЕ ДУБЛЬ»
-        (texts[2], texts[1]),  # id=3 против id=2: «ДУБЛЬ»
+        (texts[1], texts[0]),  # id=2 against id=1: "NOT A DUPLICATE"
+        (texts[2], texts[0]),  # id=3 against id=1: "NOT A DUPLICATE"
+        (texts[2], texts[1]),  # id=3 against id=2: "DUPLICATE"
     ]
-    # Сведение с первым признанным (id=2): merge(ранняя, поздняя).
+    # The merge with the first admitted one (id=2): merge(earlier, later).
     assert summarizer.merge_calls == [(texts[1], texts[2])]
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, text, vector_status, deleted_at FROM notes ORDER BY id"
         ).fetchall()
     assert rows[0]["text"] == texts[0] and rows[0]["deleted_at"] is None
-    assert rows[1]["deleted_at"] is not None  # ранняя пары (id=2) — в корзине
-    assert rows[2]["deleted_at"] is not None  # свежая пары (id=3) — тоже
-    assert rows[3]["text"] == "слитый текст"  # текст живёт в части (id=4)
-    assert rows[3]["vector_status"] == "pending"  # векторизация части — фон
+    assert rows[1]["deleted_at"] is not None  # the earlier one of the pair (id=2) — in trash
+    assert rows[2]["deleted_at"] is not None  # the fresh one of the pair (id=3) — too
+    assert rows[3]["text"] == "слитый текст"  # the text lives in the part (id=4)
+    assert rows[3]["vector_status"] == "pending"  # vectorisation of the part is background
     assert rows[3]["deleted_at"] is None
 
 
 def test_dedup_judge_failed_event_carries_job_judge(dim8, caplog) -> None:
-    """События judge-джобы несут обязательное поле job (FR-1.4)."""
+    """Judge job events carry the mandatory job field (FR-1.4)."""
     notes = NoteService(dim8, FailingEmbedder())
     notes.save("первая заметка judge-джобы")
     notes.save("вторая заметка judge-джобы")
@@ -564,7 +564,7 @@ def test_dedup_judge_failed_event_carries_job_judge(dim8, caplog) -> None:
     )
     with caplog.at_level(logging.WARNING, logger="app"):
         assert worker.process_pending() == 2
-        assert worker.process_judge_pending() == 1  # судья отказал — pending
+        assert worker.process_judge_pending() == 1  # the judge refused — pending
     events = [
         record
         for record in caplog.records
@@ -574,10 +574,10 @@ def test_dedup_judge_failed_event_carries_job_judge(dim8, caplog) -> None:
 
 
 def test_merge_incomplete_defers_pair_with_warning(dim8, caplog) -> None:
-    """F-23 п. 6: слияние не набрало полное покрытие за 2 раунда
-    (MergeIncompleteError) — пара ОТКЛАДЫВАЕТСЯ: merge-работа снимается
-    (зацикливания нет), ОБЕ заметки живы, событие dedup_merge_deferred
-    в журнале джоб и открытая запись merge_deferred в warnings."""
+    """F-23 item 6: the merge did not reach full coverage in 2 rounds
+    (MergeIncompleteError) — the pair is DEFERRED: the merge job is dropped
+    (no looping), BOTH notes are alive, the dedup_merge_deferred event
+    in the job journal and an open merge_deferred record in warnings."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     notes = NoteService(dim8, FailingEmbedder())
     notes.save(texts[0])
@@ -595,9 +595,9 @@ def test_merge_incomplete_defers_pair_with_warning(dim8, caplog) -> None:
     )
     with caplog.at_level(logging.WARNING, logger="app"):
         assert worker.process_pending() == 2
-        assert worker.process_judge_pending() == 2  # вердикт → merge-работа
-        assert worker.process_merge_pending() == 1  # отложена и снята
-    assert len(summarizer.merge_calls) == 1  # ровно один заход (2 раунда внутри)
+        assert worker.process_judge_pending() == 2  # verdict -> merge job
+        assert worker.process_merge_pending() == 1  # deferred and dropped
+    assert len(summarizer.merge_calls) == 1  # exactly one attempt (2 rounds inside)
     deferred = [
         record
         for record in caplog.records
@@ -612,18 +612,18 @@ def test_merge_incomplete_defers_pair_with_warning(dim8, caplog) -> None:
             "SELECT kind, subject_type, subject_id, status, payload "
             "FROM warnings WHERE status = 'open'"
         ).fetchone()
-    assert len(rows) == 2  # частей нет — слияние не записано
-    assert all(row["deleted_at"] is None for row in rows)  # обе живы (п. 6)
+    assert len(rows) == 2  # there are no parts — the merge was not written
+    assert all(row["deleted_at"] is None for row in rows)  # both alive (item 6)
     assert warning is not None
     assert warning["kind"] == "merge_deferred"
     assert warning["subject_type"] == "note" and warning["subject_id"] == 1
     assert '"newer_id": 2' in warning["payload"]
-    # Повторный прогон не находит работы: пара отложена, не зацикливается.
+    # A repeated run finds no work: the pair is deferred, no looping.
     assert worker.process_merge_pending() == 0
 
 
 def _timeout_merge_summarizer():
-    """Фейк: merge падает карантином цикла (таймаут — один раунд, FR-40.14)."""
+    """A fake: merge falls into the cycle quarantine (a timeout — one round, FR-40.14)."""
     from app.services.slot_outcome import SlotOutcome
     from app.services.summary import SummaryError
 
@@ -655,9 +655,9 @@ def _timeout_merge_summarizer():
 
 
 def test_merge_cycle_quarantine_defers_pair(dim8, caplog) -> None:
-    """I-1 (FR-40.14): карантин цикла merge (таймаут — один вызов) — это
-    носитель `deferred` (OQ-4): пара ОТКЛАДЫВАЕТСЯ с числами, а не уходит
-    в dedup_merge_failed (повтор)."""
+    """I-1 (FR-40.14): the merge cycle quarantine (a timeout — one call) is a
+    `deferred` carrier (OQ-4): the pair is DEFERRED with the numbers, and does not go
+    to dedup_merge_failed (a repeat)."""
     notes = NoteService(dim8, FailingEmbedder())
     notes.save("первая заметка таймаута")
     notes.save("вторая заметка таймаута")
@@ -672,7 +672,7 @@ def test_merge_cycle_quarantine_defers_pair(dim8, caplog) -> None:
     )
     _merge_job(worker, dim8, 2, 1)
     with caplog.at_level(logging.WARNING, logger="app"):
-        assert worker.process_merge_pending() == 1  # отложена и снята
+        assert worker.process_merge_pending() == 1  # deferred and dropped
 
     deferred = [
         r
@@ -680,7 +680,7 @@ def test_merge_cycle_quarantine_defers_pair(dim8, caplog) -> None:
         if getattr(r, "event", None) == "dedup_merge_deferred"
     ]
     assert len(deferred) == 1 and deferred[0].older_id == 1
-    assert len(summarizer.merge_calls) == 1  # один раунд — штурма повторов нет
+    assert len(summarizer.merge_calls) == 1  # one round — there is no storm of repeats
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT deleted_at FROM notes ORDER BY id"
@@ -692,13 +692,13 @@ def test_merge_cycle_quarantine_defers_pair(dim8, caplog) -> None:
     assert len(rows) == 2 and all(r["deleted_at"] is None for r in rows)
     payload = json.loads(warning["payload"])
     assert payload["stop_reason"] == "timeout"
-    # Повторный прогон не находит работы: пара отложена, не зацикливается.
+    # A repeated run finds no work: the pair is deferred, no looping.
     assert worker.process_merge_pending() == 0
 
 
 def test_merge_deferred_warning_carries_loop_numbers(dim8) -> None:
-    """M-1 (ревью): payload отложения несёт числа цикла — rounds,
-    stop_reason, violation_kind, need, got; удаление любого поля падает."""
+    """M-1 (review): the deferral payload carries the loop numbers — rounds,
+    stop_reason, violation_kind, need, got; removing any field fails."""
     from app.services.summary import MergeIncompleteError
     from app.services.validators import Violation
 
@@ -774,7 +774,7 @@ def _merge_job(
     )
     with session(settings) as conn:
         row = conn.execute(
-            # LSBN-S-21: строка задания слияния несёт имя операции (`merge`).
+            # LSBN-S-21: the merge job row carries the operation name (`merge`).
             "SELECT id FROM worker_jobs WHERE slot IN ('summary', 'merge') "
             "AND kind = 'merge' "
             "AND note_id = ? ORDER BY id DESC",
@@ -785,7 +785,7 @@ def _merge_job(
 
 
 def _freeze_job(settings, job_id: int, attempts: int = 5) -> None:
-    """Вморозить работу: attention_at IS NOT NULL (исчерпан счётчик попыток)."""
+    """Freeze a job: attention_at IS NOT NULL (the attempt counter is exhausted)."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "UPDATE worker_jobs SET attempts = ?, "
@@ -804,7 +804,7 @@ def _job_state(settings, job_id: int) -> dict:
 
 
 def _skipped_records(caplog) -> list:
-    """Лог-записи event=dedup_skipped (наблюдаемость барьеров слияния)."""
+    """Log records event=dedup_skipped (the observability of the merge barriers)."""
     return [
         record
         for record in caplog.records
@@ -813,11 +813,11 @@ def _skipped_records(caplog) -> list:
 
 
 def test_merge_job_of_one_source_is_skipped(dim8, caplog) -> None:
-    """Барьер merge-пути (3.6.2): пара одного исходника не сливается.
+    """The merge path barrier (3.6.2): a pair of one source is not merged.
 
-    Обе заметки — части одной нарезки (общий non-NULL origin_note_id): работа
-    снимается без вызова модели (`merge_calls == []`), задача — `done`, в журнале
-    `dedup_skipped` с reason="same origin"; обе части живы.
+    Both notes are parts of one splitting (a common non-NULL origin_note_id): the job
+    is dropped without a model call (`merge_calls == []`), the task is `done`, in the journal
+    `dedup_skipped` with reason="same origin"; both parts are alive.
     """
     notes = NoteService(dim8, FailingEmbedder())
     older_id, note_id = _origin_parts(notes, 2)
@@ -826,24 +826,24 @@ def test_merge_job_of_one_source_is_skipped(dim8, caplog) -> None:
     job_id = _merge_job(worker, dim8, note_id, older_id)
     with caplog.at_level(logging.INFO, logger="app"):
         assert worker.process_merge_pending() == 1
-    assert summarizer.merge_calls == []  # модель не позвана
+    assert summarizer.merge_calls == []  # the model is not called
     assert _job_state(dim8, job_id)["status"] == "done"
     events = _skipped_records(caplog)
     assert len(events) == 1
     assert events[0].reason == "same origin"
-    # LSBN-S-21: джоба операции слияния — `merge` (режим слота один).
+    # LSBN-S-21: the merge operation job — `merge` (there is one slot mode).
     assert events[0].job == "merge"
     assert events[0].older_id == older_id and events[0].note_id == note_id
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert [row["id"] for row in rows] == [older_id, note_id]  # часть не родилась
-    assert all(row["deleted_at"] is None for row in rows)  # обе части живы
+    assert [row["id"] for row in rows] == [older_id, note_id]  # no part was born
+    assert all(row["deleted_at"] is None for row in rows)  # both parts are alive
 
 
 def test_merge_job_without_origin_merges_as_before(dim8, caplog) -> None:
-    """Обратная совместимость: origin_note_id IS NULL — прежнее поведение."""
+    """Backward compatibility: origin_note_id IS NULL — the former behaviour."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
     notes = NoteService(dim8, FailingEmbedder())
     for text in texts:
@@ -854,14 +854,14 @@ def test_merge_job_without_origin_merges_as_before(dim8, caplog) -> None:
     with caplog.at_level(logging.INFO, logger="app"):
         assert worker.process_merge_pending() == 1
     assert summarizer.merge_calls == [(texts[0], texts[1])]
-    assert _skipped_records(caplog) == []  # барьер не срабатывает
+    assert _skipped_records(caplog) == []  # the barrier does not trigger
     assert _job_state(dim8, job_id)["status"] == "done"
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, text, origin_note_id, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert len(rows) == 3  # две исходные + часть слияния
-    assert rows[0]["origin_note_id"] is None  # обычные заметки без группы
+    assert len(rows) == 3  # the two sources + the merge part
+    assert rows[0]["origin_note_id"] is None  # ordinary notes without a group
     assert rows[1]["origin_note_id"] is None
     assert rows[0]["deleted_at"] is not None
     assert rows[1]["deleted_at"] is not None
@@ -871,7 +871,7 @@ def test_merge_job_without_origin_merges_as_before(dim8, caplog) -> None:
 
 @pytest.mark.parametrize("part_first", [True, False])
 def test_merge_job_mixed_origins_not_blocked(dim8, part_first: bool) -> None:
-    """Правило про РАВНЫЕ группы: один NULL, другой non-NULL — не блокируем."""
+    """The rule about EQUAL groups: one NULL, the other non-NULL — we do not block."""
     notes = NoteService(dim8, FailingEmbedder())
     texts: dict[int, str] = {}
     if part_first:
@@ -893,12 +893,12 @@ def test_merge_job_mixed_origins_not_blocked(dim8, part_first: bool) -> None:
 
 
 def test_frozen_merge_job_of_one_source_is_closed(dim8, caplog) -> None:
-    """Вмороженная пара одного исходника закрывается при перепроверке.
+    """A frozen pair of one source is closed on the re-check.
 
-    `_review_attention_jobs` (без моделей) снимает merge-работу с общим
-    non-NULL origin: status='done', attention_at очищен — счётчик attention
-    слота summary (`/health.queues`) не считает её вечно, пара не
-    «освобождается» и не замерзает снова; обе части живы.
+    `_review_attention_jobs` (without models) drops the merge job with a common
+    non-NULL origin: status='done', attention_at cleared — the attention counter
+    of the summary slot (`/health.queues`) does not count it forever, the pair is not
+    "released" and does not freeze again; both parts are alive.
     """
     notes = NoteService(dim8, FailingEmbedder())
     older_id, note_id = _origin_parts(notes, 2)
@@ -907,16 +907,16 @@ def test_frozen_merge_job_of_one_source_is_closed(dim8, caplog) -> None:
     job_id = _merge_job(worker, dim8, note_id, older_id)
     _freeze_job(dim8, job_id)
     assert worker.attention_count() == 1
-    # LSBN-S-21: внимание операции слияния — у операции (`merge`).
+    # LSBN-S-21: the attention of the merge operation — at the operation (`merge`).
     assert worker.slots_health()["merge"]["attention"] == 1
     with caplog.at_level(logging.INFO, logger="app"):
-        assert worker.process_merge_pending() == 0  # закрыта перепроверкой
+        assert worker.process_merge_pending() == 0  # closed by the re-check
     state = _job_state(dim8, job_id)
     assert state["status"] == "done"
-    assert state["attention_at"] is None  # /health и GET /jobs/attention чисты
+    assert state["attention_at"] is None  # /health and GET /jobs/attention are clean
     assert worker.attention_count() == 0
     assert worker.slots_health()["merge"]["attention"] == 0
-    assert summarizer.merge_calls == []  # модель не позвана
+    assert summarizer.merge_calls == []  # the model is not called
     events = _skipped_records(caplog)
     assert len(events) == 1 and events[0].reason == "same origin"
     with session(dim8) as conn:

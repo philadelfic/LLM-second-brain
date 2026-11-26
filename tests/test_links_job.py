@@ -1,24 +1,24 @@
-"""lsb-0010-03: джоба расчёта связей и backfill.
+"""lsb-0010-03: the link calculation job and backfill.
 
-Джоба `links` на каркасе lsb-0014: очередь — служебный маркер `notes.links_at`,
-единое правило выборки для разового backfill и инкремента (свежие первыми,
-батч за прогон), `queue_stat` для `/health.queues`, гигиена `purge_orphans` в
-idle-ветке. Юниты на хосте: `vector_status` задаётся напрямую, вектора в
-notes_vec может и не быть — расчёт связей моделей не зовёт (FR-2.2), поэтому
-пометка маркера и порядок разбора проверяются без внешних сервисов.
+The `links` job on the lsb-0014 frame: the queue is the service marker `notes.links_at`,
+a single selection rule for the one-off backfill and the increment (the freshest first,
+a batch per run), `queue_stat` for `/health.queues`, the `purge_orphans` hygiene in
+the idle branch. Unit tests on the host: `vector_status` is set directly, the vector
+may be absent from notes_vec — the link calculation does not call models (FR-2.2), so
+the marker setting and the processing order are checked without external services.
 
-Выдача связей (уровень 1 в транспорте) — постановка 10: здесь только расчёт.
+The link output (level 1 in the transport) is spec 10: only the calculation lives here.
 
-Форма джобы — «по интервалу + событие `links`» (решение гейта 1c): заметка,
-получившая готовый вектор (`BackgroundWorker.process_pending`), будит петлю
-событием `_links_event` (`notify_links_pending`) — уровень 1 считается сразу, а
-не через интервал. Здесь же проверяется, что при недоступных моделях
-(`EmbeddingError`) сигнала нет и петля уходит в обычное ожидание с back-off.
+The job form is "by interval + the `links` event" (gate 1c decision): a note that
+received a ready vector (`BackgroundWorker.process_pending`) wakes the loop
+with the `_links_event` (`notify_links_pending`) — level 1 is computed right away,
+not after the interval. Here it is also checked that with unavailable models
+(`EmbeddingError`) there is no signal and the loop falls into the ordinary wait with back-off.
 
-Перепроверка очереди (`queue_empty`, пул 6, lost wakeup): перед ожиданием петля
-смотрит ту же выборку, что `recompute_batch`, — сигнал, пришедший в окне до
-`clear()`, работу не теряет, а заметка с `vector_status='pending'` очередь
-непустой не делает (петля спит, а не крутится вхолостую).
+The queue re-check (`queue_empty`, pool 6, lost wakeup): before waiting the loop
+looks at the same selection as `recompute_batch` — a signal that arrived in the window before
+`clear()` does not lose its work, and a note with `vector_status='pending'` does not
+make the queue non-empty (the loop sleeps instead of spinning idle).
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ DIM = 8
 
 @pytest.fixture
 def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """Схема в тестовой БД; размерность 8 — вектора не нужны (расчёт без LLM)."""
+    """The schema in the test DB; dimension 8 — vectors are not needed (calculation without an LLM)."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -53,24 +53,24 @@ def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Setti
 
 
 def make_worker(settings: Settings) -> BackgroundWorker:
-    """Воркер с суммаризатором: реестр содержит все джобы (включая `links`)."""
+    """A worker with a summarizer: the registry holds every job (including `links`)."""
     return BackgroundWorker(settings, HashEmbedder(DIM), FixedSummarizer("Фикс."))
 
 
 def links_spec(worker: BackgroundWorker, settings: Settings):
-    """Описание джобы `links` из реестра каркаса."""
+    """The spec of the `links` job from the frame registry."""
     specs = {spec.name: spec for spec in build_job_specs(worker, settings)}
     return specs[LINKS_JOB]
 
 
 def _ts(seconds_ago: int) -> str:
-    """ISO-8601 UTC-метка «N секунд назад» — как пишут её таблицы."""
+    """An ISO-8601 UTC label "N seconds ago" — the way the tables write it."""
     moment = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _seed(settings: Settings, rows: list[tuple]) -> None:
-    """Заметки прямым SQL: (id, title, text, vector_status, updated_at)."""
+    """Notes by direct SQL: (id, title, text, vector_status, updated_at)."""
     with session(settings) as conn:
         for note_id, title, text, vector_status, updated_at in rows:
             conn.execute(
@@ -89,7 +89,7 @@ def _links_at(settings: Settings, note_id: int) -> str | None:
 
 
 def _sql_links_stat(settings: Settings) -> dict:
-    """Прямой SQL по очереди `links` — эталон для снимка джобы."""
+    """Direct SQL over the `links` queue — the reference for the job snapshot."""
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS pending, "
@@ -107,12 +107,12 @@ def _sql_links_stat(settings: Settings) -> dict:
 
 
 def _run(spec) -> int:
-    """Один прогон джобы (её `process` — async: синхронный SQL в потоке)."""
+    """One job run (its `process` is async: synchronous SQL in a thread)."""
     return asyncio.run(spec.process())
 
 
 def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Мгновенный asyncio.sleep с записью запрошенных пауз (как в test_jobs)."""
+    """An instant asyncio.sleep that records the requested pauses (as in test_jobs)."""
     real_sleep = asyncio.sleep
     delays: list[float] = []
 
@@ -125,16 +125,16 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def patch_wait_event_timeout(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Мгновенный таймаут ожидания события с записью запрошенных пауз.
+    """An instant event-wait timeout that records the requested pauses.
 
-    Форма «по интервалу + событие» ждёт `wait_for(event.wait(), timeout)`:
-    реальный таймаут (300 с) тест не переживёт — ожидание подменяется
-    мгновенным `TimeoutError`, пауза записана, петля растит back-off.
+    The "by interval + event" form waits with `wait_for(event.wait(), timeout)`:
+    the test would not survive the real timeout (300 s) — the wait is replaced by
+    an instant `TimeoutError`, the pause is recorded, the loop grows the back-off.
     """
     delays: list[float] = []
 
     async def spy(awaitable, timeout=None, *args: object, **kwargs: object):
-        awaitable.close()  # корутину event.wait() не ждём — как при таймауте
+        awaitable.close()  # we do not await the event.wait() coroutine — as on a timeout
         delays.append(float(timeout))
         raise asyncio.TimeoutError
 
@@ -143,7 +143,7 @@ def patch_wait_event_timeout(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 async def _wait_until(predicate, timeout: float = 1.0) -> None:
-    """Дождаться условия живого цикла (опрос с yield'ами)."""
+    """Wait for a live loop condition (polling with yields)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -152,31 +152,31 @@ async def _wait_until(predicate, timeout: float = 1.0) -> None:
     raise AssertionError("условие не наступило за отведённое время")
 
 
-# --- регистрация и расписание из окружения -----------------------------------
+# --- registration and the schedule from the environment -----------------------
 
 
 def test_links_job_is_registered(settings: Settings) -> None:
-    """Джоба зарегистрирована описанием: очередь, интервал, батч, форма, хуки."""
+    """The job is registered by a spec: queue, interval, batch, form, hooks."""
     worker = make_worker(settings)
     spec = links_spec(worker, settings)
     assert spec.queue == LINKS_JOB
     assert spec.interval_sec == 300 == settings.job_links_interval_sec
     assert spec.batch == 100 == settings.job_links_batch
     assert spec.enabled is True
-    # Форма «по интервалу + событие `links`» (гейт 1c): готовый вектор заметки
-    # будит петлю — событие берётся у воркера (владельца embedding-очереди).
+    # The "by interval + the `links` event" form (gate 1c): a ready note vector
+    # wakes the loop — the event is taken from the worker (the owner of the embedding queue).
     assert spec.wait_event is worker._links_event
-    # Перепроверка очереди задана (пул 6, lost wakeup) — форма с `queue_empty`:
-    # работа, попавшая в окно до `clear()`, не теряется.
+    # The queue re-check is set (pool 6, lost wakeup) — the form with `queue_empty`:
+    # work that landed in the window before `clear()` is not lost.
     assert spec.queue_empty is not None
-    assert spec.idle_hook is not None  # гигиена purge_orphans
-    assert spec.queue_stat is not None  # снимок очереди для /health
+    assert spec.idle_hook is not None  # the purge_orphans hygiene
+    assert spec.queue_stat is not None  # the queue snapshot for /health
 
 
 def test_job_env_overrides_schedule(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Три env джобы (FR-1.2): интервал/батч/выключение из окружения."""
+    """The three job env vars (FR-1.2): interval/batch/disable from the environment."""
     monkeypatch.setenv("JOB_LINKS_INTERVAL_SEC", "45")
     monkeypatch.setenv("JOB_LINKS_BATCH", "7")
     monkeypatch.setenv("JOB_LINKS_ENABLED", "false")
@@ -188,13 +188,13 @@ def test_job_env_overrides_schedule(
     assert spec.enabled is False
 
 
-# --- батч, backfill и инкремент ----------------------------------------------
+# --- batch, backfill and increment ----------------------------------------------
 
 
 def test_run_processes_at_most_batch(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Прогон обрабатывает не более JOB_LINKS_BATCH заметок."""
+    """A run processes at most JOB_LINKS_BATCH notes."""
     monkeypatch.setenv("JOB_LINKS_BATCH", "2")
     get_settings.cache_clear()
     overridden = get_settings()
@@ -209,16 +209,16 @@ def test_run_processes_at_most_batch(
     spec = links_spec(make_worker(overridden), overridden)
     assert spec.batch == 2
 
-    assert _run(spec) == 2  # три заметки в очереди — потолок батча держит
+    assert _run(spec) == 2  # three notes in the queue — the batch ceiling holds
     assert sum(_links_at(overridden, i) is not None for i in (1, 2, 3)) == 2
-    assert _run(spec) == 1  # остаток разобран следующим прогоном
+    assert _run(spec) == 1  # the remainder is handled by the next run
     assert all(_links_at(overridden, i) is not None for i in (1, 2, 3))
 
 
 def test_backfill_newest_first_in_batches(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Backfill: N заметок разбираются за несколько прогонов, свежие первыми."""
+    """Backfill: N notes are handled over several runs, the freshest first."""
     monkeypatch.setenv("JOB_LINKS_BATCH", "2")
     get_settings.cache_clear()
     overridden = get_settings()
@@ -242,11 +242,11 @@ def test_backfill_newest_first_in_batches(
     assert _run(spec) == 2
     assert _links_at(overridden, 2) is not None and _links_at(overridden, 1) is not None
 
-    assert _run(spec) == 0  # backlog опустел — джоба спит
+    assert _run(spec) == 0  # the backlog is empty — the job sleeps
 
 
 def test_pending_vector_note_waits_for_vector(settings: Settings) -> None:
-    """Заметка без вектора не выбирается и не помечается; после доготовки — да."""
+    """A note without a vector is not selected and not marked; after it gets one — yes."""
     _seed(
         settings,
         [
@@ -256,21 +256,21 @@ def test_pending_vector_note_waits_for_vector(settings: Settings) -> None:
     )
     spec = links_spec(make_worker(settings), settings)
 
-    assert _run(spec) == 1  # pending-заметка в выборку не попала
+    assert _run(spec) == 1  # the pending note was not in the selection
     assert _links_at(settings, 1) is not None
-    assert _links_at(settings, 2) is None  # задание не потеряно — ждёт вектора
-    assert spec.queue_stat()["pending"] == 0  # pending-вектор в очереди links не виден
+    assert _links_at(settings, 2) is None  # the task is not lost — it waits for the vector
+    assert spec.queue_stat()["pending"] == 0  # a pending vector is invisible in the links queue
 
     with session(settings) as conn:
         conn.execute("UPDATE notes SET vector_status = 'ok' WHERE id = 2")
 
-    assert spec.queue_stat()["pending"] == 1  # до-векторизованная попала в очередь
-    assert _run(spec) == 1  # до-векторизованная заметка попала в выборку
+    assert spec.queue_stat()["pending"] == 1  # the newly vectorised note entered the queue
+    assert _run(spec) == 1  # the newly vectorised note got into the selection
     assert _links_at(settings, 2) is not None
 
 
 def test_edit_returns_note_to_queue(settings: Settings) -> None:
-    """Инкремент: правка текста/названия (сброс маркера) возвращает в очередь."""
+    """Increment: editing the text/title (resetting the marker) puts it back in the queue."""
     _seed(settings, [(1, "Заметка", "текст", "ok", _ts(0))])
     spec = links_spec(make_worker(settings), settings)
 
@@ -278,7 +278,7 @@ def test_edit_returns_note_to_queue(settings: Settings) -> None:
     assert _run(spec) == 1
     assert spec.queue_stat()["pending"] == 0
 
-    # NoteService.update при правке text/title сбрасывает links_at = NULL.
+    # NoteService.update resets links_at = NULL when text/title is edited.
     with session(settings) as conn:
         conn.execute("UPDATE notes SET links_at = NULL WHERE id = 1")
 
@@ -287,33 +287,33 @@ def test_edit_returns_note_to_queue(settings: Settings) -> None:
     assert spec.queue_stat()["pending"] == 0
 
 
-# --- событие `links`: готовый вектор будит петлю (решение гейта 1c) ----------
+# --- the `links` event: a ready vector wakes the loop (gate 1c decision) ----------
 
 
 def test_process_pending_wakes_links_event(settings: Settings) -> None:
-    """Готовый вектор заметки будит джобу `links`: уровень 1 считается сразу."""
+    """A ready note vector wakes the `links` job: level 1 is computed right away."""
     _seed(settings, [(1, "Заметка", "текст про встречу", "pending", _ts(0))])
     worker = make_worker(settings)
-    assert worker._links_event.is_set() is False  # до довекторизации сигнала нет
+    assert worker._links_event.is_set() is False  # no signal before vectorisation
 
-    assert worker.process_pending() == 1  # заметка реально получила вектор
-    assert worker._links_event.is_set()  # петля links проснётся немедленно
+    assert worker.process_pending() == 1  # the note actually got a vector
+    assert worker._links_event.is_set()  # the links loop will wake up immediately
 
     spec = links_spec(worker, settings)
-    assert _run(spec) == 1  # уровень 1 рассчитан, маркер проставлен
+    assert _run(spec) == 1  # level 1 is computed, the marker is set
     assert _links_at(settings, 1) is not None
 
 
 def test_embedding_error_does_not_wake_links(settings: Settings) -> None:
-    """Отказ кодирования: события нет, задание ждёт готового вектора (back-off)."""
+    """An encoding refusal: no event, the task waits for a ready vector (back-off)."""
     _seed(settings, [(1, "Заметка", "текст про встречу", "pending", _ts(0))])
     worker = BackgroundWorker(settings, FailingEmbedder(), FixedSummarizer("Ф."))
 
-    assert worker.process_pending() == 0  # модели недоступны — статусы не тронуты
-    assert worker._links_event.is_set() is False  # сигнала нет (контракт сохранён)
+    assert worker.process_pending() == 0  # the models are unavailable — the statuses are untouched
+    assert worker._links_event.is_set() is False  # no signal (the contract is kept)
     spec = links_spec(worker, settings)
-    assert spec.queue_stat()["pending"] == 0  # очередь links пуста: вектора нет
-    assert _run(spec) == 0  # задание не потеряно — ждёт готового вектора
+    assert spec.queue_stat()["pending"] == 0  # the links queue is empty: there is no vector
+    assert _run(spec) == 0  # the task is not lost — it waits for a ready vector
     assert _links_at(settings, 1) is None
 
 
@@ -321,7 +321,7 @@ def test_embedding_error_does_not_wake_links(settings: Settings) -> None:
 async def test_links_event_wakes_loop_immediately(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Сигнал `links` будит петлю немедленно, не дожидаясь интервала (гейт 1c)."""
+    """The `links` signal wakes the loop immediately, without waiting for the interval (gate 1c)."""
     worker = make_worker(settings)
     spec = links_spec(worker, settings)
     calls: list[int] = []
@@ -337,8 +337,8 @@ async def test_links_event_wakes_loop_immediately(
     try:
         await _wait_until(lambda: len(calls) >= 1)
         await asyncio.sleep(0.05)
-        assert calls == [spec.batch]  # интервал 300 с: сама петля не проснётся
-        worker.notify_links_pending()  # заметка получила готовый вектор
+        assert calls == [spec.batch]  # the interval is 300 s: the loop alone would not wake up
+        worker.notify_links_pending()  # the note received a ready vector
         await _wait_until(lambda: len(calls) >= 2, timeout=0.5)
     finally:
         task.cancel()
@@ -346,14 +346,14 @@ async def test_links_event_wakes_loop_immediately(
             await task
 
 
-# --- пул 6: потерянный будильник (lost wakeup) -------------------------------
+# --- pool 6: the lost wakeup -----------------------------------------------
 
 
 def test_queue_empty_matches_recompute_selection(settings: Settings) -> None:
-    """`queue_empty` смотрит ровно выборку `recompute_batch` (та же логика).
+    """`queue_empty` looks at exactly the `recompute_batch` selection (the same logic).
 
-    Очередь непуста только из-за активной заметки с готовым вектором и пустым
-    маркером; посчитанная, удалённая и ждущая вектора — не очередь.
+    The queue is non-empty only because of an active note with a ready vector and an empty
+    marker; a computed, a deleted and a vector-waiting note are not a queue.
     """
     _seed(
         settings,
@@ -369,38 +369,38 @@ def test_queue_empty_matches_recompute_selection(settings: Settings) -> None:
         conn.execute("UPDATE notes SET deleted_at = ? WHERE id = 4", (_ts(0),))
     spec = links_spec(make_worker(settings), settings)
 
-    assert spec.queue_empty() is False  # заметка 1 ждёт расчёта
-    assert _run(spec) == 1  # прогон выгребает ровно её
-    assert spec.queue_empty() is True  # очередь опустела вместе с выборкой
+    assert spec.queue_empty() is False  # note 1 waits for the calculation
+    assert _run(spec) == 1  # the run sweeps exactly that one
+    assert spec.queue_empty() is True  # the queue emptied together with the selection
     assert spec.queue_stat()["pending"] == 0
 
 
 @pytest.mark.asyncio
 async def test_lost_wakeup_window_closed(settings: Settings, monkeypatch) -> None:
-    """Работа, появившаяся до `clear()`, не теряется: следующий прогон сразу.
+    """Work that appeared before `clear()` is not lost: the next run happens right away.
 
-    Окно гонки — `idle_hook` перед `clear()`: заметка получила готовый вектор и
-    `notify_links_pending` уже выставлен (без перепроверки `clear()` стёр бы
-    сигнал, и заметка ждала бы интервал/back-off). Перепроверка очереди после
-    `clear()` видит непустую выборку — петля НЕ уходит в сон, а считает сразу.
+    The race window is `idle_hook` before `clear()`: the note got a ready vector and
+    `notify_links_pending` is already set (without the re-check `clear()` would wipe
+    the signal, and the note would wait for the interval/back-off). The queue re-check after
+    `clear()` sees a non-empty selection — the loop does NOT fall asleep but computes right away.
     """
     _seed(settings, [(1, "Заметка", "текст про встречу", "pending", _ts(0))])
     worker = make_worker(settings)
 
     def deliver(self) -> int:
-        # Гигиена idle-ветки: ровно в этом окне приходит сигнал — ДО `clear()`.
+        # Idle-branch hygiene: the signal arrives exactly in this window — BEFORE `clear()`.
         with session(settings) as conn:
             conn.execute("UPDATE notes SET vector_status = 'ok' WHERE id = 1")
         worker.notify_links_pending()
         return 0
 
-    # Хук подменяется ДО сборки джобы: `JobSpec` хранит связанный метод.
+    # The hook is replaced BEFORE the job is built: `JobSpec` keeps the bound method.
     monkeypatch.setattr(LinksService, "purge_orphans", deliver)
     spec = links_spec(worker, settings)
-    slept_early: list[bool] = []  # уснула ли петля до разбора очереди
+    slept_early: list[bool] = []  # did the loop fall asleep before draining the queue
 
     async def spy_wait_for(awaitable, timeout=None, *args, **kwargs):
-        awaitable.close()  # корутину event.wait() не ждём — как при таймауте
+        awaitable.close()  # we do not await the event.wait() coroutine — as on a timeout
         slept_early.append(_links_at(settings, 1) is None)
         raise asyncio.TimeoutError
 
@@ -412,8 +412,8 @@ async def test_lost_wakeup_window_closed(settings: Settings, monkeypatch) -> Non
         ),
         timeout=2.0,
     )
-    assert slept_early == []  # ни одного сна: работа разобрана сразу же
-    assert _links_at(settings, 1) is not None  # посчитана сразу, не через интервал
+    assert slept_early == []  # not a single sleep: the work was handled immediately
+    assert _links_at(settings, 1) is not None  # computed right away, not after the interval
     assert spec.queue_stat()["pending"] == 0
 
 
@@ -421,11 +421,11 @@ async def test_lost_wakeup_window_closed(settings: Settings, monkeypatch) -> Non
 async def test_pending_vector_note_does_not_spin_loop(
     settings: Settings, monkeypatch
 ) -> None:
-    """Заметка, ждущая вектор, не крутит петлю вхолостую — она уходит в сон.
+    """A note waiting for a vector does not spin the loop idle — it falls asleep.
 
-    `queue_empty` — та же выборка, что `recompute_batch` (`vector_status='ok'`):
-    pending-заметка очередь непустой не делает, поэтому вместо busy-loop петля
-    спит с back-off, а задание придёт событием от векторизации.
+    `queue_empty` is the same selection as `recompute_batch` (`vector_status='ok'`):
+    a pending note does not make the queue non-empty, so instead of a busy loop the
+    loop sleeps with back-off, and the task will come as a vectorisation event.
     """
     _seed(settings, [(1, "Ждёт вектора", "текст", "pending", _ts(0))])
     spec = links_spec(make_worker(settings), settings)
@@ -435,29 +435,29 @@ async def test_pending_vector_note_does_not_spin_loop(
         "recompute_batch",
         lambda self, limit: calls.append(limit) or 0,
     )
-    real_wait_for = asyncio.wait_for  # ожидание теста — до подмены атрибута
-    waits = patch_wait_event_timeout(monkeypatch)  # ожидание мгновенное, пауза записана
+    real_wait_for = asyncio.wait_for  # the test wait — captured before the attribute is replaced
+    waits = patch_wait_event_timeout(monkeypatch)  # the wait is instant, the pause is recorded
     state = BackoffState(300)
 
     await real_wait_for(
         run_loop(spec, lambda: len(waits) >= 2, state), timeout=2.0
     )
-    assert spec.queue_empty() is True  # pending-вектор в очередь links не входит
-    assert calls == [spec.batch, spec.batch]  # ровно по прогону на каждое ожидание
-    assert waits[:2] == [300.0, 600.0]  # ушла в сон и растит back-off
+    assert spec.queue_empty() is True  # a pending vector is not part of the links queue
+    assert calls == [spec.batch, spec.batch]  # exactly one run per wait
+    assert waits[:2] == [300.0, 600.0]  # it fell asleep and grows the back-off
 
 
-# --- back-off, сон и idle-ветка ----------------------------------------------
+# --- back-off, sleep and the idle branch --------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_progress_resets_backoff(settings: Settings, monkeypatch) -> None:
-    """Прогресс (заметка разобрана) сбрасывает выросший back-off."""
+    """Progress (a note was handled) resets a grown back-off."""
     patch_sleep(monkeypatch)
     _seed(settings, [(1, "Заметка", "текст", "ok", _ts(0))])
     spec = links_spec(make_worker(settings), settings)
     state = BackoffState(30)
-    state.interval = float(MAX_INTERVAL_SEC)  # back-off успел дорасти до потолка
+    state.interval = float(MAX_INTERVAL_SEC)  # the back-off had grown to the ceiling
 
     await asyncio.wait_for(
         run_loop(spec, lambda: _links_at(settings, 1) is not None, state),
@@ -470,10 +470,10 @@ async def test_progress_resets_backoff(settings: Settings, monkeypatch) -> None:
 async def test_empty_queue_waits_event_and_grows_backoff(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Пустая выборка: гигиена idle-ветки, затем ожидание события с back-off.
+    """An empty selection: the idle-branch hygiene, then waiting for an event with back-off.
 
-    Форма «по интервалу + событие»: без сигнала петля не крутится вхолостую —
-    ждёт `wait_for(event, timeout)` и по таймауту растит интервал (300 → 600).
+    The "by interval + event" form: without a signal the loop does not spin idle —
+    it waits with `wait_for(event, timeout)` and on a timeout grows the interval (300 -> 600).
     """
     idle: list[int] = []
     monkeypatch.setattr(
@@ -486,9 +486,9 @@ async def test_empty_queue_waits_event_and_grows_backoff(
 
     task = asyncio.create_task(run_loop(spec, lambda: len(delays) >= 2, state))
     await real_wait_for(task, timeout=2.0)
-    # Пустые прогоны: гигиена отработала перед каждым ожиданием, таймаут
-    # ожидания растит back-off (300 → 600 → потолок 900) — вхолостую петля не
-    # крутится.
+    # Empty runs: the hygiene ran before every wait, the wait timeout
+    # grows the back-off (300 -> 600 -> the ceiling 900) — the loop does not
+    # spin idle.
     assert delays[:2] == [300.0, 600.0]
     assert state.interval == 900.0
     assert idle == [1, 1]
@@ -498,7 +498,7 @@ async def test_empty_queue_waits_event_and_grows_backoff(
 async def test_idle_hook_db_error_does_not_kill_loop(
     settings: Settings, monkeypatch, caplog
 ) -> None:
-    """Сбой гигиены (ошибка БД) не роняет джобу: warning и петля продолжает."""
+    """A hygiene failure (a DB error) does not kill the job: a warning and the loop continues."""
     def boom(self) -> int:
         raise sqlite3.OperationalError("database is locked")
 
@@ -515,14 +515,14 @@ async def test_idle_hook_db_error_does_not_kill_loop(
         for record in caplog.records
         if getattr(record, "event", None) == "loop_iteration_failed"
     ]
-    assert failed and failed[0].job == LINKS_JOB  # петля жива, сбой виден в журнале
+    assert failed and failed[0].job == LINKS_JOB  # the loop is alive, the failure is visible in the log
 
 
 @pytest.mark.asyncio
 async def test_disabled_job_not_started_but_queue_visible(
     settings: Settings, monkeypatch
 ) -> None:
-    """JOB_LINKS_ENABLED=false: джоба не запускается, но очередь видна в /health."""
+    """JOB_LINKS_ENABLED=false: the job does not start, but the queue is visible in /health."""
     monkeypatch.setenv("JOB_LINKS_ENABLED", "false")
     get_settings.cache_clear()
     disabled = get_settings()
@@ -535,21 +535,21 @@ async def test_disabled_job_not_started_but_queue_visible(
     spec = links_spec(worker, disabled)
 
     assert spec.enabled is False
-    queues = worker.queues_health()  # реестр джобу сохраняет
+    queues = worker.queues_health()  # the registry keeps the job
     assert "links" in queues
-    assert queues["links"]["pending"] == 1  # накопление видно даже выключенной
+    assert queues["links"]["pending"] == 1  # the accumulation is visible even when disabled
 
     await asyncio.wait_for(
         run_loop(spec, lambda: False, BackoffState(300)), timeout=0.5
     )
-    assert called == []  # выключенная джоба не запускается
+    assert called == []  # a disabled job does not start
 
 
-# --- снимок очереди (FR-2.2) -------------------------------------------------
+# --- the queue snapshot (FR-2.2) ---------------------------------------------
 
 
 def test_queue_stat_matches_direct_sql(settings: Settings) -> None:
-    """Снимок совпадает с прямым SQL: число и возраст ждущих заметок."""
+    """The snapshot matches direct SQL: the count and the age of the waiting notes."""
     _seed(
         settings,
         [
@@ -559,12 +559,12 @@ def test_queue_stat_matches_direct_sql(settings: Settings) -> None:
             (4, "Посчитана", "текст", "ok", _ts(0)),
         ],
     )
-    with session(settings) as conn:  # id=4 уже рассчитана — не в очереди links
+    with session(settings) as conn:  # id=4 is already computed — not in the links queue
         conn.execute("UPDATE notes SET links_at = '2026-01-01T00:00:00Z' WHERE id = 4")
     spec = links_spec(make_worker(settings), settings)
 
     stat = spec.queue_stat()
-    assert stat["pending"] == 2  # pending-вектор и рассчитанная не считаются
+    assert stat["pending"] == 2  # a pending vector and a computed note are not counted
     assert stat["oldest_pending_sec"] == pytest.approx(
         _sql_links_stat(settings)["oldest_pending_sec"], abs=1
     )
@@ -572,7 +572,7 @@ def test_queue_stat_matches_direct_sql(settings: Settings) -> None:
 
 
 def test_queue_stat_empty_is_null(settings: Settings) -> None:
-    """Пустая очередь: pending 0, oldest_pending_sec — null."""
+    """An empty queue: pending 0, oldest_pending_sec — null."""
     spec = links_spec(make_worker(settings), settings)
     assert spec.queue_stat() == {
         "pending": 0, "oldest_pending_sec": None, "waiting": 0, "attention": 0
