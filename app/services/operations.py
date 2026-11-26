@@ -539,7 +539,9 @@ def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object
     }
 
 
-def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
+def operations_health(
+    settings: "Settings", *, decision_paused: bool = False
+) -> dict[str, dict[str, object]]:
     """The /health.operations snapshot: {operation: {model, provider, source, budgets}}.
 
             `source` - the source of the operation's MODEL (`op` | `default`);
@@ -562,6 +564,10 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             module of D-7), the last job from its state (M-2, P-23): no SQL,
             no model calls.
 
+            LSBN-D-33 (release 3.10.0): the channel of the decision slot - the
+            decision is not one of the operations of the pipeline, but it is a
+            channel of the contour: its own `DECISION_*` env, its own gate.
+
     """
     block: dict[str, dict[str, object]] = {}
     # M-3: ONE snapshot of the repair per call - the eight blocks of one
@@ -583,6 +589,10 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             # The defects belong to the summary alone (design 4.7).
             entry["defects"] = _summary_defects(defect_counts)
         block[operation] = entry
+    # LSBN-D-33 (release 3.10.0): the channel of the decision slot - the
+    # decision is not one of the operations of the pipeline (its own env, its
+    # own gate), so the block of the operations did not show it at all.
+    block["decision"] = _decision_channel(settings, decision_paused)
     return block
 
 
@@ -593,6 +603,28 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
 # channel `app.rounds` inherits LOG_LEVEL, so above INFO its records do not
 # reach the reader and the fields of the health freeze (M-2, P-23). The
 # journal stays the observability of the cycle (spec 6.10).
+
+
+def _decision_channel(
+    settings: "Settings", decision_paused: bool
+) -> dict[str, object]:
+    """The channel of the decision slot (LSBN-D-33, release 3.10.0).
+
+    The decision is not one of the operations of the pipeline: it is the
+    reserve slot (F-12) with its own `DECISION_*` env and its own gate. The
+    channel shows the minimum in the same spirit as the operations: the model,
+    the provider, the source of the model and the pause of the channel.
+
+    The pause is the state of the breaker of the decision service (the F-12
+    mechanics) - the caller reads it from the slot block (`/health.slots`).
+    """
+    values, sources = resolve_operation("decision", settings)
+    return {
+        "model": str(values.get("model") or ""),
+        "provider": str(values.get("provider") or DEFAULT_PROVIDER),
+        "source": sources["model"],
+        "paused": decision_paused,
+    }
 
 
 def _last_repair_reason(last: dict[str, object] | None) -> str | None:

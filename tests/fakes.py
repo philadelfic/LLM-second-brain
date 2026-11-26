@@ -586,10 +586,14 @@ def _expected_fields(name: str) -> set[str]:
     test_operations.py and test_health_repair.py - a new field meant four
     edits. The repair part belongs to the eight generative operations; `embed`
     has no repair cycle (design 4.7); the defects belong to the summary alone.
+    LSBN-D-33 (release 3.10.0): `decision` is a channel of its own - its own
+    env, its own gate, no repair cycle.
     The import is lazy: `fakes` stays importable by the lightest unit test.
     """
     from app.services.operations import GENERATIVE_OPERATIONS
 
+    if name == "decision":
+        return {"model", "provider", "source", "paused"}
     fields = {
         "model",
         "provider",
