@@ -10,9 +10,13 @@
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
+from fakes import _expected_fields
 
+from app.config import get_settings
 from app.services.llm_client import ChatMeta, ChatResult
 from app.services.slot_outcome import SlotOutcome
+from app.services.summary import SummaryError
+from app.storage.db import session, transaction
 
 # The keys of `/health.slots` in the one mode (LSBN-S-21): the OPERATIONS only
 # — the deprecated aggregates of the old slot groups are gone with the groups.
@@ -223,38 +227,65 @@ def test_operations_block_has_no_addresses(
     assert "base_url" not in raw
 
 
-def _expected_fields(name: str) -> set[str]:
-    """The fields of the entry of the operation (spec 6.9, design 4.7).
+def _seed_pending(
+    text: str, title: str | None = "Заготовка", summary_status: str = "pending"
+) -> None:
+    """One note in the DB, shaped so exactly ONE queue job sees it.
 
-    The repair part belongs to the eight generative operations; `embed` has no
-    repair cycle (design 4.7); the defects belong to the summary alone.
+    `title` — NULL only for the title queue (a new note always carries a
+    title); `summary_status` — 'ok' hides the note from the summarize queue.
+    The background loop wakes on the same events as the synchronous run, so a
+    note visible to two queues would be processed by both (a race in the
+    assertions, not in the code).
     """
-    from app.services.operations import GENERATIVE_OPERATIONS
+    with session(get_settings()) as conn, transaction(conn):
+        conn.execute(
+            "INSERT INTO notes (text, title, summary_status) VALUES (?, ?, ?)",
+            (text, title, summary_status),
+        )
 
-    fields = {
-        "model",
-        "provider",
-        "source",
-        "answer_budget",
-        "reasoning_budget",
-        "sent_budget",
-        "answer_source",
-        "reasoning_source",
-        "budget_mode",
-        "budget_mode_reason",
-        "context_tokens",
-        "context_source",
-    }
-    if name in GENERATIVE_OPERATIONS:
-        fields |= {
-            "max_rounds",
-            "watchdog_sec",
-            "rounds_last",
-            "rounds_avg",
-            "last_repair_reason",
-            "last_repair_detail",
-            "counters",
-        }
-    if name == "summarize":
-        fields |= {"defects"}
-    return fields
+
+def test_mute_summarize_leaves_neighbors_ok(client: TestClient, monkeypatch) -> None:
+    """D-32: muting ONLY `summarize` — its ok=false, the neighbors' true (S-20, cr. 4).
+
+    The four summarizer operations share one service object; the group leftover
+    read the service's `last_attempt_ok` for all of them, so the muted
+    `summarize` painted `title`/`merge`/`split` with a false `ok=false` while
+    their own slots were alive (`paused_until` empty, the work going). The
+    value now comes from the operation's own traces (`_operation_last_ok`).
+    """
+
+    def muted(*args: object, **kwargs: object) -> object:
+        raise SummaryError("summarize: muted by the gate")
+
+    monkeypatch.setattr(client.app.state.services.summary, "summarize", muted)
+    # Above the short-note threshold (400): the job must reach the muted call.
+    _seed_pending("текст заметки для слота " * 40)
+    assert client.app.state.worker.process_summary_pending() == 0
+
+    slots = client.get("/health").json()["slots"]
+    assert slots["summarize"]["ok"] is False
+    assert slots["title"]["ok"] is True
+    assert slots["merge"]["ok"] is True
+    assert slots["split"]["ok"] is True
+
+
+def test_mute_title_hits_only_title(client: TestClient, monkeypatch) -> None:
+    """D-32 regression: muting `title` — only title ok=false, `summarize` stays true.
+
+    The inverse of the acceptance signal: the neighbor must not inherit the
+    failure of the muted operation through the shared service attribute.
+    """
+
+    def muted(*args: object, **kwargs: object) -> object:
+        raise SummaryError("title: muted by the gate")
+
+    monkeypatch.setattr(client.app.state.services.summary, "title", muted)
+    _seed_pending("текст заметки для слота " * 40, title=None, summary_status="ok")
+    assert client.app.state.worker.process_title_pending() == 0
+
+    slots = client.get("/health").json()["slots"]
+    assert slots["title"]["ok"] is False
+    assert slots["summarize"]["ok"] is True
+    assert slots["merge"]["ok"] is True
+    assert slots["split"]["ok"] is True
