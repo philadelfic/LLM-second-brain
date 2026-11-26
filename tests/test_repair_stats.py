@@ -3,7 +3,8 @@
 One outcome - one counter (I-9). `timeout` and `budget_eaten_by_reasoning` are
 their own counters, NOT `repair_quarantine`; `repair_quarantine` receives only
 `rounds_exhausted` and `no_progress`; a termination without a `stop_reason`
-(the transport) is not a repair quarantine either.
+(the transport) is not a repair quarantine either - and NOT a runaway: it has
+its own counter `transport` (release 3.10.0).
 """
 
 from __future__ import annotations
@@ -51,9 +52,11 @@ def test_the_seven_outcomes_increase_exactly_one_counter_each() -> None:
     counters = repair_stats.snapshot()["counters"]
     assert counters["repair_quarantine"] == 2
     assert counters["timeout"] == 1
-    assert counters["runaway"] == 2
+    assert counters["runaway"] == 1
     assert counters["budget_eaten_by_reasoning"] == 1
     assert counters["off_contract"] == 1
+    # The transport failure is NOT a runaway (release 3.10.0): its own counter.
+    assert counters["transport"] == 1
     assert counters["repair_ok"] == 0
     # Seven outcomes, seven increments: no outcome counts twice.
     assert sum(counters.values()) == 7
@@ -63,7 +66,8 @@ def test_transport_failure_is_not_a_repair_quarantine() -> None:
     repair_stats.finish_job(repair_stats.OUTCOME_QUARANTINE, 1, stop_reason=None)
     counters = repair_stats.snapshot()["counters"]
     assert counters["repair_quarantine"] == 0
-    assert counters["runaway"] == 1
+    assert counters["runaway"] == 0
+    assert counters["transport"] == 1
 
 
 def test_ok_and_repair_ok_are_the_same_counter() -> None:
@@ -98,4 +102,6 @@ def test_snapshot_has_the_average_rounds_and_the_spec_keys() -> None:
         "runaway",
         "timeout",
         "budget_eaten_by_reasoning",
+        "off_contract",
+        "transport",
     }

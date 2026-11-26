@@ -2,8 +2,9 @@
 
 The criteria of the step (AC-42.1):
   1. the eight generative operations carry the fields of spec 6.9;
-  2. the counters are the SIX outcomes of the CODE (`off_contract` included -
-     the fork QA-E-1: the canon of spec 6.9 still names five);
+  2. the counters are the SEVEN outcomes of the CODE (`off_contract` and the
+     transport counter of release 3.10.0 included - the fork QA-E-1: the
+     canon of spec 6.9 still names five);
   3. the numbers agree with the journal of the rounds;
   4. `GET /health` without a token - 200.
 
@@ -27,8 +28,9 @@ from app.services.round_journal import RoundJournal
 from app.services.worker import ensure_worker_jobs_schema
 from app.storage.db import init_db
 
-#: The six counters of the CODE (design 4.7 + the sixth outcome of the fork
-#: QA-E-1); the canon of spec 6.9 still names five.
+#: The seven counters of the CODE (design 4.7 + the sixth outcome of the fork
+#: QA-E-1 + the transport counter of release 3.10.0); the canon of spec 6.9
+#: still names five.
 CODE_COUNTERS = {
     "repair_ok",
     "repair_quarantine",
@@ -36,6 +38,7 @@ CODE_COUNTERS = {
     "timeout",
     "budget_eaten_by_reasoning",
     "off_contract",
+    "transport",
 }
 
 #: The fields of the repair part (spec 6.9).
@@ -222,11 +225,11 @@ def test_the_soft_deadline_is_inactive_without_the_samples(settings):
     assert entry["watchdog_sec"] is None
 
 
-# --- criterion 2: the counters are the six of the CODE -----------------------
+# --- criterion 2: the counters are the seven of the CODE ---------------------
 
 
-def test_the_counters_are_the_six_outcomes_of_the_code(settings):
-    """The counters of the code: six, `off_contract` included (QA-E-1)."""
+def test_the_counters_are_the_seven_outcomes_of_the_code(settings):
+    """The counters of the code: seven, `off_contract` and `transport`."""
     counters = operations_health(settings)["summarize"]["counters"]
     assert set(counters) == CODE_COUNTERS
     assert all(value == 0 for value in counters.values())

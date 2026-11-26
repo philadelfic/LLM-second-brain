@@ -10,14 +10,16 @@ design 4.7:
 
 - `repair_ok` - the answer was valid in the first round or after a repair;
 - `repair_quarantine` - ONLY `rounds_exhausted` and `no_progress` (spec 6.9);
-- `runaway` - the soft watchdog fired or `length` without a sent limit; a
-  termination the client could not classify (no `stop_reason`, e.g. a
-  transport failure after the call) also lands here: it is not a contract
-  outcome, so it must not inflate `repair_quarantine`;
+- `runaway` - the soft watchdog fired or `length` without a sent limit: the
+  runaway of the REASONING (the answer grew without a limit);
 - `timeout` - the hard deadline;
 - `budget_eaten_by_reasoning` - the capped auto-retry is exhausted;
 - `off_contract` - a wiring bug (NFR-11): the validator itself failed. It is
-  named so that no outcome is left uncounted (I-9).
+  named so that no outcome is left uncounted (I-9);
+- `transport` - a termination the client could not classify (no
+  `stop_reason`): a transport failure (auth/unreachable/HTTP 5xx). It is NOT
+  a reasoning runaway and NOT a repair quarantine - it has its own name
+  (release 3.10.0, the transport counter).
 
 The `watchdog` dictionary is keyed by the SIGN of the deadline event
 (`soft_wall` / `length_unlimited`); the event is counted exactly once (the
@@ -48,11 +50,15 @@ COUNTER_RUNAWAY = "runaway"
 COUNTER_TIMEOUT = "timeout"
 COUNTER_BUDGET_EATEN = "budget_eaten_by_reasoning"
 COUNTER_OFF_CONTRACT = "off_contract"
+#: The transport failure (release 3.10.0): a termination the client could
+#: not classify - auth/unreachable/HTTP 5xx, no `stop_reason`.
+COUNTER_TRANSPORT = "transport"
 
 #: The stop reasons that are a repair quarantine (spec 6.9).
 QUARANTINE_STOP_REASONS = frozenset({"rounds_exhausted", "no_progress"})
 
-#: The named counters in the order of design 4.7.
+#: The named counters in the order of design 4.7; the seventh is the
+#: transport counter of release 3.10.0.
 COUNTER_NAMES: tuple[str, ...] = (
     COUNTER_OK,
     COUNTER_QUARANTINE,
@@ -60,6 +66,7 @@ COUNTER_NAMES: tuple[str, ...] = (
     COUNTER_TIMEOUT,
     COUNTER_BUDGET_EATEN,
     COUNTER_OFF_CONTRACT,
+    COUNTER_TRANSPORT,
 )
 
 
@@ -80,8 +87,10 @@ def outcome_counter(outcome: str, stop_reason: str | None) -> str | None:
 
     `None` means no counter takes this outcome. Quarantine without a stop
     reason is the unclassified termination (transport): it is counted as a
-    runaway, NOT as a repair quarantine. `off_contract` has its own name so
-    that the outcome is not left uncounted.
+    transport failure, NOT as a repair quarantine and NOT as a runaway (the
+    runaway is the runaway of the reasoning - release 3.10.0).
+    `off_contract` has its own name so that the outcome is not left
+    uncounted.
     """
     if outcome in (OUTCOME_OK, OUTCOME_REPAIR_OK):
         return COUNTER_OK
@@ -93,8 +102,11 @@ def outcome_counter(outcome: str, stop_reason: str | None) -> str | None:
         return COUNTER_BUDGET_EATEN
     if stop_reason == COUNTER_OFF_CONTRACT:
         return COUNTER_OFF_CONTRACT
-    # `runaway`, or a termination the client could not classify (no reason).
-    return COUNTER_RUNAWAY
+    if stop_reason == COUNTER_RUNAWAY:
+        return COUNTER_RUNAWAY
+    # A termination the client could not classify (no reason): a transport
+    # failure (auth/unreachable/HTTP 5xx) - it has its own counter.
+    return COUNTER_TRANSPORT
 
 
 def finish_job(
