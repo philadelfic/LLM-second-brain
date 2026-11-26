@@ -203,12 +203,12 @@ class FixedSummarizer:
         self.split_mode: str = "ok"
         self.split_calls: list[str] = []
 
-    def summarize(self, text: str) -> SummaryResult:
+    def summarize(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         self.calls.append(text)
         self.last_attempt_ok = True
         return SummaryResult(text=self.summary, meta=fake_meta("summary", "summary"))
 
-    def title(self, text: str) -> SummaryResult:
+    def title(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         """Title generation (Phase 11, decision №9): the same fixed text;
         the worker does the cutting to 5 words."""
         self.calls.append(text)
@@ -216,7 +216,13 @@ class FixedSummarizer:
         return SummaryResult(text=self.summary, meta=fake_meta("summary", "title"))
 
     def merge(
-        self, text_a: str, text_b: str, *, title: str | None = None
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
     ) -> MergeResult:
         """Merging duplicates (Stage 2.2; the F-23 contract): a fixed response —
         one self-contained part, the pair journal. `title` — the title of the earlier
@@ -231,7 +237,9 @@ class FixedSummarizer:
             rounds=self.merge_rounds,
         )
 
-    def split(self, text: str) -> MergeResult:
+    def split(
+        self, text: str, *, note_id: int | None = None, older_id: int | None = None
+    ) -> MergeResult:
         """Splitting of a long note (LSBN-F-22 M2): fixed parts,
         the source journal. `split_parts`/`split_mode` are set by the test."""
         self.split_calls.append(text)
@@ -271,24 +279,34 @@ class FailingSummarizer:
         self.calls: list[str] = []
         self.last_attempt_ok: bool | None = None  # for /health.summarizer_ok
 
-    def summarize(self, text: str) -> str:
+    def summarize(self, text: str, *, note_id: int | None = None) -> str:
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError(self.message)
 
-    def title(self, text: str) -> str:
+    def title(self, text: str, *, note_id: int | None = None) -> str:
         """Title generation always refuses (like summarize)."""
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError(self.message)
 
-    def merge(self, text_a: str, text_b: str, *, title: str | None = None) -> str:
+    def merge(
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
+    ) -> str:
         """Merging duplicates always refuses (like summarize)."""
         self.merge_calls.append((text_a, text_b))
         self.last_attempt_ok = False
         raise SummaryError(self.message)
 
-    def split(self, text: str) -> str:
+    def split(
+        self, text: str, *, note_id: int | None = None, older_id: int | None = None
+    ) -> str:
         """Migration splitting always refuses (like summarize)."""
         self.split_calls.append(text)
         self.last_attempt_ok = False
@@ -349,7 +367,13 @@ class MergeFailingSummarizer(FixedSummarizer):
         self.incomplete: bool = False
 
     def merge(
-        self, text_a: str, text_b: str, *, title: str | None = None
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
     ) -> MergeResult:
         self.merge_calls.append((text_a, text_b))
         if self.fail:

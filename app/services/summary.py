@@ -97,7 +97,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -342,11 +342,11 @@ class Summarizer(Protocol):
             class.
     """
 
-    def summarize(self, text: str) -> SummaryResult:
+    def summarize(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         """Generate the brief summary of one text."""
         ...
 
-    def title(self, text: str) -> SummaryResult:
+    def title(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         """A note title of ≤5 words (Phase 11, decision #9: the title generation
                     of migration notes; a thinking call of the summary slot; the trimming
                     to TITLE_MAX_WORDS is the worker's job).
@@ -354,7 +354,13 @@ class Summarizer(Protocol):
         ...
 
     def merge(
-        self, text_a: str, text_b: str, *, title: str | None = None
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
     ) -> MergeResult:
         """Merge a pair of duplicate texts into a list of self-sufficient parts
                     (dedup, Stage 2.2; LSBN-F-23).
@@ -366,7 +372,9 @@ class Summarizer(Protocol):
         """
         ...
 
-    def split(self, text: str) -> MergeResult:
+    def split(
+        self, text: str, *, note_id: int | None = None, older_id: int | None = None
+    ) -> MergeResult:
         """Split a long note into self-sufficient parts ≤ the limit
                     (self-migration, LSBN-F-22 M2; the `split` operation — SPLIT_* env).
         """
@@ -435,7 +443,7 @@ class SummaryService:
         # without reading the journal (None — no call yet).
         self.last_meta: ChatMeta | None = None
 
-    def summarize(self, text: str) -> SummaryResult:
+    def summarize(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         """Generate the brief summary of one text on the shared repair loop.
 
                 Release 3.10.0 (LSBN-E-2, P-15): the answer is validated by the
@@ -466,6 +474,7 @@ class SummaryService:
                 validator=validate_summarize,
                 ctx=ctx,
                 sources=(text,),
+                ids=self._job_ids(note_id=note_id),
             )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
@@ -478,7 +487,7 @@ class SummaryService:
         self.last_attempt_ok = True
         return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
-    def title(self, text: str) -> SummaryResult:
+    def title(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         """A note title of ≤5 words on the shared repair loop (P-16).
 
                 Phase 11, decision #9: the title generation of migration notes; a
@@ -508,6 +517,7 @@ class SummaryService:
                 user_text=text,
                 validator=validate_title,
                 ctx=ctx,
+                ids=self._job_ids(note_id=note_id),
             )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
@@ -519,7 +529,13 @@ class SummaryService:
         return SummaryResult(text=outcome.answer, meta=outcome.meta)
 
     def merge(
-        self, text_a: str, text_b: str, *, title: str | None = None
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
     ) -> MergeResult:
         """Merge a pair of duplicate texts into a list of self-sufficient parts
                     on the SHARED repair loop (dedup, Stage 2.2; LSBN-F-23;
@@ -561,6 +577,7 @@ class SummaryService:
                 validator=validate_merge,
                 ctx=ctx,
                 sources=(text_a, text_b),
+                ids=self._job_ids(note_id=note_id, older_id=older_id),
             )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
@@ -581,7 +598,9 @@ class SummaryService:
             rounds=outcome.rounds,
         )
 
-    def split(self, text: str) -> MergeResult:
+    def split(
+        self, text: str, *, note_id: int | None = None, older_id: int | None = None
+    ) -> MergeResult:
         """Split a long note into self-sufficient parts ≤ the limit on the
                     SHARED repair loop (self-migration, LSBN-F-22 M2;
                     release 3.10.0, P-18 — FR-40.12: the private cycle is gone).
@@ -620,6 +639,7 @@ class SummaryService:
                 validator=validate_split,
                 ctx=ctx,
                 sources=(text,),
+                ids=self._job_ids(note_id=note_id, older_id=older_id),
             )
         except SummaryError:
             self.last_attempt_ok = False  # the degradation becomes visible in /health
@@ -630,7 +650,7 @@ class SummaryService:
         parsed = [MergePart(title="", text=text) for text in outcome.value or []]
         # The titles of the parts - the `title` operation, one call per
         # part (the owner's decision Q1 of 15.11.2026).
-        parts = self._title_parts(parsed)
+        parts = self._title_parts(parsed, note_id=note_id)
         self.last_attempt_ok = True
         return MergeResult(
             parts=parts,
@@ -641,6 +661,24 @@ class SummaryService:
 
     # --- internal -------------------------------------------------------------
 
+    @staticmethod
+    def _job_ids(
+        note_id: int | None = None, older_id: int | None = None
+    ) -> dict[str, int] | None:
+        """The address of the job for the round journal (M-4 of the review G1).
+
+            `repair_job` carries `note_id`/`older_id`, so a quarantine can be
+            tied to the note not only by the time of the failure event. Only
+            the keys the caller gave are written; without an address - None
+            (the record keeps no ids, as before).
+        """
+        ids: dict[str, int] = {}
+        if note_id is not None:
+            ids["note_id"] = note_id
+        if older_id is not None:
+            ids["older_id"] = older_id
+        return ids or None
+
     def _repair_job(
         self,
         operation: str,
@@ -650,6 +688,7 @@ class SummaryService:
         validator: Callable[[str, ValidationContext], object],
         ctx: ValidationContext,
         sources: Sequence[str] = (),
+        ids: Mapping[str, Any] | None = None,
     ) -> RepairOutcome:
         """One operation job on the SHARED repair loop (release 3.10.0, F-40).
 
@@ -682,6 +721,7 @@ class SummaryService:
                 job=operation,
                 max_rounds=spec.max_rounds,
                 carrier=self._carrier_of(operation),
+                ids=ids,
                 sources=tuple(sources),
                 slot=spec.name,
                 model=spec.model,
@@ -886,7 +926,9 @@ class SummaryService:
             titled.append(MergePart(title=kept if number == 0 else "", text=part.text))
         return titled
 
-    def _title_parts(self, parts: list[MergePart]) -> list[MergePart]:
+    def _title_parts(
+        self, parts: list[MergePart], *, note_id: int | None = None
+    ) -> list[MergePart]:
         """The titles of the parts - the `title` operation, one call per part.
 
             Release 3.9.0 (LSBN-S-11; the owner's decision Q1 of 15.11.2026):
@@ -897,14 +939,15 @@ class SummaryService:
             A FAILURE of the title call is a failure of the SPLIT (the unit of
             work is the split): it is recorded at the breaker of the `split`
             operation, and the breaker of the `title` operation is NOT touched
-            (one failure - one count). An EMPTY title (the model answered
-            nothing) - the part keeps an empty title: it is saved with a NULL
-            title and the note goes to the title queue (the notes with
-            `title IS NULL`).
+            (one failure - one count). An EMPTY title is NO LONGER kept:
+            since 3.10.0 (P-16) `title` returns only a VALID title - an empty
+            or invalid answer comes back as a claim and the loop repeats; on a
+            cycle stop the quarantine fails the whole split (nothing is
+            saved). The part never keeps an empty title here.
         """
         titled: list[MergePart] = []
         for part in parts:
-            generated = self.title(part.text)
+            generated = self.title(part.text, note_id=note_id)
             words = generated.text.split()
             title = " ".join(words[:TITLE_MAX_WORDS]) if words else ""
             titled.append(MergePart(title=title, text=part.text))

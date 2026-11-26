@@ -195,6 +195,7 @@ from app.services.operations import (
     pause_sec,
 )
 from app.services.promotion import PromotionService
+from app.services.repair import QUARANTINE_STOPS
 from app.services.slot_breaker import SlotBreaker
 from app.services.slot_budget import slot_config_fingerprint
 from app.services.slot_outcome import SlotOutcome, outcome_of
@@ -202,7 +203,6 @@ from app.services.validators import Violation
 
 if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
-from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
     MergeIncompleteError,
     Summarizer,
@@ -4256,7 +4256,11 @@ class BackgroundWorker:
                 self._set_job_payload(job["id"], payload)
             try:
                 merge_result = self._summarizer.merge(
-                    older["text"], newer["text"], title=older["title"]
+                    older["text"],
+                    newer["text"],
+                    title=older["title"],
+                    note_id=note_id,
+                    older_id=older_id,
                 )
                 # Observability (F-23 p. 7): a slot_call for EVERY call —
                 # the follow-up call (the 2nd round) is visible in the journal as a separate line.
@@ -4433,15 +4437,21 @@ class BackgroundWorker:
             payload["violation_kind"] = violation.kind
             payload["need"] = violation.need
             payload["got"] = violation.got
+        # The text names the ACTUAL kind of the violation (the payload has
+        # carried it since 3.10.0): the old formulation always spoke about the
+        # coverage, even for part_too_long / no_parts / short_part.
+        if violation is not None:
+            detail = f"violation {violation.kind}"
+        elif stop_reason:
+            detail = f"cycle stop {stop_reason}"
+        else:
+            detail = "parts do not fully cover the sources"
         try:
             self._warnings.open(
                 MERGE_DEFERRED_WARNING,
                 "note",
                 older_id,
-                (
-                    f"merge deferred after {rounds} round(s): parts do not fully "
-                    "cover the sources — both notes kept"
-                ),
+                f"merge deferred after {rounds} round(s): {detail} — both notes kept",
                 payload,
             )
         except Exception:  # noqa: BLE001 — a warning does not break the loop
@@ -4607,7 +4617,7 @@ class BackgroundWorker:
         done = 0
         for row in rows:
             try:
-                generated = self._summarizer.title(row["text"])
+                generated = self._summarizer.title(row["text"], note_id=row["id"])
             except SummaryError as exc:
                 # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
                 # the acting `title_failed` first; a QUARANTINE_STOPS stop freezes
@@ -4781,7 +4791,7 @@ class BackgroundWorker:
                 )
             else:
                 try:
-                    summary_result = self._summarizer.summarize(text)
+                    summary_result = self._summarizer.summarize(text, note_id=row["id"])
                 except SummaryError as exc:
                     # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
                     # write the acting `summary_failed` (the event and the breaker)

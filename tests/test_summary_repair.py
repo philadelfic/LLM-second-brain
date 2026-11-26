@@ -414,3 +414,27 @@ def test_validator_crash_is_reported_and_batch_moves_on(
     assert _carrier(settings, first_id) == {}  # off_contract is not a quarantine
     second = _note_row(settings, second_id)
     assert second["summary_status"] == "ok"
+
+def test_repair_job_record_carries_note_id(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-4 (review G1): the `repair_job` record carries the address of the
+    job - summarize passes `note_id`, the journal shows it; a quarantine can
+    be tied to the note not only by the time of `summary_failed`."""
+    settings = _settings(tmp_path, monkeypatch)
+    good = _cyrillic(140, seed="б")
+    provider = _ScriptedProvider({"summarize": [good]})
+    note_id = _seed_note(settings, NOTE_TEXT)
+    worker = _worker(settings, provider)
+
+    rounds = _RoundsCapture()
+    logging.getLogger("app.rounds").addHandler(rounds)
+    try:
+        worker.process_summary_pending()
+    finally:
+        logging.getLogger("app.rounds").removeHandler(rounds)
+
+    jobs = rounds.events("repair_job")
+    assert len(jobs) == 1
+    assert getattr(jobs[0], "note_id", None) == note_id
+    assert not hasattr(jobs[0], "older_id")
