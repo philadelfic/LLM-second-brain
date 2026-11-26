@@ -19,8 +19,14 @@ The check is a live probe of the contour:
      breaker of one operation does not close the others;
   4. `paused_until` stays empty for every operation: the pause of a slot is not
      the pause of the operations;
-  5. the channel is opened back (`scripts/slot_gate.sh on summarize`) and the
-     `ok` of `summarize` is True again.
+  5. the probe DWELLS with the channel closed for DWELL_SEC (>= 10 min by
+     default, the D-35 regime: the retry ladder of the contour at its
+     ceiling, work in the queue);
+  6. the channel is opened back (`scripts/slot_gate.sh on summarize`), a
+     FRESH note is saved, and within RECOVER_GUARD_SEC the note is done and
+     the `ok` of `summarize` is True again — the save signal wakes the grown
+     wait of the loop (D-35, the ruling of 2026-11-27), the attempt goes
+     within one PENDING_RETRY_SEC.
 
 The probe RESTORES the contour in every case (the `finally` block opens the
 channel back) and deletes its note. It must not run in parallel with the
@@ -54,12 +60,18 @@ QUARTET = ("title", "merge", "split")
 # The other operations of the registry — their state must not change either.
 OTHERS = ("classify", "describe", "structure_judge", "judge", "embed", "decision")
 
-# The guards of the probe (seconds). The recovery of a breaker of the contour
-# is slow by design (the backoff 30 -> 40 -> 80 -> 160 s), so the guard of the
-# recovery is wide; the guard of the BREAK is narrower — the breaker opens at
-# the first failed attempt of the operation.
+# The guards of the probe (seconds). The guard of the BREAK is narrow — the
+# breaker (the `ok` flag) opens at the first failed attempt of the operation.
+# D-35 (the ruling of 2026-11-27): the recovery is measured over the GROWN
+# ladder — the probe dwells with the channel closed for DWELL_SEC (>= 10 min,
+# the regime of the live finding: the back-off at its ceiling and the queue
+# holding work), and after `on` a fresh note must be DONE — and the `ok`
+# flags True — within RECOVER_GUARD_SEC: the save signal wakes the grown
+# wait, the attempt goes within one PENDING_RETRY_SEC (the no39-05
+# threshold), the rest is the model's time on the contour.
 BREAK_GUARD_SEC = 300
-RECOVER_GUARD_SEC = 600
+DWELL_SEC = int(os.environ.get("LSB_QA_DWELL_SEC", "600"))
+RECOVER_GUARD_SEC = int(os.environ.get("LSB_QA_RECOVER_GUARD_SEC", "120"))
 POLL_SEC = 5
 
 PROBE_TEXT = (
@@ -252,6 +264,25 @@ def test_criterion_04_the_muting_of_one_operation_keeps_the_others_available(con
         assert queue.get("pending", 0) + queue.get("waiting", 0) > 0, (
             f"the work of the operation summarize is not visible: {queue}"
         )
+
+        # D-35: the EXPLICIT dwell — the channel stays closed for DWELL_SEC,
+        # so the probe measures the regime of the live finding: the loop's
+        # retry ladder at its ceiling with work in the queue. Mid-dwell the
+        # mute state must hold (the outage signal stays honest): ok=false at
+        # summarize, the neighbours alive, no pause anywhere.
+        time.sleep(DWELL_SEC)
+        mid = _health()
+        assert mid is not None, "the contour stopped answering during the dwell"
+        slots_mid = mid.get("slots") or {}
+        assert slots_mid.get("summarize", {}).get("ok") is False, (
+            f"the mute of summarize did not hold through the dwell: "
+            f"{slots_mid.get('summarize')}"
+        )
+        for neighbour in QUARTET:
+            assert slots_mid.get(neighbour, {}).get("ok") is True, (
+                f"the neighbour {neighbour} lost its channel during the dwell: "
+                f"{slots_mid.get(neighbour)}"
+            )
     finally:
         on = _gate("on", "summarize")
         assert on.returncode == 0, f"the gate did not restore the channel: {on.stderr}"
@@ -263,7 +294,10 @@ def test_criterion_04_the_muting_of_one_operation_keeps_the_others_available(con
         # of the probe note itself may legitimately be rejected by the
         # contract of the summary (too long -> the repair is exhausted -> the
         # note is frozen for attention). So a FRESH note is saved: it must get
-        # its summary from the channel that was opened back.
+        # its summary from the channel that was opened back. D-35: the save
+        # signal wakes the grown wait — after the dwell the note is DONE (and
+        # the flags are True) within RECOVER_GUARD_SEC, not the 600+ s of the
+        # bare-sleep era.
         marker = uuid.uuid4().hex[:10]
         status, body = _request("POST", "/notes", token, {
             "text": RECOVERY_TEXT.format(marker=marker),
@@ -281,13 +315,14 @@ def test_criterion_04_the_muting_of_one_operation_keeps_the_others_available(con
                 break
             time.sleep(POLL_SEC)
         assert state and state[2] == "ok", (
-            f"the operation summarize did not answer again: the note "
+            f"the operation summarize did not answer again within "
+            f"{RECOVER_GUARD_SEC} s of the fresh note: the note "
             f"{recovery_note} has no summary: {state}"
         )
 
         snapshot = _wait_for(
             lambda s: (s.get("slots") or {}).get("summarize", {}).get("ok") is True,
-            180,
+            RECOVER_GUARD_SEC,
             "the operation summarize must answer again",
         )
         slots = snapshot.get("slots") or {}

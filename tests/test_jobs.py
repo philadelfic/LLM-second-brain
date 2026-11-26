@@ -112,6 +112,28 @@ def patch_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return delays
 
 
+def patch_wait(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Мгновенный таймаут ожидания события джобной петли (D-35).
+
+    После D-35 grown-ожидание «по требованию» — `wait_for(event, interval)`:
+    тесты без сигнала считают лестничный шаг полностью истёкшим — вызов
+    записывается, `TimeoutError` поднимается сразу. Чужие `wait_for` (внешний
+    сторож самого теста) выполняются по-настоящему.
+    """
+    real_wait_for = asyncio.wait_for
+    timeouts: list[float] = []
+
+    async def spy(awaitable, timeout=None, *args: object, **kwargs: object):  # noqa: ANN001, ANN202
+        if getattr(awaitable, "__qualname__", "") == "Event.wait":
+            timeouts.append(float(timeout) if timeout is not None else -1.0)
+            awaitable.close()  # the coroutine is not awaited - as on a real timeout
+            raise asyncio.TimeoutError()
+        return await real_wait_for(awaitable, timeout, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait_for", spy)
+    return timeouts
+
+
 # --- реестр: регистрация описанием -------------------------------------------
 
 
@@ -192,7 +214,7 @@ async def test_zero_progress_does_not_spin_on_nonempty_queue(monkeypatch, caplog
     Живой случай 12.10.2026 (`decision` недоступен + `DECISION_FALLBACK=false`):
     ≈11 вызовов/с, 2687 событий `decision_fallback` за 4 минуты.
     """
-    delays = patch_sleep(monkeypatch)
+    waits = patch_wait(monkeypatch)
     calls = 0
 
     async def process() -> int:
@@ -211,10 +233,10 @@ async def test_zero_progress_does_not_spin_on_nonempty_queue(monkeypatch, caplog
     state = BackoffState(30)
     with caplog.at_level(logging.INFO, logger="app"):
         await asyncio.wait_for(
-            run_loop(spec, lambda: len(delays) >= 1, state), timeout=1.0
+            run_loop(spec, lambda: len(waits) >= 1, state), timeout=1.0
         )
     assert calls == 2             # обычный прогон + один немедленный (lost wakeup)
-    assert delays == [30.0]       # холостой прогон — пауза, а не повтор без сна
+    assert waits == [30.0]        # холостой прогон — ожидание по back-off, не повтор без сна
     assert state.interval == 60.0  # пауза растёт по back-off: отказ — не прогресс
     assert len(_queue_waiting_records(caplog)) == 1  # одно событие на итерацию
 
@@ -345,8 +367,10 @@ async def test_queue_recheck_before_sleep_does_not_spin(monkeypatch) -> None:
     (lost wakeup закрыт) и уходит в ожидание по back-off. Прогон пуст (0) —
     повторять его без сна нельзя (№39, no39-05: отказ джобы не считается
     прогрессом — иначе слот, отказывающий заданию, крутил бы петлю вхолостую).
+    После D-35 ожидание — прерываемое `wait_for` (сигнал будит), но без
+    сигнала расписание прежнее: полный лестничный шаг, потом рост интервала.
     """
-    delays = patch_sleep(monkeypatch)
+    waits = patch_wait(monkeypatch)
     calls = 0
 
     async def process() -> int:
@@ -362,14 +386,113 @@ async def test_queue_recheck_before_sleep_does_not_spin(monkeypatch) -> None:
     )
     state = BackoffState(3600)
     await asyncio.wait_for(
-        run_loop(spec, lambda: len(delays) >= 2, state), timeout=1.0
+        run_loop(spec, lambda: len(waits) >= 2, state), timeout=1.0
     )
     # По два прогона на итерацию: обычный и один немедленный (lost wakeup),
-    # дальше — пауза вместо повторения (без неё тут были бы десятки прогонов).
+    # дальше — ожидание вместо повторения (без него тут были бы десятки прогонов).
     assert calls == 4
-    # Потолок back-off — 15 мин: рост из стартового интервала упирается в него.
-    assert delays == [3600.0, float(MAX_INTERVAL_SEC)]
+    # Полные лестничные шаги: таймаут ожидания = текущий интервал, рост после
+    # каждого. Потолок back-off — 15 мин: рост из стартового интервала
+    # упирается в него.
+    assert waits == [3600.0, float(MAX_INTERVAL_SEC)]
     assert state.interval == float(MAX_INTERVAL_SEC)
+
+
+@pytest.mark.asyncio
+async def test_signal_in_grown_wait_gives_one_threshold_iteration(monkeypatch) -> None:
+    """D-35 (рулинг 2026-11-27): сигнал джобы будит grown-ожидание.
+
+    Живой случай QA-6 на юните: свежая заметка приходит, когда петля держит
+    выросшую лестницу (640 с после долгого обрыва) с непустой очередью —
+    «голый» сон заставлял заметку ждать всю лестницу; теперь петля
+    просыпается, выжидает остаток порога no39-05 (попытка не раньше
+    `interval_sec` после последней) и берёт партию РОВНО ОДИН раз. Лестницу
+    сигнал не сбрасывает — растёт она только после полного шага.
+
+    `wait_for` настоящий (событие обязано уметь будить), остаток порога —
+    мгновенный (spy): темп доказывается записанной паузой, не часами.
+    """
+    delays = patch_sleep(monkeypatch)
+    event = asyncio.Event()
+    calls = 0
+
+    async def process() -> int:
+        nonlocal calls
+        calls += 1
+        return 0  # канал глушён — работа остаётся pending
+
+    spec = make_spec(
+        process,
+        interval_sec=30,
+        wait_event=event,
+        queue_empty=lambda: False,
+    )
+    state = BackoffState(30)
+    state.interval = 640.0  # лестница после долгого обрыва
+    task = asyncio.create_task(run_loop(spec, lambda: False, state))
+    try:
+        await wait_until(lambda: calls >= 2)  # лестничный прогон + lost wakeup
+        await asyncio.sleep(0.05)
+        assert calls == 2  # петля держит grown-ожидание: сама не проснётся
+        marked = len(delays)  # паузы самого теста в списке тоже — отсечём их
+        event.set()  # сигнал: свежая заметка (notify_summary_pending)
+        await wait_until(lambda: calls >= 3, timeout=1.0)
+        # Порог no39-05: попытка не раньше interval_sec после последней —
+        # будка проглотила раннее пробуждение и выспала остаток порога
+        # (в списке и паузы опроса самого теста — фильтр по величине).
+        threshold_sleeps = [d for d in delays[marked:] if d > 25.0]
+        assert len(threshold_sleeps) == 1 and threshold_sleeps[0] > 25.0
+        await asyncio.sleep(0.05)
+        assert calls == 3  # ровно одна итерация на сигнал, без шторма
+        assert state.interval == 640.0  # лестница сигналом не сброшена
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+@pytest.mark.asyncio
+async def test_signal_stream_capped_at_one_attempt_per_interval() -> None:
+    """Поток сигналов на глушёном канале — не чаще 1 попытки на interval_sec
+    на джобу (порог no39-05, стоп-условие рулинга D-35 §5).
+
+    Часы настоящие (порог живёт в настоящих паузах): интервал 1 с, событие
+    выставляется каждые 50 мс — попытки ложатся в темп порога, а не сигнала.
+    Первая пара прогонов — лестничное начало итерации (обычный + lost
+    wakeup), её темп задаёт no39-05 и он не меняется этим шагом.
+    """
+    event = asyncio.Event()
+    stamps: list[float] = []
+
+    async def process() -> int:
+        stamps.append(time.monotonic())
+        return 0  # канал глушён
+
+    async def storm(rounds: int, period: float) -> None:
+        for _ in range(rounds):
+            event.set()
+            await asyncio.sleep(period)
+
+    spec = make_spec(
+        process,
+        interval_sec=1,
+        wait_event=event,
+        queue_empty=lambda: False,
+    )
+    task = asyncio.create_task(run_loop(spec, lambda: False, BackoffState(1)))
+    hail = asyncio.create_task(storm(rounds=50, period=0.05))
+    try:
+        await wait_until(lambda: len(stamps) >= 4, timeout=8.0)
+        await asyncio.sleep(0.05)
+    finally:
+        hail.cancel()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(hail, task, return_exceptions=True)
+    # Сигнальные попытки (после стартовой пары) — темп порога, не сигнала.
+    gaps = [b - a for a, b in zip(stamps[2:], stamps[3:])]
+    assert gaps and all(g >= 0.8 for g in gaps)
+    assert len(stamps) <= 6  # не шторм: 50 сигналов дают единицы попыток
 
 
 @pytest.mark.asyncio

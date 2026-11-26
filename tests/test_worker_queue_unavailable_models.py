@@ -352,23 +352,29 @@ async def test_embedding_outage_no_idle_storm(settings, monkeypatch) -> None:
     assert stat["pending"] == 3
     assert stat["waiting"] == 0
 
-    # --- the loop: two runs per interval, then sleep with a grown back-off -----
-    # The test does not wait for the real back-off: `asyncio.sleep` is an instant spy
-    # that records the requested pauses (the `patch_sleep` pattern from test_jobs).
-    real_sleep = asyncio.sleep
-    delays: list[float] = []
+    # --- the loop: two runs per interval, then the grown back-off wait --------
+    # The test does not wait for the real back-off: the loop's event wait
+    # (D-35: `wait_for(event, interval)`) gets an instant-timeout spy — no
+    # signal in this test, so every ladder step counts as fully elapsed and
+    # the call is recorded (the `patch_sleep` pattern of test_jobs, moved to
+    # the wait). Foreign `wait_for` calls run for real.
+    real_wait_for = asyncio.wait_for
+    waits: list[float] = []
 
-    async def spy_sleep(delay: float, *args: object, **kwargs: object) -> None:
-        delays.append(delay)
-        await real_sleep(0)
+    async def spy_wait_for(awaitable, timeout=None, *args: object, **kwargs: object):  # noqa: ANN001, ANN202
+        if getattr(awaitable, "__qualname__", "") == "Event.wait":
+            waits.append(float(timeout) if timeout is not None else -1.0)
+            awaitable.close()  # the coroutine is not awaited - as on a real timeout
+            raise asyncio.TimeoutError()
+        return await real_wait_for(awaitable, timeout, *args, **kwargs)
 
-    monkeypatch.setattr(asyncio, "sleep", spy_sleep)
+    monkeypatch.setattr(asyncio, "wait_for", spy_wait_for)
     await jobs.run_loop(
-        spec, lambda: len(delays) >= 2, jobs.BackoffState(spec.interval_sec)
+        spec, lambda: len(waits) >= 2, jobs.BackoffState(spec.interval_sec)
     )
     # Two iterations of two runs each, one embed_texts call per run,
     # plus the "unavailable" phase run above: exactly 5 model calls, not
     # dozens — there are no repeated calls before the interval expires.
     assert embedder.calls == [2, 2, 2, 2, 2]
-    assert delays == [30.0, 60.0]  # the interval grew: the loop sleeps, it does not spin
+    assert waits == [30.0, 60.0]  # the interval grew: the loop waits, it does not spin
     assert worker._embedding_event.is_set() is False  # a refusal does not set the signal
