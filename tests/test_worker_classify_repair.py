@@ -22,19 +22,24 @@ contour (that one lives in test_operation_breaker_contour.py).
 
 from __future__ import annotations
 
+import json
 import logging
 
 import httpx
 import pytest
-from fakes import FailingEmbedder
+from fakes import FailingEmbedder, FixedSummarizer
 
 from app.config import get_settings
 from app.services.classifier import ClassificationService
+from app.services.validators import Violation
 from app.services.worker import (
     NODES_JOB,
     NODES_RECLASS_KIND,
+    SUMMARIZE_JOB,
+    TITLE_JOB,
     BackgroundWorker,
     _NODES_CLASSIFY_SELECT,
+    _note_text_fingerprint,
 )
 from app.storage.db import init_db, session, transaction
 
@@ -100,7 +105,7 @@ def _worker(settings, service: ClassificationService) -> BackgroundWorker:
 def _seed_note(
     settings,
     *,
-    title: str,
+    title: str | None,
     summary: str = "",
     summary_status: str = "pending",
     updated_at: str | None = None,
@@ -133,6 +138,30 @@ def _carrier_row(settings, note_id: int) -> dict:
             (note_id,),
         ).fetchone()
     return dict(row) if row is not None else {}
+
+
+def _op_carrier_row(settings, operation: str, note_id: int) -> dict:
+    with session(settings) as conn:
+        row = conn.execute(
+            "SELECT slot, kind, status, attempts, attention_at, payload "
+            "FROM worker_jobs WHERE slot = ? AND kind = ? AND note_id = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (operation, operation, note_id),
+        ).fetchone()
+    return dict(row) if row is not None else {}
+
+
+def _edit_text(settings, note_id: int, text: str) -> None:
+    with session(settings) as conn, transaction(conn):
+        conn.execute("UPDATE notes SET text = ? WHERE id = ?", (text, note_id))
+
+
+def _events(caplog: pytest.LogCaptureFixture, name: str) -> list:
+    return [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == name
+    ]
 
 
 def _reclass_job(settings, note_id: int) -> dict:
@@ -301,3 +330,157 @@ def test_reclass_quarantine_freezes_task_attention_immediately(
     assert _reclass_job(settings, note_id).get("attention_at") is not None
     assert _reclass_job(settings, other_id).get("status") == "done"
     service.close()
+
+
+# --- the edit protocol of the carriers (fix-3, V-4): a text edit releases ---
+
+
+def test_sweep_text_edit_releases_classify_carrier(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A text edit of a frozen note releases the classify carrier (`reason =
+    edit`), the row closes and the next sweep classifies the note again."""
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(
+        settings, title="заметка под карантином", summary="готовая выжимка",
+        summary_status="ok",
+    )
+    service, recorder = make_service(
+        settings,
+        [
+            httpx.Response(200, json=ok_body("просто текст")),
+            httpx.Response(200, json=ok_body("просто текст")),
+            httpx.Response(200, json=ok_body(VALID_NULL)),
+        ],
+    )
+    worker = _worker(settings, service)
+    caplog.set_level(logging.INFO, logger="app")
+
+    assert worker._sweep_classifier(5) == 0  # no_progress -> quarantine
+    assert recorder.calls == 2
+    carrier = _op_carrier_row(settings, "classify", note_id)
+    assert carrier["status"] == "pending" and carrier["attention_at"] is not None
+    # The edit baseline is the NOTE text, not the model input (title+summary).
+    assert json.loads(carrier["payload"])["note_text_fp"] == _note_text_fingerprint(
+        NOTE
+    )
+
+    _edit_text(settings, note_id, "исправленный текст заметки")
+    assert worker._sweep_classifier(5) == 1  # released and re-classified at once
+    assert recorder.calls == 3
+    carrier = _op_carrier_row(settings, "classify", note_id)
+    assert carrier["status"] == "done" and carrier["attention_at"] is None
+    released = _events(caplog, "job_attention_released")
+    assert any(
+        getattr(record, "reason", None) == "edit"
+        and getattr(record, "note_id", None) == note_id
+        for record in released
+    )
+    assert _note_row(settings, note_id)["classified_at"] is not None
+    service.close()
+
+
+def test_sweep_unchanged_text_keeps_classify_carrier(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No text edit -> no release call and no model call; the carrier stays."""
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(
+        settings, title="неизменная заметка", summary="готовая выжимка",
+        summary_status="ok",
+    )
+    service, recorder = make_service(
+        settings, [httpx.Response(200, json=ok_body("просто текст"))]
+    )
+    worker = _worker(settings, service)
+    caplog.set_level(logging.INFO, logger="app")
+
+    assert worker._sweep_classifier(5) == 0
+    calls = recorder.calls
+    assert worker._sweep_classifier(5) == 0
+    assert recorder.calls == calls  # the frozen note is not the sweep's work
+    carrier = _op_carrier_row(settings, "classify", note_id)
+    assert carrier["status"] == "pending" and carrier["attention_at"] is not None
+    assert not _events(caplog, "job_attention_released")
+    service.close()
+
+
+def test_title_text_edit_releases_carrier(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A text edit of a title-freezing note releases the title carrier and the
+    title is generated in the same run (`reason = edit`)."""
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(settings, title=None)
+    summarizer = FixedSummarizer("Заголовок три слова")
+    worker = BackgroundWorker(settings, FailingEmbedder(), summarizer=summarizer)
+    worker._ensure_job_table()
+    worker._quarantine_note(TITLE_JOB, note_id, "format", Violation(kind="format"))
+    caplog.set_level(logging.INFO, logger="app")
+
+    _edit_text(settings, note_id, "исправленный текст без заголовка")
+    assert worker.process_title_pending() == 1
+    carrier = _op_carrier_row(settings, TITLE_JOB, note_id)
+    assert carrier["status"] == "done" and carrier["attention_at"] is None
+    released = _events(caplog, "job_attention_released")
+    assert any(
+        getattr(record, "reason", None) == "edit"
+        and getattr(record, "note_id", None) == note_id
+        for record in released
+    )
+    with session(settings) as conn:
+        title = conn.execute(
+            "SELECT title FROM notes WHERE id = ?", (note_id,)
+        ).fetchone()["title"]
+    assert title is not None
+
+
+def test_title_unchanged_text_keeps_carrier(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No text edit -> the title carrier stays, no title and no model call."""
+    settings = _settings(tmp_path, monkeypatch)
+    note_id = _seed_note(settings, title=None)
+    summarizer = FixedSummarizer("Заголовок три слова")
+    worker = BackgroundWorker(settings, FailingEmbedder(), summarizer=summarizer)
+    worker._ensure_job_table()
+    worker._quarantine_note(TITLE_JOB, note_id, "format", Violation(kind="format"))
+    caplog.set_level(logging.INFO, logger="app")
+
+    assert worker.process_title_pending() == 0
+    assert summarizer.calls == []
+    carrier = _op_carrier_row(settings, TITLE_JOB, note_id)
+    assert carrier["status"] == "pending" and carrier["attention_at"] is not None
+    assert not _events(caplog, "job_attention_released")
+
+
+def test_summarize_text_edit_release_regression(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The summarize edit protocol still works: an edit releases the carrier,
+    no edit keeps it (the pre-fix behavior must not regress)."""
+    settings = _settings(tmp_path, monkeypatch)
+    edited_id = _seed_note(settings, title="редактируемая заметка")
+    frozen_id = _seed_note(settings, title="замороженная заметка")
+    summarizer = FixedSummarizer("фикс-суммари.")
+    worker = BackgroundWorker(settings, FailingEmbedder(), summarizer=summarizer)
+    worker._ensure_job_table()
+    worker._quarantine_note(SUMMARIZE_JOB, edited_id, "empty", Violation(kind="empty"))
+    worker._quarantine_note(SUMMARIZE_JOB, frozen_id, "empty", Violation(kind="empty"))
+    caplog.set_level(logging.INFO, logger="app")
+
+    _edit_text(settings, edited_id, "исправленный текст редактируемой заметки")
+    assert worker.process_summary_pending() == 1  # only the edited note
+    released = _events(caplog, "job_attention_released")
+    assert any(
+        getattr(record, "reason", None) == "edit"
+        and getattr(record, "note_id", None) == edited_id
+        for record in released
+    )
+    assert not any(
+        getattr(record, "note_id", None) == frozen_id for record in released
+    )
+    edited = _op_carrier_row(settings, SUMMARIZE_JOB, edited_id)
+    assert edited["status"] == "done" and edited["attention_at"] is None
+    frozen = _op_carrier_row(settings, SUMMARIZE_JOB, frozen_id)
+    assert frozen["status"] == "pending" and frozen["attention_at"] is not None
