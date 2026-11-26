@@ -605,3 +605,128 @@ def test_followups_for_the_openai_provider() -> None:
         "content": EMPTY_ANSWER_STUB,
     }
     assert payloads[0]["max_tokens"] == payloads[1]["max_tokens"]
+
+
+# --- release 3.10.0: the honest carrier and the transport counter ------------
+
+
+def test_transport_failure_has_no_carrier_and_its_own_counter() -> None:
+    """A transport failure (auth/unreachable/5xx): no carrier, `transport`.
+
+    The exception leaves the cycle (the calling side repeats the job with a
+    back-off) - the carrier was NOT applied, so the record must not name it
+    (the carrier honesty fix). The termination the client could not classify
+    is a transport failure: its own counter, not `runaway`.
+    """
+    error = LLMError("слот недоступен", status=503, transient=True)
+    call = ScriptedCall(error)
+    journal, records = make_journal()
+    with pytest.raises(LLMError):
+        repair(
+            call,
+            "sys",
+            "user",
+            stub_validator([VALID]),
+            ctx(),
+            operation="summarize",
+            job="j-transport",
+            journal=journal,
+            carrier="attention",
+        )
+    result_record = events(records, "repair_result")[0]
+    assert result_record["carrier"] is None
+    assert result_record["stop_reason"] is None
+    counters = repair_stats.snapshot()["counters"]
+    assert counters["transport"] == 1
+    assert counters["runaway"] == 0
+    assert counters["repair_quarantine"] == 0
+
+
+def test_off_contract_has_no_carrier() -> None:
+    """A validator crash (`off_contract`): no carrier, its own counter."""
+
+    def validator(answer: str, context: ValidationContext) -> Verdict:
+        raise RuntimeError("boom-marker-xyz")
+
+    call = ScriptedCall(result("a" * 213))
+    journal, records = make_journal()
+    with pytest.raises(RepairError):
+        repair(
+            call,
+            "sys",
+            "user",
+            validator,
+            ctx(),
+            operation="summarize",
+            job="j-off-contract",
+            journal=journal,
+            carrier="attention",
+        )
+    result_record = events(records, "repair_result")[0]
+    assert result_record["carrier"] is None
+    assert result_record["stop_reason"] == "off_contract"
+    counters = repair_stats.snapshot()["counters"]
+    assert counters["off_contract"] == 1
+    assert counters["transport"] == 0
+    assert counters["runaway"] == 0
+
+
+def test_the_quarantine_carrier_is_written_as_before() -> None:
+    """A real quarantine (the carrier of the calling side) keeps its carrier."""
+    call = ScriptedCall(result("a" * 213))
+    journal, records = make_journal()
+    repair(
+        call,
+        "sys",
+        "user",
+        stub_validator([INVALID_LONG]),
+        ctx(),
+        operation="summarize",
+        job="j-quarantine",
+        max_rounds=1,
+        journal=journal,
+        carrier="attention",
+    )
+    result_record = events(records, "repair_result")[0]
+    assert result_record["stop_reason"] == "rounds_exhausted"
+    assert result_record["carrier"] == "attention"
+    counters = repair_stats.snapshot()["counters"]
+    assert counters["repair_quarantine"] == 1
+
+
+def test_the_claims_of_the_earlier_rounds_stay_in_the_journal_only() -> None:
+    """Rounds 3+: the claims of rounds 1 and 2 are in the journal, not the thread.
+
+    The thread of every round is FOUR messages (FR-40.1, BR-16: the answers of
+    the earlier rounds are only in the journal) - so the model of round 3 sees
+    the claim of round 2, and the claim of round 1 stays in the journal. The
+    test pins that state of the code (the night handoff of 3.10.0).
+    """
+    from app.services.llm_client import _chat_messages
+
+    call = ScriptedCall(
+        result("a" * 213), result("a" * 180), result("a" * 150)
+    )
+    journal, records = make_journal()
+    outcome = repair(
+        call,
+        "sys",
+        "user",
+        stub_validator([INVALID_LONG, INVALID_SHORTER, INVALID_SHORTER]),
+        ctx(),
+        operation="summarize",
+        job="j-history",
+        max_rounds=3,
+        journal=journal,
+        carrier="note",
+    )
+    assert outcome.stop_reason == "rounds_exhausted"
+    assert outcome.rounds == 3
+    rounds = events(records, "repair_round")
+    assert len(rounds) == 3
+    claims = [record["claim"] for record in rounds]
+    assert claims[0] and claims[1], "the claims of rounds 1 and 2 are in the journal"
+    # The thread of round 3: four messages - the answer and the claim of round
+    # 2 only (FR-40.1).
+    assert len(call.pairs[2]) == 1
+    assert len(_chat_messages("sys", "user", call.pairs[2])) == 4
