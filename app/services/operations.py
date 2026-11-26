@@ -605,7 +605,7 @@ def operations_health(
 # journal stays the observability of the cycle (spec 6.10).
 
 #: The repair fields of the block of an operation (spec 6.9, design 4.7). The
-#: set is fixed: the fields of the block do not change (Р-1) - the counters of
+#: set is fixed: the fields of the block do not change (P-R1) - the counters of
 #: the block are the slice of the slot of the operation, not the global ones.
 REPAIR_FIELDS: tuple[str, ...] = (
     "counters",
@@ -674,7 +674,7 @@ def _last_repair_reason(last: dict[str, object] | None) -> str | None:
 def _repair_slices() -> dict[str, dict[str, object]]:
     """The repair part of EVERY operation: the slice of the journal by its slot.
 
-    Release 3.10.0 (Р-1): the block of an operation shows the counters of the
+    Release 3.10.0 (P-R1): the block of an operation shows the counters of the
     jobs of ITS slot (the slot of the journal) - never the global snapshot.
     The global snapshot is the sum of the slices, so the blocks add up to it.
 
@@ -695,7 +695,7 @@ def _repair_slices() -> dict[str, dict[str, object]]:
         counters = state.get("counters") or {}
         slices[operation] = {
             # The seven outcomes of the CODE - a slice without a job shows the
-            # zeros: the field set of the block does not change (Р-1).
+            # zeros: the field set of the block does not change (P-R1).
             "counters": {
                 name: int(counters.get(name, 0))
                 for name in repair_stats.COUNTER_NAMES
@@ -775,7 +775,7 @@ def _summary_defects(defects: dict[str, int]) -> dict[str, int]:
     so the key is NOT emitted: a zero of a counter nobody writes is a lie. The
     kinds of the violations are the counters of the process
     (`repair_stats.note_defect`) - the slice of the summary's own slot
-    (Р-1): the violations of another operation are not shown here.
+    (P-R1): the violations of another operation are not shown here.
     """
     return dict(defects)
 

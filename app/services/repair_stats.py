@@ -30,7 +30,7 @@ the health reads the fields of the last job from this state, NOT from the
 journal of the rounds - the channel `app.rounds` inherits LOG_LEVEL, so above
 INFO its records do not reach the reader and the fields freeze.
 
-The counters are counted PER SLOT (release 3.10.0, Р-1): the slot of the
+The counters are counted PER SLOT (release 3.10.0, P-R1): the slot of the
 journal is the key of the slice, and the global snapshot is the SUM of the
 slices. The block of an operation in `/health.operations` is the slice of its
 slot - a block never shows the counters of a neighbour (D-32: "only its own
@@ -46,14 +46,14 @@ from typing import Any
 
 _LOCK = threading.Lock()
 #: The state of ONE SLOT (the slot of the journal) - a slice of the journal of
-#: the repair cycle (release 3.10.0, Р-1). The global snapshot is the SUM of
+#: the repair cycle (release 3.10.0, P-R1). The global snapshot is the SUM of
 #: the slices: the per-operation blocks of `/health.operations` add up to it.
 _SLOTS: dict[str, "_SlotState"] = {}
 #: The last finished job of ANY slot - the writer-side state (M-2, P-23).
 _LAST_JOB: dict[str, Any] = {}
 #: The violation of the job that is about to end - the writer hands it over
 #: before the counters are closed (M-2, P-23). One entry per slot: the
-#: violation belongs to the job of THAT slot (Р-1).
+#: violation belongs to the job of THAT slot (P-R1).
 _PENDING_DETAIL: dict[str, dict[str, Any]] = {}
 
 #: The bucket of the jobs without a slot (a caller that does not name one):
@@ -118,7 +118,7 @@ def note_round(rounds: int, *, slot: str | None = None) -> None:
 def note_defect(kind: str, *, slot: str | None = None) -> None:
     """Count one violation kind of a round (FR-42.5/T-45).
 
-    `slot` - the slot of the journal the violation belongs to (Р-1): the
+    `slot` - the slot of the journal the violation belongs to (P-R1): the
     defects of an operation are the defects of ITS journal.
     """
     with _LOCK:
@@ -144,7 +144,7 @@ def note_detail(
     The job is named with it (`rounds`/`outcome`/`stop_reason`): the detail is
     taken only by the job it belongs to - a job without a violation never
     inherits the violation of another one. The SLOT is named with it too
-    (Р-1): the violation belongs to the job of that slot.
+    (P-R1): the violation belongs to the job of that slot.
     """
     with _LOCK:
         _PENDING_DETAIL[_key(slot)] = {
@@ -197,7 +197,7 @@ def finish_job(
     inherits LOG_LEVEL: above INFO its records do not reach the reader and the
     fields of the health freeze).
 
-    `slot` - the slot of the journal the job belongs to (Р-1): the counters of
+    `slot` - the slot of the journal the job belongs to (P-R1): the counters of
     the job are counted in the slice of THAT slot, and the global snapshot is
     the sum of the slices.
     """
@@ -284,7 +284,7 @@ def _slice(state: _SlotState | None) -> dict[str, Any]:
 def snapshot() -> dict[str, Any]:
     """The counters for `/health.operations` (design 4.7) - a plain dict.
 
-    The global view is the SUM of the slices of the slots (Р-1): the blocks of
+    The global view is the SUM of the slices of the slots (P-R1): the blocks of
     the operations of `/health.operations` add up to it.
     """
     with _LOCK:
@@ -317,7 +317,7 @@ def snapshot() -> dict[str, Any]:
 
 
 def snapshot_by_slot() -> dict[str, dict[str, Any]]:
-    """The slices of the slots: `{slot: the counters of that slot}` (Р-1).
+    """The slices of the slots: `{slot: the counters of that slot}` (P-R1).
 
     A slot is the slot of the journal (the operation the job belongs to): the
     block of an operation in `/health.operations` is the slice of its slot.

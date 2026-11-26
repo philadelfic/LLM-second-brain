@@ -585,7 +585,7 @@ def repair(
             rounds,
             stop_reason=stop_reason,
             watchdog=watchdog,
-            # The slice of the counters is the slot of the journal (Р-1): the
+            # The slice of the counters is the slot of the journal (P-R1): the
             # block of the operation in `/health.operations` is the slice of
             # its slot, and the slices add up to the global snapshot.
             slot=slot,
