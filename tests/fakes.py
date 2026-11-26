@@ -203,12 +203,12 @@ class FixedSummarizer:
         self.split_mode: str = "ok"
         self.split_calls: list[str] = []
 
-    def summarize(self, text: str) -> SummaryResult:
+    def summarize(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         self.calls.append(text)
         self.last_attempt_ok = True
         return SummaryResult(text=self.summary, meta=fake_meta("summary", "summary"))
 
-    def title(self, text: str) -> SummaryResult:
+    def title(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         """Title generation (Phase 11, decision №9): the same fixed text;
         the worker does the cutting to 5 words."""
         self.calls.append(text)
@@ -216,7 +216,13 @@ class FixedSummarizer:
         return SummaryResult(text=self.summary, meta=fake_meta("summary", "title"))
 
     def merge(
-        self, text_a: str, text_b: str, *, title: str | None = None
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
     ) -> MergeResult:
         """Merging duplicates (Stage 2.2; the F-23 contract): a fixed response —
         one self-contained part, the pair journal. `title` — the title of the earlier
@@ -231,7 +237,9 @@ class FixedSummarizer:
             rounds=self.merge_rounds,
         )
 
-    def split(self, text: str) -> MergeResult:
+    def split(
+        self, text: str, *, note_id: int | None = None, older_id: int | None = None
+    ) -> MergeResult:
         """Splitting of a long note (LSBN-F-22 M2): fixed parts,
         the source journal. `split_parts`/`split_mode` are set by the test."""
         self.split_calls.append(text)
@@ -271,24 +279,34 @@ class FailingSummarizer:
         self.calls: list[str] = []
         self.last_attempt_ok: bool | None = None  # for /health.summarizer_ok
 
-    def summarize(self, text: str) -> str:
+    def summarize(self, text: str, *, note_id: int | None = None) -> str:
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError(self.message)
 
-    def title(self, text: str) -> str:
+    def title(self, text: str, *, note_id: int | None = None) -> str:
         """Title generation always refuses (like summarize)."""
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError(self.message)
 
-    def merge(self, text_a: str, text_b: str, *, title: str | None = None) -> str:
+    def merge(
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
+    ) -> str:
         """Merging duplicates always refuses (like summarize)."""
         self.merge_calls.append((text_a, text_b))
         self.last_attempt_ok = False
         raise SummaryError(self.message)
 
-    def split(self, text: str) -> str:
+    def split(
+        self, text: str, *, note_id: int | None = None, older_id: int | None = None
+    ) -> str:
         """Migration splitting always refuses (like summarize)."""
         self.split_calls.append(text)
         self.last_attempt_ok = False
@@ -349,7 +367,13 @@ class MergeFailingSummarizer(FixedSummarizer):
         self.incomplete: bool = False
 
     def merge(
-        self, text_a: str, text_b: str, *, title: str | None = None
+        self,
+        text_a: str,
+        text_b: str,
+        *,
+        title: str | None = None,
+        note_id: int | None = None,
+        older_id: int | None = None,
     ) -> MergeResult:
         self.merge_calls.append((text_a, text_b))
         if self.fail:
@@ -552,3 +576,48 @@ def clear_seeded_skills(settings) -> None:
                 (int(seeded["id"]),),
             )
         conn.execute("INSERT INTO skills_fts(skills_fts) VALUES('rebuild')")
+
+
+def _expected_fields(name: str) -> set[str]:
+    """The fields of the entry of the operation (spec 6.9, design 4.7).
+
+    The shared helper of the tests (nit 1, P-23): the composition used to be
+    copied word for word in test_api.py, test_api_health_slots.py,
+    test_operations.py and test_health_repair.py - a new field meant four
+    edits. The repair part belongs to the eight generative operations; `embed`
+    has no repair cycle (design 4.7); the defects belong to the summary alone.
+    LSBN-D-33 (release 3.10.0): `decision` is a channel of its own - its own
+    env, its own gate, no repair cycle.
+    The import is lazy: `fakes` stays importable by the lightest unit test.
+    """
+    from app.services.operations import GENERATIVE_OPERATIONS
+
+    if name == "decision":
+        return {"model", "provider", "source", "paused"}
+    fields = {
+        "model",
+        "provider",
+        "source",
+        "answer_budget",
+        "reasoning_budget",
+        "sent_budget",
+        "answer_source",
+        "reasoning_source",
+        "budget_mode",
+        "budget_mode_reason",
+        "context_tokens",
+        "context_source",
+    }
+    if name in GENERATIVE_OPERATIONS:
+        fields |= {
+            "max_rounds",
+            "watchdog_sec",
+            "rounds_last",
+            "rounds_avg",
+            "last_repair_reason",
+            "last_repair_detail",
+            "counters",
+        }
+    if name == "summarize":
+        fields |= {"defects"}
+    return fields

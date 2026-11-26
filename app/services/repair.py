@@ -22,6 +22,13 @@ The `repair_job`/`repair_round` records are written through
 `finally` block, so one `repair_job` always has one `repair_result` - even
 when the cycle leaves by an exception (D-9).
 
+The `repair_result` names the carrier of the calling side (`attention` or
+`deferred`) - but ONLY when the carrier was really applied: a transport
+failure (auth/unreachable/HTTP 5xx - the exception leaves the cycle, the job
+is repeated with a back-off) and a validator crash (`off_contract`) leave the
+field empty. The journal must not report a carrier that was not applied
+(release 3.10.0, the carrier honesty fix).
+
 A validator that raises is an off-contract wiring bug (NFR-11): the rounds do
 NOT continue, the round trace goes to the journal and the caller gets
 `RepairError` with `stop_reason = off_contract`.
@@ -389,6 +396,13 @@ def repair(
     meta: ChatMeta | None = None
     rounds = 0
     last_violation: Violation | None = None
+    # The carrier of the calling side - it is written in the record ONLY when
+    # the carrier was really applied (release 3.10.0, the carrier honesty
+    # fix). A transport failure (the exception leaves the cycle, the job is
+    # repeated with a back-off) and a validator crash (`off_contract`) are not
+    # carrier quarantines: the record must not name a carrier that was not
+    # applied.
+    carrier_applied = True
 
     try:
         while rounds < max_rounds:
@@ -439,6 +453,11 @@ def repair(
                     )
                     break
                 else:
+                    # A transport failure (auth/unreachable/HTTP 5xx): the
+                    # client classified nothing, the exception leaves the
+                    # cycle and the job is repeated with a back-off - the
+                    # carrier is NOT applied.
+                    carrier_applied = False
                     raise
             else:
                 meta = result.meta
@@ -463,6 +482,9 @@ def repair(
                     verdict = validator(content, ctx)
                 except Exception as exc:  # noqa: BLE001 - off_contract (NFR-11)
                     stop_reason = OFF_CONTRACT
+                    # A wiring bug is not a carrier quarantine: the calling
+                    # side does not freeze the carrier for it.
+                    carrier_applied = False
                     # NFR-11: the journal keeps the TYPE, the MESSAGE and the
                     # TRACEBACK of the failure - the operator sees the cause, not
                     # only the fact (the chain would otherwise live only in the
@@ -556,7 +578,7 @@ def repair(
             violation=last_violation,
             watchdog=watchdog,
             saved=saved,
-            carrier=carrier,
+            carrier=carrier if carrier_applied else None,
         )
         stats.finish_job(
             outcome,

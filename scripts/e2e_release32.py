@@ -1692,6 +1692,10 @@ async def _outage_for_slot(c: Client, rest: httpx2.AsyncClient, slot: str) -> No
     # The name of the OPERATION — it is the key of `/health.slots`, the marker
     # in the journal and the target of the contour hooks from here on.
     slot = names["health"]
+    # The name of the OPERATION for the REGISTRY of the probe notes: the keys
+    # are named by the operation (`note_outage_summarize`, `note_outage_embed`,
+    # `note_outage_judge`) — the group names are gone (release 3.10.0).
+    op = names["health"]
     # The target of the contour hooks: the operation name.
     target = names["target"]
     embed_name = slot_names("embedding", before)["health"]
@@ -1786,7 +1790,7 @@ async def _outage_for_slot(c: Client, rest: httpx2.AsyncClient, slot: str) -> No
             # The helper writes the pair with its own texts differing by the tail (not a
             # verbatim duplicate — the product does not reject them) and waits for the FIRST
             # note's vector itself: the candidate is searched over the vector; nobody finds a pair without it.
-            title_one = RUN[f"note_outage_{slot}"]
+            title_one = RUN[f"note_outage_{op}"]
             pair_ids, vector_ready = await save_near_duplicate_pair(
                 c, title_one, f"{title_one} pair")
             probe_ids = [item for item in pair_ids if item is not None]
@@ -1805,7 +1809,7 @@ async def _outage_for_slot(c: Client, rest: httpx2.AsyncClient, slot: str) -> No
             # by its own text, leaves the queue, and the age check reads a false red.
             probe_body = probe_text(RUN["tag"], f"{slot} outage")
             probe, probe_detail = await save_probe_note_result(
-                c, RUN[f"note_outage_{slot}"], text=probe_body, after_hook=True,
+                c, RUN[f"note_outage_{op}"], text=probe_body, after_hook=True,
                 rest=rest)
             probe_ids = [probe] if probe is not None else []
         if probe is None:
@@ -4156,8 +4160,14 @@ def configure_probe_data(run_id: str, attempt: int) -> str:
         "attempt": attempt,
         "notes": [],
         "note_observability": f"{tag} observability probe",
-        "note_outage_embedding": f"{tag} outage probe embedding",
-        "note_outage_summary": f"{tag} outage probe summary",
+        # The keys of the probe notes of the outage branches are named by the
+        # OPERATION (`note_outage_<operation>`) — the group names are gone
+        # (release 3.10.0). The old group keys (`note_outage_embedding`,
+        # `note_outage_summary`) were never registered: the branch looked up
+        # `note_outage_summarize` and the runner died with a KeyError on
+        # scenario 2 (the live acceptance of S-20, 26.11.2026).
+        "note_outage_embed": f"{tag} outage probe embedding",
+        "note_outage_summarize": f"{tag} outage probe summary",
         "note_outage_judge": f"{tag} outage probe judge",
         "note_auth": f"{tag} auth branch probe",
         "note_attention_pair": f"{tag} attention pair note one",

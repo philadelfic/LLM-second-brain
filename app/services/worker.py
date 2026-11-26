@@ -195,6 +195,7 @@ from app.services.operations import (
     pause_sec,
 )
 from app.services.promotion import PromotionService
+from app.services.repair import QUARANTINE_STOPS
 from app.services.slot_breaker import SlotBreaker
 from app.services.slot_budget import slot_config_fingerprint
 from app.services.slot_outcome import SlotOutcome, outcome_of
@@ -202,7 +203,6 @@ from app.services.validators import Violation
 
 if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
-from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
     MergeIncompleteError,
     Summarizer,
@@ -243,6 +243,16 @@ NODES_JOB = "nodes"
 TITLE_JOB = "title"
 SUMMARIZE_JOB = "summarize"
 MERGE_JOB = "merge"
+
+# The quartet behind ONE summarizer service (LSBN-D-32, 3.10.0 fix-2): the four
+# operations share the service object (`_operation_service` — the residual of
+# the old `summary` group), so the service's `last_attempt_ok` belongs to
+# whomever called last. The `ok` of these operations in `/health.slots` reads
+# the operation's OWN state (`_operation_ok`), never the neighbors'. `split` is
+# in the quartet too: its nested title calls live in the same service.
+SHARED_SERVICE_OPERATIONS: frozenset[str] = frozenset(
+    {SUMMARIZE_JOB, TITLE_JOB, MERGE_JOB, "split"}
+)
 
 # The values of the OLD slot groups (release 3.9.0, LSBN-S-14): they are the
 # values of the live base (`worker_jobs.slot` still carries them) — the reader
@@ -1182,6 +1192,13 @@ class BackgroundWorker:
         # `probe` at all (`_reset_attention_for_slot(..., "probe")` was removed from
         # `_slot_gate`, no39-04).
         self._attention_resets: dict[str, int] = {}
+        # LSBN-D-32 (3.10.0 fix-2): the last attempt's outcome per OPERATION —
+        # the traces of the operation itself (`_log_slot_call`/`_log_slot_failure`
+        # see every call under the operation's own slot key). The shared
+        # summarizer quartet reads THIS in `/health.slots`: the service's
+        # `last_attempt_ok` is the neighbor's outcome (the mute of `summarize`
+        # painted `title`/`merge`/`split` with a false `ok=false`).
+        self._operation_last_ok: dict[str, bool] = {}
         # Job queues per slots (Phase 11, decision #10): the table is created
         # by the worker lazily at the first queue access (the schema is the
         # worker's zone, not db.py). Not created in __init__: the worker is assembled in
@@ -1241,7 +1258,7 @@ class BackgroundWorker:
                 service).
 
         """
-        if operation in (SUMMARIZE_JOB, TITLE_JOB, MERGE_JOB, "split"):
+        if operation in SHARED_SERVICE_OPERATIONS:
             return self._summarizer
         if operation == SLOT_JUDGE:
             return self._judge
@@ -1605,13 +1622,18 @@ class BackgroundWorker:
                     LSBN-S-21 (3.10.0): the deprecated aggregates of the old
                     slot groups are gone with the groups themselves.
 
+                    LSBN-D-32 (3.10.0 fix-2): `ok` of an operation is computed by
+                    ITS OWN state (`_operation_ok`) — the shared summarizer
+                    quartet no longer reads the service's shared
+                    `last_attempt_ok` (the neighbor's outcome).
+
         """
         attention = self._attention_by_operation()
         health: dict[str, dict] = {}
         for name, breaker in self._breakers.items():
             snapshot = dict(breaker.snapshot())
             service = self._operation_service(name)
-            snapshot["ok"] = getattr(service, "last_attempt_ok", None)
+            snapshot["ok"] = self._operation_ok(name, service)
             snapshot["attention"] = attention.get(name, 0)
             meta = getattr(service, "last_meta", None)
             snapshot["last_finish_reason"] = meta.finish_reason if meta else None
@@ -1631,6 +1653,41 @@ class BackgroundWorker:
         if "split" in health:
             health["split"]["nested_calls"] = ["title"]
         return health
+
+    def _operation_ok(self, operation: str, service: object | None) -> bool | None:
+        """`ok` of ONE operation in `/health.slots`: its own state, no neighbors.
+
+                    The residual of the group logic (LSBN-D-32, 3.10.0 fix-2): the four
+                    summarizer operations share one service object, so the service's
+                    `last_attempt_ok` is the outcome of WHOMEVER called last — muting
+                    only `summarize` (the acceptance S-20, criterion 4) painted
+                    `title`/`merge`/`split` with a false `ok=false` while their own
+                    slots were alive (`paused_until` empty, the work going).
+
+                    The shared quartet (`SHARED_SERVICE_OPERATIONS`) reads its OWN
+                    traces: the operation's own last attempt — the worker journals
+                    every call under the operation's own slot key
+                    (`_log_slot_call`/`_log_slot_failure` → `_operation_last_ok`);
+                    before the first attempt — the operation's own breaker/pause: a
+                    clean breaker of a built service is an available channel (`True`),
+                    no service — the old `None`. The form of `/health.slots` is
+                    untouched: the same fields, only the value's logic.
+
+                    A dedicated service (judge/classify/describe/embed/decision/...)
+                    carries `last_attempt_ok` of its own — it is the operation's own
+                    state, unchanged (the startup check fills it before the first
+                    call, NFR-4).
+
+        """
+        if operation not in SHARED_SERVICE_OPERATIONS:
+            return getattr(service, "last_attempt_ok", None)
+        tracked = self._operation_last_ok.get(operation)
+        if tracked is not None:
+            return tracked
+        if service is None:
+            return None
+        breaker = self._breakers.get(operation)
+        return breaker is None or not breaker.is_paused()
 
     def slot_migration_pending(self) -> int:
         """The `worker_jobs` rows that the slot migration would still move.
@@ -1994,6 +2051,9 @@ class BackgroundWorker:
             fields.update(_call_meta_fields(meta))
         fields.update(extra)
         logging.getLogger("app").warning(message, extra=fields)
+        # LSBN-D-32: the outcome belongs to THIS operation — its own trace for
+        # `/health.slots` (`_operation_ok`), not the shared service attribute.
+        self._operation_last_ok[slot] = False
         self._note_slot_outcome(job, slot, outcome)
 
     def _log_slot_event(
@@ -2030,6 +2090,10 @@ class BackgroundWorker:
                     `chat_result`) the event is not written — a live service always
                     provides them (#49 FR-3.1).
         """
+        # LSBN-D-32: a successful call of THIS operation — its own trace for
+        # `/health.slots` (`_operation_ok`). The journal event stays tied to the
+        # metadata: a meta-less test double made the call all the same.
+        self._operation_last_ok[slot] = True
         if meta is None:
             return
         fields = _call_log_fields(meta)
@@ -4256,7 +4320,11 @@ class BackgroundWorker:
                 self._set_job_payload(job["id"], payload)
             try:
                 merge_result = self._summarizer.merge(
-                    older["text"], newer["text"], title=older["title"]
+                    older["text"],
+                    newer["text"],
+                    title=older["title"],
+                    note_id=note_id,
+                    older_id=older_id,
                 )
                 # Observability (F-23 p. 7): a slot_call for EVERY call —
                 # the follow-up call (the 2nd round) is visible in the journal as a separate line.
@@ -4433,15 +4501,21 @@ class BackgroundWorker:
             payload["violation_kind"] = violation.kind
             payload["need"] = violation.need
             payload["got"] = violation.got
+        # The text names the ACTUAL kind of the violation (the payload has
+        # carried it since 3.10.0): the old formulation always spoke about the
+        # coverage, even for part_too_long / no_parts / short_part.
+        if violation is not None:
+            detail = f"violation {violation.kind}"
+        elif stop_reason:
+            detail = f"cycle stop {stop_reason}"
+        else:
+            detail = "parts do not fully cover the sources"
         try:
             self._warnings.open(
                 MERGE_DEFERRED_WARNING,
                 "note",
                 older_id,
-                (
-                    f"merge deferred after {rounds} round(s): parts do not fully "
-                    "cover the sources — both notes kept"
-                ),
+                f"merge deferred after {rounds} round(s): {detail} — both notes kept",
                 payload,
             )
         except Exception:  # noqa: BLE001 — a warning does not break the loop
@@ -4607,7 +4681,7 @@ class BackgroundWorker:
         done = 0
         for row in rows:
             try:
-                generated = self._summarizer.title(row["text"])
+                generated = self._summarizer.title(row["text"], note_id=row["id"])
             except SummaryError as exc:
                 # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
                 # the acting `title_failed` first; a QUARANTINE_STOPS stop freezes
@@ -4781,7 +4855,7 @@ class BackgroundWorker:
                 )
             else:
                 try:
-                    summary_result = self._summarizer.summarize(text)
+                    summary_result = self._summarizer.summarize(text, note_id=row["id"])
                 except SummaryError as exc:
                     # The repair-loop route (release 3.10.0, FR-40.15; design §4.4):
                     # write the acting `summary_failed` (the event and the breaker)

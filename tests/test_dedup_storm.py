@@ -148,7 +148,10 @@ def test_storm_on_a_split_source_is_not_reproduced(dim8, caplog) -> None:
     health = worker.slots_health()["merge"]
     assert health["paused_until"] is None
     assert health["attention"] == 0
-    assert health["ok"] is None  # the merge path never touched the slot
+    # D-32: a clean breaker of a built service = `ok` is True before the first
+    # attempt. The point of the test is NOT the `ok` value — it is that the merge
+    # path was NEVER called (the neighbouring checks of judge_calls/merge_calls).
+    assert health["ok"] is True
     queues = worker.queues_health()
     assert queues["judge"]["pending"] == 0  # judge queue drained
     assert queues["judge"]["attention"] == 0

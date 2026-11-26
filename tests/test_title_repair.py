@@ -15,6 +15,7 @@ numbers come from the code, not from a live model. No network.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -178,3 +179,41 @@ def test_markdown_verdict_claim_then_valid_verbatim(
     assert messages[2]["role"] == "assistant"
     assert messages[2]["content"] == "**Вердикт: DONE**"
     assert messages[3]["role"] == "user"
+
+
+class _RoundsCapture(logging.Handler):
+    """The collector of the `app.rounds` records (the proof of M-4)."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def events(self, name: str) -> list[logging.LogRecord]:
+        return [r for r in self.records if getattr(r, "event", None) == name]
+
+
+def test_repair_job_record_carries_note_id(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M-4 (review G1): the `repair_job` record of the title job carries
+    `note_id` - the quarantine of the title can be tied to the note by the
+    address, not by the time of the event."""
+    settings = _settings(tmp_path, monkeypatch)
+    provider = _ScriptedProvider({"title": ["план миграции базы"]})
+    note_id = _seed_note(settings, "заметка без названия")
+    worker = _worker(settings, provider)
+
+    rounds = _RoundsCapture()
+    logging.getLogger("app.rounds").addHandler(rounds)
+    try:
+        worker.process_title_pending()
+    finally:
+        logging.getLogger("app.rounds").removeHandler(rounds)
+
+    jobs = rounds.events("repair_job")
+    assert len(jobs) == 1
+    assert getattr(jobs[0], "note_id", None) == note_id
+    assert not hasattr(jobs[0], "older_id")

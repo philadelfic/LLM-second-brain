@@ -412,7 +412,7 @@ class MidFlightUpdateSummarizer(FixedSummarizer):
         self._note_id = note_id
         self._new_text = new_text
 
-    def summarize(self, text: str) -> str:
+    def summarize(self, text: str, *, note_id: int | None = None) -> str:
         result = super().summarize(text)
         self._notes.update(self._note_id, self._new_text)  # текст меняется здесь
         return result
@@ -698,7 +698,7 @@ class ConcurrentTrackingSummarizer(FixedSummarizer):
         self.max_active = 0
         self._lock = threading.Lock()
 
-    def summarize(self, text: str) -> str:
+    def summarize(self, text: str, *, note_id: int | None = None) -> str:
         with self._lock:
             self.active += 1
             self.max_active = max(self.max_active, self.active)
@@ -715,7 +715,7 @@ def test_judge_interval_starts_at_configured(settings) -> None:
     assert worker.judge_interval == float(settings.pending_retry_sec)
 
 
-def test_title_dogen_generates_and_truncates(settings) -> None:
+def test_title_dogen_generates_and_saves_valid(settings) -> None:
     """Title-догенерация (решение №9): миграционная заметка (title IS NULL) →
     думающий вызов слота summary → валидный результат записан дословно.
     3.10.0 (P-16): механической обрезки больше нет — форму заголовка
@@ -1027,7 +1027,7 @@ class FlakySummarizer(FixedSummarizer):
         super().__init__()
         self.attempts = 0
 
-    def summarize(self, text: str) -> str:
+    def summarize(self, text: str, *, note_id: int | None = None) -> str:
         self.attempts += 1
         if self.attempts == 1:
             raise RuntimeError("непредвиденный сбой суммаризации")

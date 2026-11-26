@@ -74,6 +74,7 @@ from app.services.llm_client import ChatMeta, LLMClient, LLMError, SlotSpec
 from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
 from app.services.repair import (
+    QUARANTINE_STOPS,
     STATUS_OK,
     RepairError,
     RepairOutcome,
@@ -509,6 +510,21 @@ class JudgeService:
                 str(exc), outcome=classify_llm_error(exc), meta=exc.meta
             ) from exc
         self.last_meta = result.meta
+        # V-5 (release 3.10.0, P-23): a quarantined response is NOT parsed. A
+        # runaway (`done_reason="length"` without a sent limit) cuts the answer
+        # anywhere: a truncated text that merely CONTAINS "COMPLETE" would pass
+        # as "nothing is lost" — a silent data loss. The stop reason is checked
+        # first, by the same rule and the same constant set as `_judge_generative`
+        # (`repair.QUARANTINE_STOPS`); the journal stays the carrier.
+        stop_reason = result.meta.stop_reason
+        if stop_reason in QUARANTINE_STOPS:
+            self.last_attempt_ok = False
+            raise JudgeError(
+                f"verify_split: ответ не принят, stop_reason={stop_reason}",
+                outcome=outcome_for(stop_reason),
+                meta=result.meta,
+                stop_reason=stop_reason,
+            )
         text = (result.content or "").strip()
         upper = text.upper()
         if "MISSING" in upper:

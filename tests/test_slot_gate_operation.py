@@ -202,3 +202,47 @@ def test_the_decision_proxy_container_is_configurable(
     )
     assert proc.returncode == 0, proc.stderr
     assert "would run: docker stop lsb-proxy-of-decision" in proc.stdout
+
+
+def test_the_container_of_an_operation_is_named_with_a_dash(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The name of the container of the contour has a DASH, not an underscore.
+
+    The contour calls the operation `structure_judge` through the proxy
+    `lsb-test-model-proxy-structure-judge` (the naming of S-19c): the gate
+    built `lsb-test-model-proxy-structure_judge`, names no container and the
+    hygiene of the operation failed (LSBN-D-31).
+    """
+    proc, calls = _run(tmp_path, "off", "structure_judge")
+    assert proc.returncode == 0, proc.stderr
+    assert "stop lsb-test-model-proxy-structure-judge" in calls
+    assert not [call for call in calls if "structure_judge" in call]
+
+
+def test_every_operation_of_the_registry_has_a_dashed_container(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Every operation of the registry is muted through its own container."""
+    proc, calls = _run(tmp_path, "off", "all")
+    assert proc.returncode == 0, proc.stderr
+    stopped = sorted(call for call in calls if call.startswith("stop "))
+    for operation in (
+        "summarize", "title", "merge", "split", "classify", "describe",
+        "judge", "structure-judge", "embed",
+    ):
+        assert f"stop lsb-test-model-proxy-{operation}" in stopped
+    # The reserve channel of the decisions is not a model operation.
+    assert not [call for call in stopped if call.endswith("-dec")]
+
+
+def test_the_knob_of_an_operation_with_an_underscore_still_works(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`SLOT_GATE_PROXY_STRUCTURE_JUDGE_CONTAINER` is read as it is."""
+    proc, calls = _run(
+        tmp_path, "off", "structure_judge",
+        env={"SLOT_GATE_PROXY_STRUCTURE_JUDGE_CONTAINER": "lsb-proxy-of-sj"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "stop lsb-proxy-of-sj" in calls

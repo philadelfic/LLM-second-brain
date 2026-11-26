@@ -18,6 +18,7 @@ from app.services.operations import (
     settings_env_names,
     unknown_operation_warnings,
 )
+from fakes import _expected_fields
 
 
 REQUIRED_ENV: dict[str, str] = {
@@ -377,7 +378,8 @@ def test_operations_health_block_hides_addresses(monkeypatch) -> None:
 
     settings = load(monkeypatch, MERGE_MODEL="merge-only-model")
     block = operations_health(settings)
-    assert set(block) == set(OPERATION_NAMES)
+    # LSBN-D-33: the decision channel is in the block too (the reserve slot).
+    assert set(block) == set(OPERATION_NAMES) | {"decision"}
     assert block["merge"]["model"] == "merge-only-model"
     assert block["merge"]["provider"] == "ollama"
     assert block["merge"]["source"] == "op"
@@ -426,40 +428,3 @@ def test_slot_call_log_fields_carry_base_url_and_source() -> None:
     fields = _call_log_fields(meta)
     assert fields["base_url"] == "http://merge.test:11434"
     assert fields["config_source"] == "op"
-
-
-def _expected_fields(name: str) -> set[str]:
-    """The fields of the entry of the operation (spec 6.9, design 4.7).
-
-    The repair part belongs to the eight generative operations; `embed` has no
-    repair cycle (design 4.7); the defects belong to the summary alone.
-    """
-    from app.services.operations import GENERATIVE_OPERATIONS
-
-    fields = {
-        "model",
-        "provider",
-        "source",
-        "answer_budget",
-        "reasoning_budget",
-        "sent_budget",
-        "answer_source",
-        "reasoning_source",
-        "budget_mode",
-        "budget_mode_reason",
-        "context_tokens",
-        "context_source",
-    }
-    if name in GENERATIVE_OPERATIONS:
-        fields |= {
-            "max_rounds",
-            "watchdog_sec",
-            "rounds_last",
-            "rounds_avg",
-            "last_repair_reason",
-            "last_repair_detail",
-            "counters",
-        }
-    if name == "summarize":
-        fields |= {"defects"}
-    return fields

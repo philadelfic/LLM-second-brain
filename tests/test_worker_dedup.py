@@ -633,7 +633,7 @@ def _timeout_merge_summarizer():
         def __init__(self) -> None:
             self.merge_calls: list = []
 
-        def merge(self, text_a, text_b, *, title=None):
+        def merge(self, text_a, text_b, *, title=None, note_id=None, older_id=None):
             self.merge_calls.append((text_a, text_b))
             raise SummaryError(
                 "merge: жёсткий таймаут слота",
@@ -709,7 +709,7 @@ def test_merge_deferred_warning_carries_loop_numbers(dim8) -> None:
     class _IncompleteMerge:
         last_attempt_ok: bool | None = None
 
-        def merge(self, text_a, text_b, *, title=None):
+        def merge(self, text_a, text_b, *, title=None, note_id=None, older_id=None):
             raise MergeIncompleteError(
                 "merge incomplete after 2 round(s) (rounds_exhausted)",
                 rounds=2,

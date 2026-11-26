@@ -163,6 +163,8 @@ def watchdog_deadline(
     operation: str,
     hard_sec: float,
     base_sec: float | None = None,
+    *,
+    register_base: bool = True,
 ) -> tuple[float, str | None]:
     """The read timeout of ONE call and the kind of the deadline (`soft` | None).
 
@@ -171,12 +173,18 @@ def watchdog_deadline(
     last successful calls of the operation (fewer than three - the soft wall is
     inactive). The soft deadline is `min(hard, max(base * 3, 30))`; when it is
     not below the hard one, the hard one acts (the kind is None - `timeout`).
+
+    `register_base=False` - the pure READ (M-5, release 3.10.0): the deadline is
+    computed from the explicit base, but the base is not written into the
+    process state. The read path (`/health`) must not mutate the watchdog -
+    only a real call (the default) registers the base.
     """
     hard = float(hard_sec)
     if base_sec and base_sec > 0:
         base = float(base_sec)
-        with _WATCHDOG_LOCK:
-            _WATCHDOG_BASES[operation] = base
+        if register_base:
+            with _WATCHDOG_LOCK:
+                _WATCHDOG_BASES[operation] = base
     else:
         # N-2: the sample count IS the activity guard (the median itself is
         # returned from one sample too); the second read was unreachable.

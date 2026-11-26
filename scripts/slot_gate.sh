@@ -59,7 +59,12 @@
 #                    request instead hangs until the slot read timeout, so this
 #                    fallback needs a longer acceptance window
 #   SLOT_GATE_PROXY_PREFIX  (docker only) the prefix of the proxy container of
-#                    an operation (default: lsb-test-model-proxy-)
+#                    an operation (default: lsb-test-model-proxy-); the name of
+#                    the operation is appended with a DASH instead of an
+#                    underscore (`structure_judge` → `structure-judge`, the
+#                    naming of the contour, S-19c)
+#   SLOT_GATE_PROXY_<OPERATION>_CONTAINER (docker only) the container of that
+#                    operation EXPLICITLY — used verbatim, no normalization
 #   SLOT_GATE_PROXY_<OPERATION>_CONTAINER  (docker only) the proxy container of
 #                    that operation — e.g. SLOT_GATE_PROXY_SUMMARIZE_CONTAINER
 #                    (default: lsb-test-model-proxy-summarize). EVERY operation
@@ -303,9 +308,16 @@ proxy_for_operation() {
     fi
     key="SLOT_GATE_PROXY_$(printf '%s' "$op" | tr '[:lower:]' '[:upper:]')_CONTAINER"
     if [[ -n "${!key:-}" ]]; then
+        # The knob names the container EXPLICITLY — it is used verbatim (the
+        # underscore of the operation is not a part of a name given by a human).
         printf '%s' "${!key}"
     else
-        printf '%s%s' "$PROXY_CONTAINER_PREFIX" "$op"
+        # The name of the container of the contour is built from the name of the
+        # operation with a DASH instead of an underscore: the contour calls
+        # `lsb-test-model-proxy-structure-judge` for the operation
+        # `structure_judge` (the convention of S-19c) — the underscore form
+        # names no container and the gate hits a missing one.
+        printf '%s%s' "$PROXY_CONTAINER_PREFIX" "${op//_/-}"
     fi
 }
 

@@ -32,10 +32,8 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import re
-import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -502,6 +500,13 @@ def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object
             live in `ChatMeta` and the journal (`slot_call`). `think=None`/True -
             thinking allowed (the reserve counts); False - not (sent = the answer).
 
+            M-4 (release 3.10.0, the gate decision): `sent_budget` is the
+            operation's CONFIGURED ceiling (the same value the call would carry
+            in `capped`). It does NOT follow the call's `budget_mode`: in
+            `unlimited` the limit is not sent to the provider at all
+            (`budget_mode` next to it says so), so `sent_budget` here is the
+            ceiling, never the "room" the unlimited check targets (spec 6.9).
+
     """
     values, _sources = resolve_operation(operation, settings)
 
@@ -534,7 +539,9 @@ def _operation_budgets(operation: str, settings: "Settings") -> dict[str, object
     }
 
 
-def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
+def operations_health(
+    settings: "Settings", *, decision_paused: bool = False
+) -> dict[str, dict[str, object]]:
     """The /health.operations snapshot: {operation: {model, provider, source, budgets}}.
 
             `source` - the source of the operation's MODEL (`op` | `default`);
@@ -554,8 +561,12 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             design 4.7) - the mode of the budget and its reason, the window,
             the rounds of the last job, the counters of the outcomes and the
             last repair reason. The counters come from `repair_stats` (the leaf
-            module of D-7), the last job from the journal of the rounds: no
-            SQL, no model calls.
+            module of D-7), the last job from its state (M-2, P-23): no SQL,
+            no model calls.
+
+            LSBN-D-33 (release 3.10.0): the channel of the decision slot - the
+            decision is not one of the operations of the pipeline, but it is a
+            channel of the contour: its own `DECISION_*` env, its own gate.
 
     """
     block: dict[str, dict[str, object]] = {}
@@ -578,79 +589,42 @@ def operations_health(settings: "Settings") -> dict[str, dict[str, object]]:
             # The defects belong to the summary alone (design 4.7).
             entry["defects"] = _summary_defects(defect_counts)
         block[operation] = entry
+    # LSBN-D-33 (release 3.10.0): the channel of the decision slot - the
+    # decision is not one of the operations of the pipeline (its own env, its
+    # own gate), so the block of the operations did not show it at all.
+    block["decision"] = _decision_channel(settings, decision_paused)
     return block
 
 
 # --- the repair part of `/health.operations` (release 3.10.0, P-23, LSBN-F-42) --
 
-#: The channel of the journal of the rounds (spec 6.10) - the same name as
-#: `observability.ROUNDS_LOGGER`; the name is written here so that the module
-#: keeps its import graph free of the observability (the guard of I-1).
-ROUNDS_LOGGER_NAME = "app.rounds"
-
-#: The terminal record of a job (spec 6.10) - the one the mirror reads.
-REPAIR_RESULT_EVENT = "repair_result"
+# The last finished job comes from the STATE of the counters
+# (`repair_stats.note_last_job`), NOT from the journal of the rounds: the
+# channel `app.rounds` inherits LOG_LEVEL, so above INFO its records do not
+# reach the reader and the fields of the health freeze (M-2, P-23). The
+# journal stays the observability of the cycle (spec 6.10).
 
 
-class _RepairMirror(logging.Handler):
-    """The last finished job of the repair cycle - read from the journal channel.
+def _decision_channel(
+    settings: "Settings", decision_paused: bool
+) -> dict[str, object]:
+    """The channel of the decision slot (LSBN-D-33, release 3.10.0).
 
-    The journal of the rounds (spec 6.10) is the channel `app.rounds`: the
-    records of the cycle go to the log, NOT to the database. The mirror reads
-    the terminal record (`repair_result`) in memory, so `/health` shows the last
-    job without a query and without a second writer of the counters (D-7: the
-    counters live in `repair_stats`).
+    The decision is not one of the operations of the pipeline: it is the
+    reserve slot (F-12) with its own `DECISION_*` env and its own gate. The
+    channel shows the minimum in the same spirit as the operations: the model,
+    the provider, the source of the model and the pause of the channel.
+
+    The pause is the state of the breaker of the decision service (the F-12
+    mechanics) - the caller reads it from the slot block (`/health.slots`).
     """
-
-    def __init__(self) -> None:
-        super().__init__(level=logging.INFO)
-        self._lock = threading.Lock()
-        self._last: dict[str, object] | None = None
-
-    def emit(self, record: logging.LogRecord) -> None:
-        if getattr(record, "event", None) != REPAIR_RESULT_EVENT:
-            return
-        try:
-            violation = getattr(record, "violation", None)
-            detail: dict[str, object] | None = None
-            if isinstance(violation, dict):
-                detail = {
-                    key: violation.get(key) for key in ("kind", "need", "got", "part")
-                }
-            with self._lock:
-                self._last = {
-                    "rounds": int(getattr(record, "rounds", 0) or 0),
-                    "outcome": getattr(record, "outcome", None),
-                    "stop_reason": getattr(record, "stop_reason", None),
-                    "detail": detail,
-                }
-        except Exception:  # pragma: no cover - a handler must not raise
-            # A handler of the journal channel must not let an exception out:
-            # it would break the call of the worker - the terminal record of
-            # the job (D-9) and the counter of the job would be lost.
-            self.handleError(record)
-
-    def last(self) -> dict[str, object] | None:
-        """The last finished job - a copy of the record (None - no job yet)."""
-        with self._lock:
-            return dict(self._last) if self._last is not None else None
-
-    def reset(self) -> None:
-        """Forget the last job (a restart, the tests)."""
-        with self._lock:
-            self._last = None
-
-
-#: The mirror is attached to the channel at the import of the module: the
-#: health is read AFTER the run, so the record of the first job must not be
-#: lost. The handler only reads the records - it writes nothing.
-_MIRROR = _RepairMirror()
-logging.getLogger(ROUNDS_LOGGER_NAME).addHandler(_MIRROR)
-
-
-def _repair_mirror() -> _RepairMirror:
-    """The mirror of the journal of the rounds (the channel `app.rounds`)."""
-    return _MIRROR
+    values, sources = resolve_operation("decision", settings)
+    return {
+        "model": str(values.get("model") or ""),
+        "provider": str(values.get("provider") or DEFAULT_PROVIDER),
+        "source": sources["model"],
+        "paused": decision_paused,
+    }
 
 
 def _last_repair_reason(last: dict[str, object] | None) -> str | None:
@@ -658,8 +632,9 @@ def _last_repair_reason(last: dict[str, object] | None) -> str | None:
 
     A valid answer in the first round - None; a stop - the stop reason; a
     repaired answer - the kind of the last eliminated violation; a termination
-    the cycle could not classify (no stop reason) - `runaway`, the same rule
-    as the counter of the job (`repair_stats.outcome_counter`).
+    the cycle could not classify (no stop reason) - `transport`, the same rule
+    as the counter of the job (`repair_stats.outcome_counter`): the reason and
+    the counter of the state name the SAME outcome (release 3.10.0).
     """
     if not last:
         return None
@@ -669,37 +644,43 @@ def _last_repair_reason(last: dict[str, object] | None) -> str | None:
     stop_reason = last.get("stop_reason")
     if stop_reason:
         return str(stop_reason)
+    if repair_stats.outcome_counter(
+        str(outcome or ""), stop_reason
+    ) == repair_stats.COUNTER_TRANSPORT:
+        # The unclassified termination (a quarantine without a stop reason): the
+        # counter of the state names it `transport` - the reason names it too
+        # (release 3.10.0: the mirror and the counter agree).
+        return repair_stats.COUNTER_TRANSPORT
     detail = last.get("detail")
     kind = detail.get("kind") if isinstance(detail, dict) else None
     if kind:
         return str(kind)
     if outcome == repair_stats.OUTCOME_REPAIR_OK:
         return None
-    # An unclassified termination (a quarantine without a stop reason, a
-    # transport failure) - the counter of the job is `runaway` too.
-    return repair_stats.COUNTER_RUNAWAY
+    return repair_stats.COUNTER_TRANSPORT
 
 
 def _repair_snapshot() -> tuple[dict[str, object], dict[str, int]]:
     """The repair part of the snapshot (spec 6.9, design 4.7).
 
-    The counters are the SIX outcomes of the CODE (`repair_stats.COUNTER_NAMES`
-    - the sixth is `off_contract`; the fork QA-E-1: the canon of spec 6.9 still
-    names five, the canon is fixed at the gate).
+    The counters are the SEVEN outcomes of the CODE
+    (`repair_stats.COUNTER_NAMES` - the seventh is `transport`; the fork
+    QA-E-1: the canon of spec 6.9 still names five, the canon is fixed at the
+    gate).
 
     The snapshot is taken ONCE per `operations_health` call (M-3): the
-    counters and the mirror are read together, so the eight blocks of one
-    answer cannot show different jobs. Returns the fields of the block and the
-    counts of the violations.
+    counters and the state of the last job are read together, so the eight
+    blocks of one answer cannot show different jobs. Returns the fields of the
+    block and the counts of the violations.
     """
     stats = repair_stats.snapshot()
-    last = _repair_mirror().last()
+    last = stats.get("last_job") or None
     fields: dict[str, object] = {
         "counters": dict(stats["counters"]),
         "rounds_avg": stats["avg_rounds"],
         "rounds_last": int(last["rounds"]) if last else 0,
         "last_repair_reason": _last_repair_reason(last),
-        "last_repair_detail": last["detail"] if last else None,
+        "last_repair_detail": last.get("detail") if last else None,
     }
     defects = {str(kind): int(count) for kind, count in stats["defects"].items()}
     return fields, defects
@@ -742,8 +723,14 @@ def _operation_repair(
         # `embed` (a vector) and `decision` (a probability) have no repair
         # cycle: no rounds, no counters, no soft deadline (design 4.7).
         return entry
+    # M-5 (release 3.10.0): the READ does not mutate the watchdog state - the
+    # explicit base is used for the computation but is not registered; only a
+    # real call registers it (`register_base` default in `watchdog_deadline`).
     deadline, kind = llm_client.watchdog_deadline(
-        operation, spec.read_timeout, spec.watchdog_sec or None
+        operation,
+        spec.read_timeout,
+        spec.watchdog_sec or None,
+        register_base=False,
     )
     entry["max_rounds"] = spec.max_rounds
     entry["watchdog_sec"] = deadline if kind == "soft" else None

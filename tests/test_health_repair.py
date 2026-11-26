@@ -2,8 +2,9 @@
 
 The criteria of the step (AC-42.1):
   1. the eight generative operations carry the fields of spec 6.9;
-  2. the counters are the SIX outcomes of the CODE (`off_contract` included -
-     the fork QA-E-1: the canon of spec 6.9 still names five);
+  2. the counters are the SEVEN outcomes of the CODE (`off_contract` and the
+     transport counter of release 3.10.0 included - the fork QA-E-1: the
+     canon of spec 6.9 still names five);
   3. the numbers agree with the journal of the rounds;
   4. `GET /health` without a token - 200.
 
@@ -13,6 +14,7 @@ and the assembly of the health calls no model.
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -21,14 +23,15 @@ from fakes import clear_seeded_skills
 
 from app.config import get_settings
 from app.main import create_app
-from app.services import llm_client, operations, repair_stats
+from app.services import llm_client, repair_stats
 from app.services.operations import GENERATIVE_OPERATIONS, operations_health
 from app.services.round_journal import RoundJournal
 from app.services.worker import ensure_worker_jobs_schema
 from app.storage.db import init_db
 
-#: The six counters of the CODE (design 4.7 + the sixth outcome of the fork
-#: QA-E-1); the canon of spec 6.9 still names five.
+#: The seven counters of the CODE (design 4.7 + the sixth outcome of the fork
+#: QA-E-1 + the transport counter of release 3.10.0); the canon of spec 6.9
+#: still names five.
 CODE_COUNTERS = {
     "repair_ok",
     "repair_quarantine",
@@ -36,21 +39,7 @@ CODE_COUNTERS = {
     "timeout",
     "budget_eaten_by_reasoning",
     "off_contract",
-}
-
-#: The fields of the repair part (spec 6.9).
-REPAIR_FIELDS = {
-    "budget_mode",
-    "budget_mode_reason",
-    "context_tokens",
-    "context_source",
-    "max_rounds",
-    "watchdog_sec",
-    "rounds_last",
-    "rounds_avg",
-    "last_repair_reason",
-    "last_repair_detail",
-    "counters",
+    "transport",
 }
 
 #: The default context window of an operation (`slot_budget`).
@@ -89,12 +78,10 @@ def _clean_counters():
     after the test (I-1, nit 3).
     """
     repair_stats.reset()
-    operations._repair_mirror().reset()
     llm_client.reset_budget_degradation()
     llm_client.reset_watchdog()
     yield
     repair_stats.reset()
-    operations._repair_mirror().reset()
     llm_client.reset_budget_degradation()
     llm_client.reset_watchdog()
 
@@ -110,10 +97,12 @@ def test_the_eight_generative_operations_carry_the_repair_fields(settings):
     probability) have no repair cycle.
     """
     assert len(GENERATIVE_OPERATIONS) == 8
+    from fakes import _expected_fields
+
     block = operations_health(settings)
     for operation in GENERATIVE_OPERATIONS:
         entry = block[operation]
-        missing = REPAIR_FIELDS - set(entry)
+        missing = _expected_fields(operation) - set(entry)
         assert not missing, f"{operation}: {sorted(missing)}"
         assert entry["budget_mode"] in ("unlimited", "capped")
         assert entry["sent_budget"] >= 0
@@ -222,11 +211,11 @@ def test_the_soft_deadline_is_inactive_without_the_samples(settings):
     assert entry["watchdog_sec"] is None
 
 
-# --- criterion 2: the counters are the six of the CODE -----------------------
+# --- criterion 2: the counters are the seven of the CODE ---------------------
 
 
-def test_the_counters_are_the_six_outcomes_of_the_code(settings):
-    """The counters of the code: six, `off_contract` included (QA-E-1)."""
+def test_the_counters_are_the_seven_outcomes_of_the_code(settings):
+    """The counters of the code: seven, `off_contract` and `transport`."""
     counters = operations_health(settings)["summarize"]["counters"]
     assert set(counters) == CODE_COUNTERS
     assert all(value == 0 for value in counters.values())
@@ -313,6 +302,62 @@ def test_a_valid_answer_has_no_reason(settings):
     assert entry["rounds_last"] == 1
 
 
+# --- M-2 (P-23): the last job comes from the writer-side state ---------------
+
+
+def test_the_last_job_is_read_from_the_state_not_from_the_log(settings):
+    """M-2 (P-23): the three fields of the last job come from the state of the
+    counters, NOT from the channel of the rounds.
+
+    The channel `app.rounds` inherits LOG_LEVEL: above INFO its records do not
+    reach the reader, and the fields of the health froze. The writer-side
+    state is written by the writer of the terminal record (the journal), so
+    the fields are the same in a quiet process.
+    """
+    logger = logging.getLogger("app.rounds")
+    previous = logger.level
+    logger.setLevel(logging.WARNING)  # the channel is quiet - no record at all
+    try:
+        journal = RoundJournal(())
+        journal.result(
+            job="job-quiet",
+            slot="summarize",
+            rounds=2,
+            outcome=repair_stats.OUTCOME_REPAIR_OK,
+            violation=SimpleNamespace(kind="too_long", need=150, got=213, part=None),
+        )
+        repair_stats.finish_job(repair_stats.OUTCOME_REPAIR_OK, 2)
+        entry = operations_health(settings)["summarize"]
+    finally:
+        logger.setLevel(previous)
+    assert entry["rounds_last"] == 2
+    assert entry["last_repair_reason"] == "too_long"
+    assert entry["last_repair_detail"] == {
+        "kind": "too_long",
+        "need": 150,
+        "got": 213,
+        "part": None,
+    }
+
+def test_the_transport_outcome_is_the_same_in_the_counter_and_the_mirror(settings):
+    """The transport failure: the counter of the state and the reason of the
+    health name the SAME outcome (release 3.10.0: the transport is its own
+    counter - NOT the runaway).
+    """
+    journal = RoundJournal(())
+    journal.result(
+        job="job-transport",
+        slot="summarize",
+        rounds=1,
+        outcome=repair_stats.OUTCOME_QUARANTINE,
+        stop_reason=None,
+    )
+    repair_stats.finish_job(repair_stats.OUTCOME_QUARANTINE, 1, stop_reason=None)
+    entry = operations_health(settings)["summarize"]
+    assert entry["counters"]["transport"] == 1
+    assert entry["last_repair_reason"] == "transport"
+
+
 # --- criterion 4: the health answers without a token -------------------------
 
 
@@ -326,3 +371,44 @@ def test_health_without_a_token_is_200(health_client):
         assert set(entry["counters"]) == CODE_COUNTERS
         assert entry["budget_mode"] in ("unlimited", "capped")
         assert "sent_budget" in entry
+
+# --- M-4/M-5 (release 3.10.0): the ceiling does not follow the mode; the read is pure
+
+
+def test_the_sent_budget_is_the_configured_ceiling(settings, monkeypatch):
+    """M-4: sent_budget is the operation's configured ceiling (spec 6.9).
+
+    budget_mode flips unlimited -> capped by the operator flag, and the
+    ceiling stays: in unlimited the limit is not sent to the provider at all
+    (the pair budget_mode + sent_budget must not read as "the limit of THIS
+    request" - the gate decision).
+    """
+    unlimited = operations_health(settings)["summarize"]
+    monkeypatch.setenv("SUMMARIZE_BUDGET_MODE", "capped")
+    get_settings.cache_clear()
+    capped = operations_health(get_settings())["summarize"]
+    assert unlimited["budget_mode"] == "unlimited"
+    assert capped["budget_mode"] == "capped"
+    assert capped["budget_mode_reason"] == "operator_flag"
+    assert unlimited["sent_budget"] == capped["sent_budget"] > 0
+
+
+def test_the_health_read_is_idempotent(settings):
+    """M-5: two consecutive /health reads give the identical snapshot."""
+    first = operations_health(settings)["summarize"]
+    second = operations_health(settings)["summarize"]
+    assert first == second
+
+
+def test_the_read_of_health_does_not_write_the_watchdog(settings, monkeypatch):
+    """M-5: the read is pure - the explicit base is not registered.
+
+    With <OP>_WATCHDOG_SEC the deadline is computed from the base (the value
+    is preserved), but the base does not appear in the process state: only a
+    real call registers it (watchdog_deadline(register_base=False)).
+    """
+    monkeypatch.setenv("SUMMARIZE_WATCHDOG_SEC", "1")
+    get_settings.cache_clear()
+    entry = operations_health(get_settings())["summarize"]
+    assert entry["watchdog_sec"] == 30.0
+    assert "summarize" not in llm_client.watchdog_snapshot()
