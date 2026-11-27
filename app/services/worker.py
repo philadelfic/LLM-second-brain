@@ -362,8 +362,8 @@ _OPERATION_BY_TASK: dict[tuple[str, str], str] = {
     # group.
     (MERGE_JOB, "merge"): MERGE_JOB,
     ("classify", NODES_RECLASS_KIND): "classify",
-    # The note-carrier rows (release 3.10.0, P-17/D-4; the design §4.5, "обязательная
-    # регистрация"): `_quarantine_note` writes the quarantine carrier of summarize,
+    # The note-carrier rows (release 3.10.0, P-17/D-4; the design §4.5, "mandatory
+    # registration"): `_quarantine_note` writes the quarantine carrier of summarize,
     # title and the classify sweep with slot = kind = operation. The pair MUST be
     # known here: otherwise the repeated forward run of the slot migration reads it
     # as "unknown" and stamps attention on the carriers — they would hang forever
@@ -390,7 +390,7 @@ def _note_carrier_free_sql(operation: str, note_ref: str = "notes.id") -> str:
     """The SQL fragment "the note has no frozen carrier row of `operation`".
 
             The ONE predicate of the quarantine carriers (release 3.10.0, P-17/D-4;
-            the design §4.5, "одним фрагментом SQL во всех местах"): a note frozen
+            the design §4.5, "one SQL fragment in every place"): a note frozen
             by a carrier (`slot = kind = operation`, `status = 'pending'`,
             `attention_at IS NOT NULL`) is not taken by the loop and is not counted
             in `pending` — the work waits for a human. The readers: the summarize/
@@ -2494,7 +2494,7 @@ class BackgroundWorker:
     def _release_edited_carriers(self, operation: str) -> int:
         """Release the carriers whose note text changed since the freeze (P-17).
 
-                    The edit protocol (the design §4.5, "правка текста"): at the
+                    The edit protocol (the design §4.5, "text editing"): at the
                     beginning of the carrier's run (`process_summary_pending`,
                     `process_title_pending`, `_sweep_classifier`) the frozen carriers
                     of `operation` are compared by the stored text fingerprint with the
@@ -2545,7 +2545,7 @@ class BackgroundWorker:
                 return {"job_id": job_id, "released": False, "found": False}
             was_attention = row["attention_at"] is not None
             # The note-carrier row (release 3.10.0, P-17/D-4; the design §4.5,
-            # "снятая строка носителя закрывается"): nobody processes a carrier, so
+            # "a released carrier row is closed"): nobody processes a carrier, so
             # a released carrier is CLOSED (`status = 'done'`) — a `pending` row
             # would hang forever (the purge removes only `done`). The pair test is
             # the membership of the row's OWN (slot, kind) in `_NOTE_CARRIER_OPS`:
@@ -3119,7 +3119,7 @@ class BackgroundWorker:
         self._ensure_job_table()
         with session(self._settings) as conn, transaction(conn):
             # The carriers' hygiene (release 3.10.0, P-17/D-4; the design §4.5,
-            # "гигиена"): a note gone to the trash will never be summarized/titled/
+            # "hygiene"): a note gone to the trash will never be summarized/titled/
             # classified again — its carrier rows are CLOSED here (`status = 'done'`,
             # `attention_at = NULL`), or they would hang in the attention lists
             # forever. The pair `kind IN (...) AND slot = kind` is exactly the set
@@ -4690,7 +4690,7 @@ class BackgroundWorker:
                     (upsert: re-deferring the same pair moves updated_at, does not
                     multiply rows); the payload carries the later note, the rounds
                     count, the reason and the loop's numbers (the stop reason and
-                    the last violation — OQ-4 "отложение с числами"). With the
+                    the last violation — OQ-4 "deferral with the numbers"). With the
                     warnings service unavailable (test DI builds) the deferring
                     remains a journal event only — it does not spoil the data.
         """

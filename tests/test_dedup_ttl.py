@@ -82,9 +82,10 @@ def test_ttl_note_is_not_a_candidate(dim8) -> None:
 def test_ttl_note_skips_judge(dim8, caplog) -> None:
     """A fresh note with a TTL: an early exit before the judge, the dedup_skipped event.
 
-    The judge (ScriptedJudge) deliberately answers "ДУБЛЬ" — without the early exit
-    it would have been called and would have created merge work. We check that the models were
-    not poked and that no candidates were looked for the TTL note.
+    The judge (ScriptedJudge) deliberately gives the duplicate verdict — without
+    the early exit it would have been called and would have created merge work.
+    We check that the models were not poked and that no candidates were looked
+    for the TTL note.
     """
     notes = NoteService(dim8, FailingEmbedder())  # save → pending, without vectors
     notes.save("ранняя заметка без таймера")

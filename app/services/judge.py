@@ -86,7 +86,7 @@ from app.services.validators import VALIDATORS, ValidationContext, Violation
 
 
 def _rounds_word(count: int) -> str:
-    """The Russian plural of «раунд» (the form is unambiguous for 1/2/5)."""
+    """The Russian plural of the word for a round (unambiguous for 1/2/5)."""
     if count % 10 == 1 and count % 100 != 11:
         return "раунд"
     if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):

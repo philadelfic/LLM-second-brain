@@ -328,7 +328,7 @@ class TestDedupAndWrites:
         with session(get_settings()) as conn:
             assert conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE id = 20"
-            ).fetchone()[0] == 0  # в активной базе её нет
+            ).fetchone()[0] == 0  # not in the active base
         with session(_legacy_settings()) as legacy:
             assert str(
                 legacy.execute("SELECT text FROM notes WHERE id = 20").fetchone()[0]
@@ -373,7 +373,7 @@ class TestAbort:
         assert outcome["aborted"] is True
         assert outcome["phase"] == "aborted"
         assert outcome["prev_file"] == "notes.20000.db"
-        assert outcome["counters"]["kept_parts"] == 2  # части 20 не перелиты
+        assert outcome["counters"]["kept_parts"] == 2  # note 20 parts not poured
 
         # The service is on the former base (CHECK 20000), the union is off.
         assert migration_context() is None

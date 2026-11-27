@@ -41,7 +41,7 @@ def _env(limit: int, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _seed_source(settings, long_ids: tuple[int, ...] = (2,)) -> None:
-    """The base for the descent (CHECK 20000): a short id=1 + long ones → 'ожидает'."""
+    """The base for the descent (CHECK 20000): a short id=1 + long ones waiting."""
     init_db(settings, note_chars=20000)
     with session(settings) as conn, transaction(conn):
         conn.execute("INSERT INTO notes(id, text) VALUES (1, 'короткая заметка')")
@@ -61,9 +61,10 @@ def _run_plan() -> str:
 def _simulate_split_part(title: str, text: str) -> int:
     """M2 simulation: a part of the slicing in the active base (the test_migration_storage pattern).
 
-    The part + the history source='migration_split', the source note id=2 → 'нарезана':
-    on the reverse pour the part is excluded from the delta and stays ONLY in
-    the outgoing base — as in the QA cluster run (215 parts in notes.1500.db).
+    The part + the history source='migration_split', the source note id=2 moves
+    to the split status: on the reverse pour the part is excluded from the
+    delta and stays ONLY in the outgoing base — as in the QA cluster run
+    (215 parts in notes.1500.db).
     """
     settings = get_settings()
     with session(settings) as conn, transaction(conn):
@@ -110,7 +111,7 @@ class TestForwardReverseForward:
         the chain describes both, the part of the first run stays in the chain base."""
         settings = get_settings()
         _seed_source(settings)
-        # forward 20000 → 1500: the long 2 — 'ожидает', the slicing gives a part.
+        # forward 20000 → 1500: long 2 stays waiting, the slicing gives a part.
         _env(1500, monkeypatch)
         assert _run_plan() == "down"
         part_id = _simulate_split_part("Часть первая", "самодостаточная часть текста")
@@ -227,7 +228,7 @@ class TestSplitPhaseHealth:
         assert _migration_phase() == "pour"
         service = _service(FixedSummarizer())
         # The first batch: the slicing phase is visible in the state and /health (the second long
-        # one stays 'ожидает' — the slicing is not over, done will not come).
+        # one stays waiting — the slicing is not over, done will not come).
         assert service.process_batch(limit=1) == 1
         assert _migration_phase() == "split"
         with TestClient(create_app()) as client:

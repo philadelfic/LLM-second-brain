@@ -352,7 +352,7 @@ def test_describe_list_is_format_violation():
 def test_describe_answer_without_sentences_is_violation():
     # Review I-1: an answer with no sentences ("...", "!!!", ". . .") is a
     # violation - the former `_trim` (promotion.py) raised on the same answers
-    # ("описание без предложений").
+    # ("a description without sentences").
     for answer in ("...", "!!!", ". . ."):
         violations = validate(answer, _describe_ctx())
         assert violations, answer
@@ -633,7 +633,7 @@ def test_parts_answer_of_only_delimiters_is_no_parts():
 def test_part_too_long_claim_keeps_true_numbers_for_many_parts():
     # Review M-2: the pairs detail is capped to the 160-char budget without
     # cutting a pair in half - the claim lists the first parts with their
-    # true lengths and summarizes the rest, no false "0 симв." numbers.
+    # true lengths and summarizes the rest, no false "0 chars" numbers.
     part = ("слово " * 36).rstrip()
     answer = ("\n" + _DELIM + "\n").join([part] * 30)
     ctx = _parts_ctx("merge", ("исходник один",), max_note_chars=100)

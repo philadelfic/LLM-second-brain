@@ -186,7 +186,7 @@ class TestEntities:
             ],
         )
         assert _links(monkeypatch).compute_for_note(1) == 1
-        # Common: "архитектура" + "решений" (2 of the 3 words of the candidate).
+        # Common: two of the three candidate words are shared with the note.
         assert _rows() == [(1, 2, "entities", pytest.approx(2 / 3, abs=1e-6))]
 
     def test_one_shared_word_is_not_a_link(
@@ -243,8 +243,8 @@ class TestEntities:
             ],
         )
         assert _links(monkeypatch).compute_for_note(1) == 1
-        # Common significant: "полностью" + "механически" (2 of 4); the short
-        # ("этот", "план", "тут") and the stop words ("только", "можно") are not counted.
+        # Common significant: two of the four significant words; the short ones
+        # and the stop words are not counted.
         assert _rows() == [(1, 2, "entities", pytest.approx(0.5, abs=1e-6))]
 
 
@@ -299,7 +299,7 @@ class TestMention:
                 (4, "Отдельная заметка", "четвёртый текст", "", None, None),
             ],
         )
-        # The candidate is in the pool (the common word "заметка"), but its title is
+        # The candidate is in the pool (one common word), but its title is
         # not in the text: `mention` does not fire, `entities` — only 1 common word.
         assert _links(monkeypatch).compute_for_note(1) == 0
         assert _rows() == []
