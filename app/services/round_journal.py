@@ -222,7 +222,7 @@ class RoundJournal:
         # there, NOT from this channel (the channel inherits LOG_LEVEL: above
         # INFO its records do not reach the reader and the fields freeze).
         repair_stats.note_detail(
-            rounds, outcome, stop_reason, payload["violation"]
+            rounds, outcome, stop_reason, payload["violation"], slot=slot
         )
 
     # --- the writing ---------------------------------------------------------

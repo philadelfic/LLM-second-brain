@@ -543,7 +543,7 @@ def repair(
             violations = tuple(verdict.violations)
             last_violation = violations[0]
             for violation in violations:
-                stats.note_defect(violation.kind)
+                stats.note_defect(violation.kind, slot=slot)
             claim = format_claim(last_violation, ctx)
             repair_reasons.append(last_violation.kind)
             progress: dict[str, Any] | None = None
@@ -585,6 +585,10 @@ def repair(
             rounds,
             stop_reason=stop_reason,
             watchdog=watchdog,
+            # The slice of the counters is the slot of the journal (P-R1): the
+            # block of the operation in `/health.operations` is the slice of
+            # its slot, and the slices add up to the global snapshot.
+            slot=slot,
         )
 
     final_meta = None

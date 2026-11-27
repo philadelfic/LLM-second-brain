@@ -1306,7 +1306,12 @@ async def test_embedding_loop_rechecks_queue_before_sleep(slow) -> None:
     `clear()+wait` петля перепроверяет очередь (`_embedding_queue_empty`) и
     даёт берущейся работе ОДИН немедленный прогон БЕЗ ожидания таймаута
     (интервал петли — PENDING_RETRY_SEC, на простаивающей системе back-off
-    дорастает до 15 мин: свежая заметка ждала бы вектор столько же)."""
+    дорастает до 15 мин: свежая заметка ждала бы вектор столько же).
+
+    D-35 (рулинг 2026-11-27): ожидание поверх неснятой работы теперь
+    ПРЕРЫВАЕМОЕ — сигнал новой заметки будит петлю за порогом no39-05
+    (PENDING_RETRY_SEC), не дожидаясь grown-лестницы; прежний пин «с работой
+    петля не уходила в ожидание вовсе» заменён этим контрактом."""
     worker = make_worker(slow, FailingEmbedder())
     calls: list[float] = []  # моменты прогонов process_pending (monotonic)
 
@@ -1325,43 +1330,38 @@ async def test_embedding_loop_rechecks_queue_before_sleep(slow) -> None:
         return 0
 
     worker.process_pending = racy_batch
-    orig_wait_for = asyncio.wait_for
-    # Нарушения сна фиксируем списком (AssertionError внутри петли заглотил бы
-    # супервизор итерации — пул 4), а проверяем явным assert ниже.
-    slept_with_work: list[float] = []
-
-    def spy_wait_for(coro, timeout=None, *args, **kwargs):
-        # Петля не должна засыпать в ожидании события, пока в очереди есть
-        # берущаяся работа (стёртый `clear()` сигнал — не повод для сна).
-        with session(slow) as conn:
-            pending = conn.execute(
-                "SELECT 1 FROM notes WHERE deleted_at IS NULL "
-                "AND vector_status = 'pending'"
-            ).fetchone()
-        if pending:
-            slept_with_work.append(time.monotonic())
-        return orig_wait_for(coro, timeout, *args, **kwargs)
-
-    asyncio.wait_for = spy_wait_for
+    # Лестницу выращиваем вручную (как после долгого обрыва): старое
+    # поведение ждало бы следующий сигнал весь интервал лестницы, новое —
+    # порог no39-05 (1 с).
+    worker._backoff["embedding"].interval = 30.0
+    task = asyncio.create_task(worker._run_embedding_single())
     try:
-        task = asyncio.create_task(worker._run_embedding_single())
         # петля продолжила БЕЗ сна: немедленный lost-wakeup прогон наступает
         # сразу (не по истечении интервала PENDING_RETRY_SEC).
         deadline = time.monotonic() + 2.0
         while len(calls) < 2 and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
+        # Сигнал УЖЕ потреблён (прогон (B) был), петля держит прерываемое
+        # ожидание поверх неснятой работы — свежая заметка будит её.
+        NoteService(slow, FailingEmbedder()).save(
+            "заметка после ухода петли в ожидание", title="Заметка в ожидании"
+        )
+        worker.notify_embedding_pending()
+        deadline = time.monotonic() + 2.0
+        while len(calls) < 3 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+    finally:
         worker.stop()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-    finally:
-        asyncio.wait_for = orig_wait_for
-    assert len(calls) >= 2
+    assert len(calls) >= 3
     # Второй прогон — немедленный lost-wakeup, много быстрее интервала (1 с):
     # без перепроверки сигнал стирался бы `clear()` и петля ждала бы интервал.
     assert calls[1] - calls[0] < 0.5
-    # И в ожидание события с непустой очередью петля не уходила вовсе.
-    assert slept_with_work == []
+    # Третий — сигнал сквозь прерываемое ожидание: порог no39-05 (1 с),
+    # не лестница (30 с) и не «как раньше» (голый сон на всю лестницу).
+    assert calls[2] - calls[1] < 5.0
 
 
 # --- каркас джоб (lsb-0014-02): поле job в событиях петель --------------------

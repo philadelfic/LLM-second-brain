@@ -912,7 +912,7 @@ _NODES_SWEEP_SELECT = (
 # waits and gets no marker (FR-2.4). The call count is limited by the budget
 # `JOB_NODES_CLASSIFIER_BUDGET`.
 _NODES_CLASSIFY_SELECT = (
-    "SELECT id, title, summary FROM notes "
+    "SELECT id, title, summary, text FROM notes "
     "WHERE namespace = 'default' AND deleted_at IS NULL "
     "AND node_order_at IS NULL AND classified_at IS NULL "
     "AND summary_status = 'ok' AND summary IS NOT NULL AND summary <> '' "
@@ -2282,13 +2282,15 @@ class BackgroundWorker:
                     repair loop (the carrier chooses the calling side — D-4(a)); the
                     loop itself knows nothing of the carriers.
 
-                    `text` — the text the model FAILED on (the processed version the
-                    caller still holds); the fingerprint is taken from it, NOT from
-                    the note's current text: an edit inside the model-call window
-                    must keep the processed version as the quarantine's baseline,
-                    or the edit protocol would never see a mismatch. None (the
-                    default) — the note's current text, as before. A missing note
-                    creates NO row (nothing would ever close it) — `found: False`.
+                    `text` — the text version whose fingerprint becomes the edit
+                    baseline (the processed version the caller still holds): an edit
+                    inside the model-call window must keep the processed version as
+                    the quarantine's baseline, or the edit protocol would never see a
+                    mismatch. The classify sweep passes the NOTE text read for the
+                    attempt, because its model input (title+summary) is not the text a
+                    human edits. None (the default) — the note's current text, as
+                    before. A missing note creates NO row (nothing would ever close
+                    it) — `found: False`.
         """
         self._ensure_job_table()
         masked = self._mask_detail(
@@ -2429,8 +2431,9 @@ class BackgroundWorker:
         """Release the carriers whose note text changed since the freeze (P-17).
 
                     The edit protocol (the design §4.5, "правка текста"): at the
-                    beginning of `process_summary_pending` the frozen carriers of
-                    `operation` are compared by the stored text fingerprint with the
+                    beginning of the carrier's run (`process_summary_pending`,
+                    `process_title_pending`, `_sweep_classifier`) the frozen carriers
+                    of `operation` are compared by the stored text fingerprint with the
                     note's CURRENT text; a mismatch means the reason is gone —
                     `_release_attention(..., "edit")` (which CLOSES the carrier row).
                     A note in the trash goes through the SAME comparison (the JOIN
@@ -3492,6 +3495,50 @@ class BackgroundWorker:
         added["classify"] = self._classify_queue_stat()
         return added
 
+    def _carrier_attention(self, operation: str) -> tuple[int, int | None]:
+        """The frozen note-carriers of an operation: the count and the age of the oldest.
+
+                    The note-carrier rows (`slot = kind = operation`) of the operations
+                    without task rows of their own (`_NOTE_CARRIER_OPS`: summarize,
+                    title, classify — release 3.10.0, P-17/D-4): a frozen note is
+                    EXCLUDED from the `pending` counter (the carrier predicate), so
+                    the carrier row itself is the only place the frozen work lives —
+                    without it the work is invisible in the queue (LSBN-D-36: the
+                    `rounds_exhausted` summarize job stayed `pending` with
+                    `attention_at`, and `queues.summarize` showed nothing).
+
+                    The count — the frozen notes; the age — `now - created_at` of the
+                    oldest carrier (the freeze moment: how long the work has been
+                    waiting for a human). The predicate — the same attention state
+                    everywhere (`status = 'pending'`, `attention_at` set): a released
+                    carrier is closed (`status = 'done'`, `attention_at = NULL`).
+
+        """
+        self._ensure_job_table()
+        with session(self._settings) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c, "
+                "MAX(CAST(strftime('%s','now') AS INTEGER) - "
+                "CAST(strftime('%s', created_at) AS INTEGER)) AS oldest "
+                "FROM worker_jobs WHERE slot = ? AND kind = ? "
+                "AND status = 'pending' AND attention_at IS NOT NULL",
+                (operation, operation),
+            ).fetchone()
+        return int(row["c"]), row["oldest"]
+
+    @staticmethod
+    def _max_age(*ages: int | None) -> int | None:
+        """The oldest of the given ages (the age of a queue's waiting work).
+
+                    The age of a queue is over the work waiting to be done (pending
+                    OR waiting — 3.3.1, LSBN-S-3): the frozen carriers are waiting
+                    work, so their age joins the age of the queue. `None` — nothing
+                    to age (the caller decides the empty state).
+
+        """
+        values = [int(age) for age in ages if age is not None]
+        return max(values) if values else None
+
     def _classify_queue_stat(self) -> dict:
         """The `classify` OPERATION's queue: the `reclass` tasks.
 
@@ -3504,8 +3551,10 @@ class BackgroundWorker:
 
                     `pending` — the tasks the classifier has yet to do;
                     `attention` — the tasks frozen for a human (the same count
-                    the operation's entry of `/health.slots` carries); `waiting`
-                    — the attentioned ones (the framework's shape).
+                    the operation's entry of `/health.slots` carries) PLUS the
+                    frozen classify carriers (the sweep's own note-carrier rows —
+                    LSBN-D-36: the frozen work must be visible in the queue);
+                    `waiting` — the attentioned ones (the framework's shape).
 
         """
         self._ensure_job_table()
@@ -3523,10 +3572,11 @@ class BackgroundWorker:
                 f"FROM worker_jobs WHERE slot IN ({bindings}) AND kind = 'reclass'",
                 slot_values,
             ).fetchone()
-        attention = int(row["attention"])
+        carriers, carrier_oldest = self._carrier_attention("classify")
+        attention = int(row["attention"]) + carriers
         return queue_snapshot(
             row["pending"],
-            row["oldest_pending_sec"],
+            self._max_age(row["oldest_pending_sec"], carrier_oldest),
             waiting=attention,
             attention=attention,
         )
@@ -3563,6 +3613,9 @@ class BackgroundWorker:
                     summarize/title carrier is not the counted work — the carrier
                     predicate (one fragment, `_note_carrier_free_sql`) excludes it
                     from the count and from the age (release 3.10.0, P-17/D-4).
+                    The frozen carriers of the cycle (the summarize and the title
+                    ones) are counted in `attention`/`waiting` — the aggregate must
+                    not hide the work that waits for a human (LSBN-D-36).
         """
         self._ensure_job_table()
         slot_values = self._queue_slot_values(SLOT_SUMMARY, "merge")
@@ -3599,10 +3652,16 @@ class BackgroundWorker:
                 ") AS oldest_pending_sec",
                 (*slot_values, *slot_values, *slot_values),
             ).fetchone()
-        attention = int(row["attention"])
+        carriers, carrier_oldest = self._carrier_attention(SUMMARIZE_JOB)
+        title_carriers, title_carrier_oldest = self._carrier_attention(TITLE_JOB)
+        attention = int(row["attention"]) + carriers + title_carriers
         return queue_snapshot(
             row["pending"],
-            row["oldest_pending_sec"],
+            self._max_age(
+                row["oldest_pending_sec"],
+                carrier_oldest,
+                title_carrier_oldest,
+            ),
             waiting=attention,
             attention=attention,
         )
@@ -3617,6 +3676,10 @@ class BackgroundWorker:
                     (`is_gated` → `gated_queue_stat`, 3.4.1, LSBN-T-29).
                     A note frozen by a title carrier is not the queue's work —
                     the carrier predicate excludes it (release 3.10.0, P-17/D-4).
+                    `attention` — the frozen title carriers (the work that waits
+                    for a human — LSBN-D-36: the frozen work must be visible in
+                    the queue, not only in `/jobs/attention`); `waiting` — the
+                    attentioned ones (the framework's shape).
 
         """
         # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
@@ -3631,7 +3694,13 @@ class BackgroundWorker:
                 f"WHERE title IS NULL AND deleted_at IS NULL "
                 f"AND {_note_carrier_free_sql(TITLE_JOB)}"
             ).fetchone()
-        return queue_snapshot(row["pending"], row["oldest_pending_sec"])
+        carriers, carrier_oldest = self._carrier_attention(TITLE_JOB)
+        return queue_snapshot(
+            row["pending"],
+            self._max_age(row["oldest_pending_sec"], carrier_oldest),
+            waiting=carriers,
+            attention=carriers,
+        )
 
     def _summarize_queue_stat(self) -> dict:
         """The raw snapshot of the summarize queue: the pending summarizations.
@@ -3641,7 +3710,11 @@ class BackgroundWorker:
                     `summary_status='pending'`, `oldest_pending_sec` — their
                     age. A note frozen by a summarize carrier is not the
                     queue's work — the carrier predicate excludes it
-                    (release 3.10.0, P-17/D-4).
+                    (release 3.10.0, P-17/D-4). `attention` — the frozen
+                    summarize carriers (the work that waits for a human —
+                    LSBN-D-36: the frozen work must be visible in the queue,
+                    not only in `/jobs/attention`); `waiting` — the attentioned
+                    ones (the framework's shape).
 
         """
         # The carrier predicate reads worker_jobs (P-17) — ensure the lazily
@@ -3656,7 +3729,13 @@ class BackgroundWorker:
                 "WHERE summary_status = 'pending' AND deleted_at IS NULL "
                 f"AND {_note_carrier_free_sql(SUMMARIZE_JOB)}"
             ).fetchone()
-        return queue_snapshot(row["pending"], row["oldest_pending_sec"])
+        carriers, carrier_oldest = self._carrier_attention(SUMMARIZE_JOB)
+        return queue_snapshot(
+            row["pending"],
+            self._max_age(row["oldest_pending_sec"], carrier_oldest),
+            waiting=carriers,
+            attention=carriers,
+        )
 
     def _merge_queue_stat(self) -> dict:
         """The raw snapshot of the merge queue: the pending merge jobs.
@@ -4661,7 +4740,14 @@ class BackgroundWorker:
                     title carrier (`_quarantine_note`) is not the batch's work — the
                     carrier predicate excludes it from the sample (release 3.10.0,
                     P-17/D-4); the note waits for a human.
+
+                    The edit protocol of the carriers (release 3.10.0, P-17/D-4): at
+                    the BEGINNING the run releases the title carriers whose note text
+                    changed since the freeze (`_release_edited_carriers`,
+                    `reason = edit` — the design §4.5); a released note (its carrier
+                    row closed) is taken by THIS run's sample at once.
         """
+        self._release_edited_carriers(TITLE_JOB)
         if self._summarizer is None:
             return 0
         batch = (
@@ -5522,7 +5608,14 @@ class BackgroundWorker:
                     and the sample excludes it on the next runs, a plain failure keeps
                     it a candidate of the next run (FR-3.2; the fix-cycle 1 review,
                     N-3).
+
+                    The edit protocol of the carriers (release 3.10.0, P-17/D-4): at
+                    the BEGINNING the sweep releases the classify carriers whose note
+                    text changed since the freeze (`_release_edited_carriers`,
+                    `reason = edit` — the design §4.5); a released note (its carrier
+                    row closed) is a candidate of THIS sweep at once.
         """
+        self._release_edited_carriers("classify")
         limit = min(budget, self._settings.job_nodes_classifier_budget)
         if limit <= 0 or self._classifier is None:
             return 0
@@ -5566,15 +5659,16 @@ class BackgroundWorker:
                     meta=getattr(exc, "meta", None),
                 )
                 if quarantined:
-                    # `text` — the model's input (title+summary): the fingerprint
-                    # of the PROCESSED version is the quarantine's baseline.
+                    # The edit-protocol baseline is the NOTE text read for this
+                    # attempt (not the model input title+summary): the human edits
+                    # the note's text, and that edit must release the carrier.
                     self._quarantine_note(
                         "classify",
                         note_id,
                         str(exc.stop_reason),
                         violation=exc.violation,
                         rounds=exc.rounds,
-                        text=text,
+                        text=row["text"],
                     )
                 continue  # no marker: the note is a sweep candidate again
             self._log_slot_call(

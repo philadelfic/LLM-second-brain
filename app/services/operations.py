@@ -572,7 +572,7 @@ def operations_health(
     block: dict[str, dict[str, object]] = {}
     # M-3: ONE snapshot of the repair per call - the eight blocks of one
     # answer cannot show different jobs.
-    repair, defect_counts = _repair_snapshot()
+    repair = _repair_slices()
     for operation in OPERATION_NAMES:
         values, sources = resolve_operation(operation, settings)
         entry: dict[str, object] = {
@@ -584,10 +584,10 @@ def operations_health(
         # LSBN-F-42 (P-23): the repair part of the block (spec 6.9, design
         # 4.7) - the mode of the budget, the window, the rounds of the last
         # job, the counters of the outcomes and the last repair reason.
-        entry.update(_operation_repair(operation, settings, repair))
+        entry.update(_operation_repair(operation, settings, repair[operation]))
         if operation == "summarize":
             # The defects belong to the summary alone (design 4.7).
-            entry["defects"] = _summary_defects(defect_counts)
+            entry["defects"] = _summary_defects(repair[operation]["defects"])
         block[operation] = entry
     # LSBN-D-33 (release 3.10.0): the channel of the decision slot - the
     # decision is not one of the operations of the pipeline (its own env, its
@@ -603,6 +603,17 @@ def operations_health(
 # channel `app.rounds` inherits LOG_LEVEL, so above INFO its records do not
 # reach the reader and the fields of the health freeze (M-2, P-23). The
 # journal stays the observability of the cycle (spec 6.10).
+
+#: The repair fields of the block of an operation (spec 6.9, design 4.7). The
+#: set is fixed: the fields of the block do not change (P-R1) - the counters of
+#: the block are the slice of the slot of the operation, not the global ones.
+REPAIR_FIELDS: tuple[str, ...] = (
+    "counters",
+    "rounds_avg",
+    "rounds_last",
+    "last_repair_reason",
+    "last_repair_detail",
+)
 
 
 def _decision_channel(
@@ -660,30 +671,45 @@ def _last_repair_reason(last: dict[str, object] | None) -> str | None:
     return repair_stats.COUNTER_TRANSPORT
 
 
-def _repair_snapshot() -> tuple[dict[str, object], dict[str, int]]:
-    """The repair part of the snapshot (spec 6.9, design 4.7).
+def _repair_slices() -> dict[str, dict[str, object]]:
+    """The repair part of EVERY operation: the slice of the journal by its slot.
+
+    Release 3.10.0 (P-R1): the block of an operation shows the counters of the
+    jobs of ITS slot (the slot of the journal) - never the global snapshot.
+    The global snapshot is the sum of the slices, so the blocks add up to it.
 
     The counters are the SEVEN outcomes of the CODE
     (`repair_stats.COUNTER_NAMES` - the seventh is `transport`; the fork
-    QA-E-1: the canon of spec 6.9 still names five, the canon is fixed at the
-    gate).
+    QA-E-1: the canon of spec 6.9 still names five, the canon is fixed at
+    the gate).
 
     The snapshot is taken ONCE per `operations_health` call (M-3): the
     counters and the state of the last job are read together, so the eight
-    blocks of one answer cannot show different jobs. Returns the fields of the
-    block and the counts of the violations.
+    blocks of one answer cannot show different jobs.
     """
-    stats = repair_stats.snapshot()
-    last = stats.get("last_job") or None
-    fields: dict[str, object] = {
-        "counters": dict(stats["counters"]),
-        "rounds_avg": stats["avg_rounds"],
-        "rounds_last": int(last["rounds"]) if last else 0,
-        "last_repair_reason": _last_repair_reason(last),
-        "last_repair_detail": last.get("detail") if last else None,
-    }
-    defects = {str(kind): int(count) for kind, count in stats["defects"].items()}
-    return fields, defects
+    slots = repair_stats.snapshot_by_slot()
+    slices: dict[str, dict[str, object]] = {}
+    for operation in OPERATION_NAMES:
+        state = slots.get(operation) or {}
+        last = state.get("last_job") or None
+        counters = state.get("counters") or {}
+        slices[operation] = {
+            # The seven outcomes of the CODE - a slice without a job shows the
+            # zeros: the field set of the block does not change (P-R1).
+            "counters": {
+                name: int(counters.get(name, 0))
+                for name in repair_stats.COUNTER_NAMES
+            },
+            "rounds_avg": state.get("avg_rounds", 0.0),
+            "rounds_last": int(last["rounds"]) if last else 0,
+            "last_repair_reason": _last_repair_reason(last),
+            "last_repair_detail": last.get("detail") if last else None,
+            "defects": {
+                str(kind): int(count)
+                for kind, count in (state.get("defects") or {}).items()
+            },
+        }
+    return slices
 
 
 def _operation_repair(
@@ -735,9 +761,9 @@ def _operation_repair(
     entry["max_rounds"] = spec.max_rounds
     entry["watchdog_sec"] = deadline if kind == "soft" else None
     entry["counters"] = dict(repair["counters"])
-    for key, value in repair.items():
+    for key in REPAIR_FIELDS:
         if key != "counters":
-            entry[key] = value
+            entry[key] = repair[key]
     return entry
 
 
@@ -748,9 +774,8 @@ def _summary_defects(defects: dict[str, int]) -> dict[str, int]:
     that counter does not exist in the branch (the task of the fuse, P-15b),
     so the key is NOT emitted: a zero of a counter nobody writes is a lie. The
     kinds of the violations are the counters of the process
-    (`repair_stats.note_defect`) - the counter is GLOBAL (it counts the
-    violations of every operation); the delta from the canon is declared in
-    the report of the step.
+    (`repair_stats.note_defect`) - the slice of the summary's own slot
+    (P-R1): the violations of another operation are not shown here.
     """
     return dict(defects)
 
