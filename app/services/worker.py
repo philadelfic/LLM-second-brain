@@ -165,6 +165,7 @@ from app.observability import (
 )
 from app.services import history
 from app.services import jobs
+from app.services import repair_stats
 from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
 from app.services.classifier import Classification, ClassificationError, Classifier
 from app.services.decision import SLOT_DECISION, DecisionService
@@ -189,6 +190,7 @@ from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.operations import (
+    GENERATIVE_OPERATIONS,
     OPERATION_REGISTRY,
     breaker_key,
     pause_after,
@@ -931,6 +933,20 @@ _NODES_CLASSIFY_SELECT = (
 _NODES_RECLASS_TAKEABLE = (
     "(n.id IS NULL OR n.deleted_at IS NOT NULL "
     "OR (n.summary_status = 'ok' AND trim(coalesce(n.summary, '')) <> ''))"
+)
+
+# The predicate "the `reclass` task is PARKED" (release 3.10.0, LSBN-D-39):
+# the note is under a FROZEN summarize carrier — its summary is not ready and
+# will not become ready on its own (the carrier waits for a human: the edit of
+# the note or the operator's retry). The task is not the loop's work: it does
+# not occupy the queue's `pending` and the loop does not take it (T-35, D-1:
+# the queue never drained and the GPU idled for 85 minutes). The frozen
+# carrier is ALREADY the attention unit (LSBN-D-36) — the parked task adds no
+# second one. The predicate is DERIVED from the carrier (the same fragment,
+# one SQL in all the places): the release of the carrier un-parks the task
+# without any bookkeeping.
+_NODES_RECLASS_PARKED = (
+    "n.id IS NOT NULL AND NOT " + _note_carrier_free_sql(SUMMARIZE_JOB, "n.id")
 )
 
 
@@ -1999,6 +2015,7 @@ class BackgroundWorker:
             event=event,
             message=message,
             detail=str(exc),
+            exc=exc,
         )
 
     def _log_slot_failure(
@@ -2014,6 +2031,7 @@ class BackgroundWorker:
         candidate_id: int | None = None,
         detail: str | None = None,
         meta: ChatMeta | None = None,
+        exc: BaseException | None = None,
         **extra: object,
     ) -> None:
         """The single point of a slot failure (#39, arch §6.7): an event + the outcome into the journal.
@@ -2030,6 +2048,11 @@ class BackgroundWorker:
                     the summary/title/judge batches) makes the caller release the batch
                     (`break`, the migration retry-later precedent): the work stays pending
                     — the back-off picks it up after the slot returns.
+
+                    `exc` - the domain error behind the failure (LSBN-D-38): the
+                    contract failure of the operation is counted in the counters of
+                    the OWNING operation (the event's slot) - see
+                    `_count_contract_failure`.
         """
         fields: dict[str, object] = {
             "event": event,
@@ -2055,6 +2078,47 @@ class BackgroundWorker:
         # `/health.slots` (`_operation_ok`), not the shared service attribute.
         self._operation_last_ok[slot] = False
         self._note_slot_outcome(job, slot, outcome)
+        # LSBN-D-38: the journal's `off_contract` event is counted in the
+        # counters of the OWNING operation.
+        self._count_contract_failure(slot, outcome, exc)
+
+    def _count_contract_failure(
+        self, slot: str, outcome: SlotOutcome, exc: BaseException | None
+    ) -> None:
+        """Count the contract failure of the operation (release 3.10.0, LSBN-D-38).
+
+                The `off_contract` events of the journal were counted NOWHERE:
+                the counter of `/health.operations` read 0 while the journal
+                showed the failures (T-35, D-2: 13 events, 0 in the metric).
+                The increment goes into the slice of the OWNING operation - the
+                same counters the repair outcomes use (`repair_stats`), so the
+                sum of the blocks stays the global snapshot (P-R1).
+
+                Two exclusions - one event, one increment:
+
+                * the validator crash (`stop_reason = off_contract`) - the repair
+                  cycle counted that job under the same counter (the outcome of
+                  the job): counting it here would double it;
+                * the operations without a repair cycle (`embed`) - their block
+                  of `/health.operations` has no counters (the field set of the
+                  block is fixed, P-R1), and a slice without a block would break
+                  the sum of the blocks.
+
+                `slot` - the breaker key of the operation (the owner of the
+                failure); `outcome` - the slot outcome of the failure;
+                `exc` - the domain error (its `stop_reason` tells the validator
+                crash from a contract quarantine).
+        """
+        if slot not in GENERATIVE_OPERATIONS:
+            return
+        if outcome != SlotOutcome.OFF_CONTRACT:
+            return
+        if (
+            exc is not None
+            and getattr(exc, "stop_reason", None) == repair_stats.COUNTER_OFF_CONTRACT
+        ):
+            return  # the repair cycle counted that job already
+        repair_stats.note_off_contract(slot=slot)
 
     def _log_slot_event(
         self,
@@ -2527,16 +2591,41 @@ class BackgroundWorker:
 
                     Only for a task in attention: outside attention (or without a row) —
                     `released: false` without edits (the REST handle returns 404).
+
+                    The released carrier wakes the loop that owns the work
+                    (release 3.10.0, LSBN-D-39): a released summarize carrier means
+                    the note needs its summary again — the summarize loop must run.
         """
         self._ensure_job_table()
         with session(self._settings) as conn:
             row = conn.execute(
-                "SELECT attention_at FROM worker_jobs WHERE id = ?", (job_id,)
+                "SELECT slot, kind, attention_at FROM worker_jobs WHERE id = ?",
+                (job_id,),
             ).fetchone()
         if row is None or row["attention_at"] is None:
             return {"job_id": job_id, "released": False}
         self._release_attention(job_id, "operator")
+        self._wake_released_carrier(str(row["slot"]), str(row["kind"]))
         return {"job_id": job_id, "released": True, "attempts": 0}
+
+    def _wake_released_carrier(self, slot: str, kind: str) -> None:
+        """The released carrier wakes the loop that owns the work (LSBN-D-39).
+
+                    A released summarize carrier means the note needs its summary
+                    again: the quarantine saved nothing, so the note's
+                    `summary_status` is still `pending` — the summarize loop must
+                    take it. The ready summary wakes the `nodes` loop
+                    (`notify_nodes_pending`), and the `reclass` task of that note
+                    — parked while the carrier stood — runs then.
+
+                    The edit path (V-4) needs no notification: the edit of the note
+                    wakes the summarize loop itself (the note service), and the
+                    release happens inside its run. The operator's handle has no
+                    such notification — without it the released note would wait for
+                    the back-off (up to 15 minutes).
+        """
+        if kind == SUMMARIZE_JOB and slot == kind:
+            self.notify_summary_pending()
 
     def _reset_attention_for_slot(self, slot: str, reason: str) -> int:
         """Clear attention of a slot's tasks (`*` — all); the number cleared.
@@ -3144,6 +3233,33 @@ class BackgroundWorker:
                 (*slot_values, kind, limit),
             ).fetchall()
 
+    def _pending_reclass_jobs(self, limit: int) -> list:
+        """The `reclass` tasks the loop can take NOW (release 3.10.0, LSBN-D-39).
+
+                    The reader of the `reclass` queue with the PARKED tasks
+                    excluded: a task whose note is under a frozen summarize
+                    carrier waits for a human - the loop has no work on it (the
+                    carrier is already the attention unit, LSBN-D-36), and the
+                    task must not burn a slot of the batch on every run.
+
+                    The predicate is derived from the carrier (one SQL fragment
+                    in all the places): the release of the carrier un-parks the
+                    task - no bookkeeping, no drift.
+        """
+        self._ensure_job_table()
+        slot_values = self._queue_slot_values(NODES_JOB, NODES_RECLASS_KIND)
+        bindings = ", ".join("?" * len(slot_values))
+        with session(self._settings) as conn:
+            return conn.execute(
+                "SELECT j.id, j.note_id, j.payload FROM worker_jobs j "
+                "LEFT JOIN notes n ON n.id = j.note_id "
+                f"WHERE j.slot IN ({bindings}) AND j.kind = ? "
+                "AND j.status = 'pending' AND j.attention_at IS NULL "
+                f"AND NOT ({_NODES_RECLASS_PARKED}) "
+                "ORDER BY j.id LIMIT ?",
+                (*slot_values, NODES_RECLASS_KIND, limit),
+            ).fetchall()
+
     def _mark_job_done(self, job_id: int) -> None:
         """Mark a job done (removed from the queue).
 
@@ -3549,7 +3665,10 @@ class BackgroundWorker:
                     pools of the `nodes` job are NOT counted here: they are the
                     nodes job's work (its own key `nodes`).
 
-                    `pending` — the tasks the classifier has yet to do;
+                    `pending` — the tasks the classifier has yet to do; a task
+                    PARKED by a frozen summarize carrier (its note waits for a
+                    human) is NOT counted (release 3.10.0, LSBN-D-39: the queue
+                    never drained — T-35, 85 minutes of an idle GPU);
                     `attention` — the tasks frozen for a human (the same count
                     the operation's entry of `/health.slots` carries) PLUS the
                     frozen classify carriers (the sweep's own note-carrier rows —
@@ -3563,13 +3682,16 @@ class BackgroundWorker:
         with session(self._settings) as conn:
             row = conn.execute(
                 "SELECT "
-                "COALESCE(SUM(status = 'pending'), 0) AS pending, "
-                "COALESCE(SUM(attention_at IS NOT NULL), 0) AS attention, "
-                "MAX(CASE WHEN status = 'pending' "
+                f"COALESCE(SUM(j.status = 'pending' AND NOT ({_NODES_RECLASS_PARKED})"
+                "), 0) AS pending, "
+                "COALESCE(SUM(j.attention_at IS NOT NULL), 0) AS attention, "
+                "MAX(CASE WHEN j.status = 'pending' "
+                f"  AND NOT ({_NODES_RECLASS_PARKED}) "
                 "  THEN CAST(strftime('%s','now') AS INTEGER) - "
-                "  CAST(strftime('%s', created_at) AS INTEGER) END) "
+                "  CAST(strftime('%s', j.created_at) AS INTEGER) END) "
                 "AS oldest_pending_sec "
-                f"FROM worker_jobs WHERE slot IN ({bindings}) AND kind = 'reclass'",
+                "FROM worker_jobs j LEFT JOIN notes n ON n.id = j.note_id "
+                f"WHERE j.slot IN ({bindings}) AND j.kind = 'reclass'",
                 slot_values,
             ).fetchone()
         carriers, carrier_oldest = self._carrier_attention("classify")
@@ -4006,6 +4128,7 @@ class BackgroundWorker:
                 event="area_embed_failed",
                 message="area vectorization failed — records stay pending",
                 detail=str(exc),
+                exc=exc,
                 area=spec.name,
                 count=len(rows),
             )
@@ -4223,6 +4346,7 @@ class BackgroundWorker:
                             candidate_id for candidate_id, _ in alive
                         ],
                         meta=getattr(exc, "meta", None),
+                        exc=exc,
                     )
                     if quarantined:
                         self._quarantine_job(
@@ -4455,6 +4579,7 @@ class BackgroundWorker:
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 self._defer_merge_pair(
                     older_id,
@@ -4489,6 +4614,7 @@ class BackgroundWorker:
                         note_id=note_id,
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
+                        exc=exc,
                     )
                     self._defer_merge_pair(
                         older_id,
@@ -4509,6 +4635,7 @@ class BackgroundWorker:
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 self._note_attempt(
                     job["id"],
@@ -4789,6 +4916,7 @@ class BackgroundWorker:
                     note_id=row["id"],
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 if quarantined:
                     self._quarantine_note(
@@ -4968,6 +5096,7 @@ class BackgroundWorker:
                         note_id=row["id"],
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
+                        exc=exc,
                     )
                     if quarantined:
                         self._quarantine_note(
@@ -5217,6 +5346,7 @@ class BackgroundWorker:
                 note_id=note_id,
                 detail=str(exc),
                 meta=getattr(exc, "meta", None),
+                exc=exc,
             )
             if quarantined:
                 self._quarantine_note(
@@ -5358,6 +5488,7 @@ class BackgroundWorker:
                 detail=str(error) if error is not None else None,
                 domain=failure.get("domain"),
                 slug=failure.get("slug"),
+                exc=error if isinstance(error, BaseException) else None,
             )
 
     def _note_describe_failures(self, job: str) -> None:
@@ -5385,6 +5516,7 @@ class BackgroundWorker:
                 detail=str(error) if error is not None else None,
                 domain=failure.get("domain"),
                 slug=failure.get("slug"),
+                exc=error if isinstance(error, BaseException) else None,
             )
 
     def _auto_move_target(self, result) -> str | None:
@@ -5459,11 +5591,16 @@ class BackgroundWorker:
                     count as progress: the loop goes to sleep on back-off — and when the
                     summary becomes ready, `notify_nodes_pending` from
                     `process_summary_pending` will wake the loop.
+
+                    A task PARKED by a frozen summarize carrier (its note waits for
+                    a human — release 3.10.0, LSBN-D-39) is not taken at all: the
+                    loop has no work on it, and the carrier is already the attention
+                    unit (LSBN-D-36). The release of the carrier un-parks it.
         """
         if limit <= 0:
             return 0
         done = 0
-        for job in self._pending_jobs(NODES_JOB, NODES_RECLASS_KIND, limit):
+        for job in self._pending_reclass_jobs(limit):
             if self._process_reclass_job(int(job["note_id"]), job_id=int(job["id"])):
                 self._mark_job_done(job["id"])
                 done += 1
@@ -5549,6 +5686,7 @@ class BackgroundWorker:
                 detail=str(exc),
                 source="after_merge",
                 meta=getattr(exc, "meta", None),
+                exc=exc,
             )
             if quarantined:
                 self._quarantine_job(
@@ -5657,6 +5795,7 @@ class BackgroundWorker:
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 if quarantined:
                     # The edit-protocol baseline is the NOTE text read for this

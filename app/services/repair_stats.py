@@ -15,7 +15,12 @@ design 4.7:
 - `timeout` - the hard deadline;
 - `budget_eaten_by_reasoning` - the capped auto-retry is exhausted;
 - `off_contract` - a wiring bug (NFR-11): the validator itself failed. It is
-  named so that no outcome is left uncounted (I-9);
+  named so that no outcome is left uncounted (I-9). Since release 3.10.0
+  (LSBN-D-38) the counter also counts the CONTRACT FAILURES of the slot that
+  the repair cycle did not count as a job outcome (the journal's
+  `off_contract` events): the metric read 0 while the journal showed the
+  failures (T-35, D-2). One event - one increment: the validator crash is
+  counted by the job's outcome (`finish_job`) and NOT a second time here.
 - `transport` - a termination the client could not classify (no
   `stop_reason`): a transport failure (auth/unreachable/HTTP 5xx). It is NOT
   a reasoning runaway and NOT a repair quarantine - it has its own name
@@ -123,6 +128,23 @@ def note_defect(kind: str, *, slot: str | None = None) -> None:
     """
     with _LOCK:
         _state(slot).defects[str(kind)] += 1
+
+
+def note_off_contract(*, slot: str | None = None) -> None:
+    """Count one contract failure of a slot (release 3.10.0, LSBN-D-38).
+
+    The journal's `off_contract` events (the slot outcome `off_contract` of a
+    failed call) were NOT counted anywhere: the counter of `/health.operations`
+    read 0 while the journal showed the failures (T-35, D-2). The increment
+    goes into the slice of the OWNING operation - the same counters the repair
+    outcomes use (`finish_job`), so the sum of the blocks of
+    `/health.operations` stays the global snapshot (P-R1).
+
+    `slot` - the slot of the operation that owns the failure (the breaker key
+    of the operation): the block of the operation shows its own failures only.
+    """
+    with _LOCK:
+        _state(slot).counters[COUNTER_OFF_CONTRACT] += 1
 
 
 def note_detail(
