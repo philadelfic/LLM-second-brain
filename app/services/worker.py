@@ -165,6 +165,7 @@ from app.observability import (
 )
 from app.services import history
 from app.services import jobs
+from app.services import repair_stats
 from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
 from app.services.classifier import Classification, ClassificationError, Classifier
 from app.services.decision import SLOT_DECISION, DecisionService
@@ -189,6 +190,7 @@ from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
 from app.services.operations import (
+    GENERATIVE_OPERATIONS,
     OPERATION_REGISTRY,
     breaker_key,
     pause_after,
@@ -1999,6 +2001,7 @@ class BackgroundWorker:
             event=event,
             message=message,
             detail=str(exc),
+            exc=exc,
         )
 
     def _log_slot_failure(
@@ -2014,6 +2017,7 @@ class BackgroundWorker:
         candidate_id: int | None = None,
         detail: str | None = None,
         meta: ChatMeta | None = None,
+        exc: BaseException | None = None,
         **extra: object,
     ) -> None:
         """The single point of a slot failure (#39, arch §6.7): an event + the outcome into the journal.
@@ -2030,6 +2034,11 @@ class BackgroundWorker:
                     the summary/title/judge batches) makes the caller release the batch
                     (`break`, the migration retry-later precedent): the work stays pending
                     — the back-off picks it up after the slot returns.
+
+                    `exc` - the domain error behind the failure (LSBN-D-38): the
+                    contract failure of the operation is counted in the counters of
+                    the OWNING operation (the event's slot) - see
+                    `_count_contract_failure`.
         """
         fields: dict[str, object] = {
             "event": event,
@@ -2055,6 +2064,47 @@ class BackgroundWorker:
         # `/health.slots` (`_operation_ok`), not the shared service attribute.
         self._operation_last_ok[slot] = False
         self._note_slot_outcome(job, slot, outcome)
+        # LSBN-D-38: the journal's `off_contract` event is counted in the
+        # counters of the OWNING operation.
+        self._count_contract_failure(slot, outcome, exc)
+
+    def _count_contract_failure(
+        self, slot: str, outcome: SlotOutcome, exc: BaseException | None
+    ) -> None:
+        """Count the contract failure of the operation (release 3.10.0, LSBN-D-38).
+
+                The `off_contract` events of the journal were counted NOWHERE:
+                the counter of `/health.operations` read 0 while the journal
+                showed the failures (T-35, D-2: 13 events, 0 in the metric).
+                The increment goes into the slice of the OWNING operation - the
+                same counters the repair outcomes use (`repair_stats`), so the
+                sum of the blocks stays the global snapshot (P-R1).
+
+                Two exclusions - one event, one increment:
+
+                * the validator crash (`stop_reason = off_contract`) - the repair
+                  cycle counted that job under the same counter (the outcome of
+                  the job): counting it here would double it;
+                * the operations without a repair cycle (`embed`) - their block
+                  of `/health.operations` has no counters (the field set of the
+                  block is fixed, P-R1), and a slice without a block would break
+                  the sum of the blocks.
+
+                `slot` - the breaker key of the operation (the owner of the
+                failure); `outcome` - the slot outcome of the failure;
+                `exc` - the domain error (its `stop_reason` tells the validator
+                crash from a contract quarantine).
+        """
+        if slot not in GENERATIVE_OPERATIONS:
+            return
+        if outcome != SlotOutcome.OFF_CONTRACT:
+            return
+        if (
+            exc is not None
+            and getattr(exc, "stop_reason", None) == repair_stats.COUNTER_OFF_CONTRACT
+        ):
+            return  # the repair cycle counted that job already
+        repair_stats.note_off_contract(slot=slot)
 
     def _log_slot_event(
         self,
@@ -4006,6 +4056,7 @@ class BackgroundWorker:
                 event="area_embed_failed",
                 message="area vectorization failed — records stay pending",
                 detail=str(exc),
+                exc=exc,
                 area=spec.name,
                 count=len(rows),
             )
@@ -4223,6 +4274,7 @@ class BackgroundWorker:
                             candidate_id for candidate_id, _ in alive
                         ],
                         meta=getattr(exc, "meta", None),
+                        exc=exc,
                     )
                     if quarantined:
                         self._quarantine_job(
@@ -4455,6 +4507,7 @@ class BackgroundWorker:
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 self._defer_merge_pair(
                     older_id,
@@ -4489,6 +4542,7 @@ class BackgroundWorker:
                         note_id=note_id,
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
+                        exc=exc,
                     )
                     self._defer_merge_pair(
                         older_id,
@@ -4509,6 +4563,7 @@ class BackgroundWorker:
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 self._note_attempt(
                     job["id"],
@@ -4789,6 +4844,7 @@ class BackgroundWorker:
                     note_id=row["id"],
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 if quarantined:
                     self._quarantine_note(
@@ -4968,6 +5024,7 @@ class BackgroundWorker:
                         note_id=row["id"],
                         detail=str(exc),
                         meta=getattr(exc, "meta", None),
+                        exc=exc,
                     )
                     if quarantined:
                         self._quarantine_note(
@@ -5217,6 +5274,7 @@ class BackgroundWorker:
                 note_id=note_id,
                 detail=str(exc),
                 meta=getattr(exc, "meta", None),
+                exc=exc,
             )
             if quarantined:
                 self._quarantine_note(
@@ -5358,6 +5416,7 @@ class BackgroundWorker:
                 detail=str(error) if error is not None else None,
                 domain=failure.get("domain"),
                 slug=failure.get("slug"),
+                exc=error if isinstance(error, BaseException) else None,
             )
 
     def _note_describe_failures(self, job: str) -> None:
@@ -5385,6 +5444,7 @@ class BackgroundWorker:
                 detail=str(error) if error is not None else None,
                 domain=failure.get("domain"),
                 slug=failure.get("slug"),
+                exc=error if isinstance(error, BaseException) else None,
             )
 
     def _auto_move_target(self, result) -> str | None:
@@ -5549,6 +5609,7 @@ class BackgroundWorker:
                 detail=str(exc),
                 source="after_merge",
                 meta=getattr(exc, "meta", None),
+                exc=exc,
             )
             if quarantined:
                 self._quarantine_job(
@@ -5657,6 +5718,7 @@ class BackgroundWorker:
                     note_id=note_id,
                     detail=str(exc),
                     meta=getattr(exc, "meta", None),
+                    exc=exc,
                 )
                 if quarantined:
                     # The edit-protocol baseline is the NOTE text read for this
