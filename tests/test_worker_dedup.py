@@ -168,7 +168,7 @@ def test_merge_updates_earlier_and_soft_deletes_later(dim8, caplog) -> None:
     goes into the earlier note (pending for re-vectorisation/re-summarisation),
     the later one — to trash; a repeated run does not merge the pair a second time."""
     texts = ["первая отложенная заметка", "вторая отложенная заметка"]
-    notes = NoteService(dim8, FailingEmbedder())  # save мгновенный
+    notes = NoteService(dim8, FailingEmbedder())  # save is instant
     notes.save(texts[0])
     notes.save(texts[1])
     merged_text = "Объединённая встреча: 12 сентября, 14:00, Браво."
@@ -749,11 +749,11 @@ def test_merge_deferred_warning_carries_loop_numbers(dim8) -> None:
     assert payload["got"] == 0.62
 
 
-# --- пара одного исходника: барьер merge-пути (LSBN-D-14, 3.6.2) --------------
+# --- a pair of one source: the merge-path barrier (LSBN-D-14, 3.6.2) ----------
 
 
 def _origin_parts(notes: NoteService, count: int) -> list[int]:
-    """Части одной нарезки: у всех origin_note_id — id исходника (999)."""
+    """Parts of one split: every origin_note_id is the source id (999)."""
     saved = notes.save_migration_parts(
         999,
         "default",
@@ -768,7 +768,7 @@ def _origin_parts(notes: NoteService, count: int) -> list[int]:
 def _merge_job(
     worker: BackgroundWorker, settings, note_id: int, older_id: int
 ) -> int:
-    """Merge-работа в очереди summary — как её ставит judge-петля."""
+    """The merge job in the summary queue — as the judge loop enqueues it."""
     worker._create_job(
         "summary", "merge", note_id, payload=json.dumps({"older_id": older_id})
     )

@@ -202,7 +202,7 @@ def _run_operation_repair(
 
 
 def _rounds_word(rounds: int | None) -> str:
-    """The Russian plural of «раунд» (the form is unambiguous for 1/2/5)."""
+    """The Russian plural of the word for a round (unambiguous for 1/2/5)."""
     count = rounds or 0
     if count % 10 == 1 and count % 100 != 11:
         return "раунд"

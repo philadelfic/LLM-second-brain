@@ -88,7 +88,7 @@ class TestNormalizeKey:
             ("  ГЗ   МГУ ", "гз мгу"),
             ("Ёлка", "елка"),
             ("ЕЛКА", "елка"),
-            ("уже готово", "уже готово"),  # we do not touch «уже» — it has a «ж», not an «ё»
+            ("уже готово", "уже готово"),  # the first word has no yo-letter — stays untouched
             ("a\tb\n  c", "a b c"),
             ("Хлеб\u00a0и\u00a0соль", "хлеб и соль"),  # NBSP — a space for \s
             ("", ""),
@@ -132,7 +132,7 @@ class TestTrigramSimilarity:
         assert trigram_similarity("ГЗ   МГУ", "гз мгу") == 1.0
 
     def test_close_contexts_above_term_threshold(self) -> None:
-        """The canon case lsb-0008 §3.5: «МГУ» — the close context «студенты МГУ»."""
+        """The canon case lsb-0008 §3.5: the "MGU" term with the close context "MGU students"."""
         assert trigram_similarity("МГУ", "студенты МГУ") >= 0.75
 
     def test_unrelated_and_degenerate(self) -> None:

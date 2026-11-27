@@ -122,8 +122,8 @@ class OutcomeJudge:
 
     The Judge interface (like `FlakyJudge` from
     test_worker_queue_unavailable_models, but with the failure point by the
-    call number): a live answer — "НЕ ДУБЛЬ" (no merges, the judge job is
-    dropped), a failure — `JudgeError` with the `fail_outcome` outcome.
+    call number): a live answer — "not a duplicate" (no merges, the judge job
+    is dropped), a failure — `JudgeError` with the `fail_outcome` outcome.
     """
 
     def __init__(
@@ -301,7 +301,7 @@ def test_summary_abort_mid_batch_counts_done_then_drains(settings) -> None:
 def test_judge_abort_mid_batch_counts_done(settings) -> None:
     """Judge, TIMEOUT on the second position of the batch: the first is dropped (done), the return value is 1.
 
-    The "НЕ ДУБЛЬ" verdict on the first pair — the job is dropped and
+    The "not a duplicate" verdict on the first pair — the job is dropped and
     counted; the second pair failed with TIMEOUT — the batch is aborted, the
     tail (in the batch and behind it) stayed pending.
     """

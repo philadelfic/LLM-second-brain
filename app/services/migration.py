@@ -39,7 +39,7 @@
       eat the attempt budget — waiting is normal, the job's back-off paces it; a
       non-transient one (empty/truncated/off_contract) does;
     - the attempt ceiling = SLOT_MAX_ATTEMPTS: exhausted, the note moves to the
-      ATTENTION state (migration_notes.attention=1, the status 'карантин') — the
+      ATTENTION state (migration_notes.attention=1, the quarantine status) — the
       job stops taking it (the queue stays open: phase=done does NOT fire while
       attentioned notes remain), the operator decides in warnings; nothing is
       lost — the source stays whole in the previous database;
@@ -596,7 +596,7 @@ class MigrationService:
 
                     `attempts` — the count BEFORE this failure (the row's value at
                     the take). On the SLOT_MAX_ATTEMPTS ceiling the note moves to
-                    attention: the status stays 'карантин', the attention flag
+                    attention: the status stays in quarantine, the attention flag
                     takes it out of the taken set, the warnings record tells the
                     operator. Nothing is lost: the source is whole in the previous
                     base.
@@ -667,7 +667,7 @@ class MigrationService:
         immediate freeze of a split that did not converge).
 
                     The attention flag takes the note out of the taken set (the job
-                    stops burning the slots on it), the status stays 'карантин',
+                    stops burning the slots on it), the status stays in quarantine,
                     the cached parts are dropped (a human will re-decide), the
                     warnings record carries the reason. `why` names the cause for
                     the journal line (the attempt-ladder ceiling or the OQ-5

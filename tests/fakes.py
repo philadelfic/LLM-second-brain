@@ -425,7 +425,7 @@ class FixedClassifier:
             return Classification(None, 0.0)
         return self.result
 
-    def close(self) -> None:  # интерфейс-совместимость с ClassificationService
+    def close(self) -> None:  # interface compatibility with ClassificationService
         return None
 
 

@@ -1,4 +1,4 @@
-"""The repair part of `/health.operations` is PER OPERATION (release 3.10.0, Р-1).
+"""The repair part of `/health.operations` is PER OPERATION (release 3.10.0, R-1).
 
 The block of an operation is the slice of the journal of the repair cycle by
 its slot - never the global snapshot (D-32: "only its own state"), and the
@@ -137,7 +137,7 @@ class _ScriptedProvider:
 
 
 def test_two_operations_are_two_slices(settings) -> None:
-    """Р-1: the block of an operation is the slice of ITS slot - the counters
+    """R-1: the block of an operation is the slice of ITS slot - the counters
     of a neighbour never appear in it."""
     _run("summarize")
     _run("title")
@@ -151,7 +151,7 @@ def test_two_operations_are_two_slices(settings) -> None:
 
 
 def test_the_sum_of_the_blocks_is_the_global_snapshot(settings) -> None:
-    """Р-1: the sum of the blocks of the operations is the global snapshot -
+    """R-1: the sum of the blocks of the operations is the global snapshot -
     the global counters are the sum of the slices."""
     _run("summarize")
     _run("summarize", rounds=2)
@@ -167,7 +167,7 @@ def test_the_sum_of_the_blocks_is_the_global_snapshot(settings) -> None:
 
 
 def test_the_average_of_the_rounds_is_the_average_of_the_operation(settings) -> None:
-    """Р-1: the average of the rounds is the average of THAT operation."""
+    """R-1: the average of the rounds is the average of THAT operation."""
     _run("summarize")
     _run("summarize", rounds=3)
     _run("title")
@@ -177,7 +177,7 @@ def test_the_average_of_the_rounds_is_the_average_of_the_operation(settings) -> 
 
 
 def test_the_nested_title_of_a_split_counts_in_the_title(settings) -> None:
-    """Р-1: the nested title of a split source is counted in the `title`
+    """R-1: the nested title of a split source is counted in the `title`
     block - the key is the slot of the journal, not the breaker of the
     split (the known caveat of the breakers is not fixed here)."""
     provider = _ScriptedProvider(
@@ -193,7 +193,7 @@ def test_the_nested_title_of_a_split_counts_in_the_title(settings) -> None:
 
 
 def test_the_defects_of_another_operation_are_not_shown(settings) -> None:
-    """Р-1: the defects under the summary are the violations of the summary
+    """R-1: the defects under the summary are the violations of the summary
     itself - the violations of another operation stay in its own slice."""
     _run("summarize")
     repair_stats.note_defect("too_long", slot="summarize")
@@ -209,7 +209,7 @@ def test_the_defects_of_another_operation_are_not_shown(settings) -> None:
 
 
 def test_the_last_job_is_the_last_job_of_the_operation(settings) -> None:
-    """Р-1: the last job of the block is the last job of THAT operation."""
+    """R-1: the last job of the block is the last job of THAT operation."""
     _run("summarize")
     _run("title")
     block = operations_health(settings)
@@ -221,7 +221,7 @@ def test_the_last_job_is_the_last_job_of_the_operation(settings) -> None:
 
 
 def test_the_field_set_of_the_block_does_not_change(settings) -> None:
-    """Р-1: the set of the fields of the block is the same - only the values
+    """R-1: the set of the fields of the block is the same - only the values
     are the ones of the operation."""
     _run("summarize")
     entry = operations_health(settings)["summarize"]

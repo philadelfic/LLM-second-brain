@@ -134,7 +134,7 @@ def test_the_defects_are_only_of_the_summary(settings):
 def test_the_defects_are_the_kinds_of_the_violations(settings):
     """The composition of the defects is fixed (I-2, M-1/M4).
 
-    Release 3.10.0 (Р-1): the counter of the kinds is counted per slot - the
+    Release 3.10.0 (R-1): the counter of the kinds is counted per slot - the
     block shows the violations of ITS operation, not the violations of the
     whole process.
     """
