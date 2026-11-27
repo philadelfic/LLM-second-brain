@@ -1,22 +1,24 @@
-"""Стартовая проверка LLM-слотов (Фаза 11, решение №5) — main.py lifespan.
+"""Startup check of the LLM slots (Phase 11, decision no. 5) — the main.py lifespan.
 
-Сценарии решения №5: ok → INFO + `last_attempt_ok=True` (/health честен до
-первого реального вызова); auth_failed (401/403) → фатально (SystemExit(2),
-hint про {SLOT}_API_KEY); unreachable/model_missing (сеть/таймаут/5xx/404/
-модель не в списке) → WARN, старт продолжается (NFR-3). Лог-события
-provider_check_started / provider_check_result (слот, провайдер, исход).
+The scenarios of decision no. 5: ok → INFO + `last_attempt_ok=True` (/health is
+honest until the first real call); auth_failed (401/403) → fatal (SystemExit(2),
+a hint about {SLOT}_API_KEY); unreachable/model_missing (network/timeout/5xx/404/
+the model is not in the list) → WARN, the start continues (NFR-3). The log
+events provider_check_started / provider_check_result (slot, provider, outcome).
 
-Два слоя проверки:
-- **хелпер** (`_provider_startup_check`) с MockTransport-клиентами слотов —
-  детерминированные исходы без сети (401/ok/model_missing);
-- **настоящий lifespan** (create_app → init_db → проверка → воркер):
-  loopback:1 — сеть недоступна → WARN и рабочий старт; 401-исход (клиент
-  `check` подменён на auth_failed — маппинг 401→auth_failed уже покрыт
-  тестами LLMClient, пул 2) — SystemExit(2).
+Two layers of the check:
+- **the helper** (`_provider_startup_check`) with MockTransport clients of the
+  slots — deterministic outcomes without the network (401/ok/model_missing);
+- **the real lifespan** (create_app → init_db → check → worker):
+  loopback:1 — the network is unreachable → WARN and a working start; a 401
+  outcome (the `check` client is replaced with auth_failed — the 401→
+  auth_failed mapping is already covered by the LLMClient tests, pool 2) —
+  SystemExit(2).
 
-Релиз 3.10.0 (LSBN-S-21): режима слота нет — он один (`operation`), и
-проверка старта идёт по ОПЕРАЦИЯМ (их клиенты и их адреса), как в режиме
-`operation` 3.9.0. Операция без адреса не входит в контур и не проверяется.
+Release 3.10.0 (LSBN-S-21): there is no slot mode — there is only one
+(`operation`), and the startup check walks the OPERATIONS (their clients and
+their addresses), as in the `operation` mode of 3.9.0. An operation without an
+address is not in the contour and is not checked.
 """
 
 from __future__ import annotations
@@ -51,11 +53,12 @@ OPERATION_ENV: dict[str, str] = {
 
 
 def operation_env_names() -> set[str]:
-    """Имена env операций, кроме `JUDGE_*` (они — имя операции `judge`).
+    """The env names of the operations, except `JUDGE_*` (those are the `judge`
+    operation's names).
 
-    Общее тестовое окружение ставит адреса ВСЕХ операций — здесь нужен
-    контур из трёх (summarize/embed/judge): операция без адреса не входит
-    в контур и не проверяется на старте.
+    The common test environment sets the addresses of ALL operations — here we
+    need the contour of three (summarize/embed/judge): an operation without an
+    address is not in the contour and is not checked at the startup.
     """
     names: set[str] = set()
     for operation in OPERATION_NAMES:
@@ -65,7 +68,7 @@ def operation_env_names() -> set[str]:
 
 
 def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
-    """Settings с переопределёнными env (по умолчанию — тестовое окружение)."""
+    """Settings with the env overridden (by default — the test environment)."""
     for name in operation_env_names():
         monkeypatch.delenv(name, raising=False)
     for name, value in {**OPERATION_ENV, **env}.items():
@@ -77,7 +80,7 @@ def make_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
 
 
 def _ok_handler(model: str):
-    """200 с моделью слота в /api/tags → исход ok."""
+    """A 200 with the slot model in /api/tags → the ok outcome."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
@@ -101,7 +104,7 @@ def _model_of(settings, operation: str) -> str:
 
 
 def _with_mock_operations(settings, **handlers) -> Services:
-    """build_services с MockTransport-клиентами ОПЕРАЦИЙ (проверка без сети)."""
+    """build_services with MockTransport clients of the OPERATIONS (the check without a network)."""
     services = build_services(settings)
     clients = dict(services.operation_clients)
     for operation, handler in handlers.items():
@@ -111,7 +114,7 @@ def _with_mock_operations(settings, **handlers) -> Services:
 
 
 async def _run_lifespan(app) -> None:
-    """Войти и выйти из настоящего lifespan (init_db → проверка → воркер)."""
+    """Enter and exit the real lifespan (init_db → check → worker)."""
     context = app.router.lifespan_context(app)
     await context.__aenter__()
     await context.__aexit__(None, None, None)
@@ -133,14 +136,14 @@ def _started_records(caplog) -> list:
     ]
 
 
-# --- снятый флаг режима: громкий отказ старта (LSBN-S-21) --------------------
+# --- the removed mode flag: a loud start refusal (LSBN-S-21) ------------------
 
 
 def test_the_removed_mode_flag_refuses_the_start(monkeypatch, capsys) -> None:
-    """`SLOT_MODEL=legacy` — отказ старта с объяснением (LSBN-S-21).
+    """`SLOT_MODEL=legacy` — a start refusal with an explanation (LSBN-S-21).
 
-    Режима слота больше нет: контур со старым флагом не должен молча
-    стартовать в другом режиме — он должен сказать, почему не стартует.
+    The slot mode is gone: a contour with the old flag must not silently start
+    in another mode — it must say why it does not start.
     """
     monkeypatch.setenv("SLOT_MODEL", "legacy")
     with pytest.raises(SystemExit) as excinfo:
@@ -156,7 +159,7 @@ def test_the_removed_mode_flag_refuses_the_start(monkeypatch, capsys) -> None:
 def test_any_other_value_of_the_flag_refuses_the_start(
     monkeypatch, capsys, value: str
 ) -> None:
-    """Любое значение флага, кроме `operation`, — отказ старта."""
+    """Any value of the flag except `operation` — a start refusal."""
     monkeypatch.setenv("SLOT_MODEL", value)
     with pytest.raises(SystemExit) as excinfo:
         create_app()
@@ -168,7 +171,7 @@ def test_any_other_value_of_the_flag_refuses_the_start(
 def test_the_accepted_values_of_the_flag_do_not_refuse(
     monkeypatch, value: str | None
 ) -> None:
-    """Пустое значение и `operation` — старт проходит (старый compose не падает)."""
+    """An empty value and `operation` — the start passes (the old compose does not break)."""
     if value is None:
         monkeypatch.delenv("SLOT_MODEL", raising=False)
     else:
@@ -177,7 +180,7 @@ def test_the_accepted_values_of_the_flag_do_not_refuse(
     assert app is not None
 
 
-# --- хелпер проверки: исходы решения №5 --------------------------------------
+# --- the check helper: the outcomes of decision no. 5 -------------------------
 
 
 def test_ok_sets_last_attempt_true_and_logs_info(
@@ -192,7 +195,7 @@ def test_ok_sets_last_attempt_true_and_logs_info(
     )
     with caplog.at_level(logging.INFO, logger="app"):
         asyncio.run(_provider_startup_check(services))
-    # ok → INFO + last_attempt_ok=True: /health честен до первого вызова.
+    # ok → INFO + last_attempt_ok=True: /health is honest until the first call.
     assert services.embedding.last_attempt_ok is True
     assert services.summary.last_attempt_ok is True
     assert services.judge.last_attempt_ok is True
@@ -203,7 +206,7 @@ def test_ok_sets_last_attempt_true_and_logs_info(
     # The names of the check are the names of the OPERATIONS (3.10.0).
     assert {record.slot for record in results} == {"embed", "summarize", "judge"}  # type: ignore[attr-defined]
     assert {record.provider for record in results} == {"ollama"}  # type: ignore[attr-defined]
-    # INFO-лог с деталями слота (слот, провайдер, модель, ключ задан/нет).
+    # The INFO log with the slot details (slot, provider, model, key set or not).
     embed = next(r for r in results if r.slot == "embed")  # type: ignore[attr-defined]
     assert embed.model == _model_of(settings, "embed")  # type: ignore[attr-defined]
     assert embed.api_key is False  # type: ignore[attr-defined]
@@ -213,13 +216,14 @@ def test_ok_sets_last_attempt_true_and_logs_info(
 def test_the_check_walks_only_the_operations_in_use(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Приёмочный критерий П6: проверка обходит ТОЛЬКО операции в работе.
+    """The acceptance criterion P6: the check walks ONLY the operations in use.
 
-                Операция в работе — включена и имеет адрес. Операция без
-                адреса (у выключенной — тоже) не входит в контур: её не
-                проверяют (иначе — шумный WARN об операции, которую контур не
-                зовёт). Второй критерий: никаких групповых клиентов — имена
-                проверки есть только имена ОПЕРАЦИЙ.
+                An operation in use is enabled and has an address. An
+                operation without an address (a disabled one too) is not in
+                the contour: it is not checked (otherwise — a noisy WARN
+                about an operation the contour never calls). The second
+                criterion: no group clients — the only check names are the
+                names of the OPERATIONS.
     """
     settings = make_settings(monkeypatch)
     services = _with_mock_operations(
@@ -231,19 +235,19 @@ def test_the_check_walks_only_the_operations_in_use(
     with caplog.at_level(logging.INFO, logger="app"):
         asyncio.run(_provider_startup_check(services))
     checked = {record.slot for record in _check_records(caplog)}  # type: ignore[attr-defined]
-    # Проверены ровно те операции, у которых есть адрес (в контуре).
+    # Exactly the operations with an address (in the contour) were checked.
     in_use = {
         operation
         for operation in OPERATION_NAMES
         if SlotSpec.for_operation(operation, settings)[0].base_url.strip()
     }
     assert checked == in_use
-    assert checked  # контур не пуст — проверка состоялась
-    # Имён операций без адреса в проверке нет.
+    assert checked  # the contour is not empty — the check happened
+    # The operations without an address are not in the check.
     for operation in OPERATION_NAMES:
         if operation not in in_use:
             assert operation not in checked
-    # Имён слотов-ГРУПП в проверке нет (группы ушли с их слоем).
+    # The GROUP slot names are not in the check (the groups left with their layer).
     for group in ("embedding", "summary", "decision"):
         assert group not in checked
 
@@ -251,7 +255,7 @@ def test_the_check_walks_only_the_operations_in_use(
 def test_auth_failed_is_fatal_with_slot_hint(
     monkeypatch, caplog: pytest.LogCaptureFixture, capsys
 ) -> None:
-    """401/403 → фатальный отказ старта: SystemExit(2) + hint про {SLOT}_API_KEY."""
+    """401/403 → a fatal start refusal: SystemExit(2) + a hint about {SLOT}_API_KEY."""
     settings = make_settings(monkeypatch)
     services = _with_mock_operations(
         settings,
@@ -265,7 +269,7 @@ def test_auth_failed_is_fatal_with_slot_hint(
     assert excinfo.value.code == 2
     stderr = capsys.readouterr().err
     assert "EMBED_API_KEY" in stderr
-    # Исход зафиксирован в логе (аудит) до фатального отказа.
+    # The outcome is logged (audit) before the fatal refusal.
     results = _check_records(caplog)
     assert results and any(
         getattr(record, "outcome", None) == "auth_failed"
@@ -277,19 +281,19 @@ def test_auth_failed_is_fatal_with_slot_hint(
 def test_unreachable_warns_and_continues(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Сеть/таймаут → WARN, старт продолжается (NFR-3): исключения нет.
+    """Network/timeout → WARN, the start continues (NFR-3): no exception.
 
-    Настоящие клиенты на loopback:1 (guaranteed refused) — исход
-    unreachable для всех трёх проверяемых операций; приёмка пула 4 (уточнение
-    брифа §1.5): last_attempt_ok не трогается — семантика NFR-4 «исход
-    последней РЕАЛЬНОЙ попытки», стартовый GET живости не считается;
-    деградация видна в WARN-логах старта, первый реальный вызов поставит
-    False/True сам.
+    The real clients on loopback:1 (guaranteed refused) — the unreachable
+    outcome for all three checked operations; the acceptance pool 4 (the
+    brief §1.5 refinement): last_attempt_ok is not touched — the NFR-4
+    semantics of "the outcome of the last REAL attempt", the startup
+    liveness GET does not count; the degradation is visible in the WARN
+    logs of the start, the first real call will set False/True itself.
     """
-    settings = make_settings(monkeypatch)  # TEST_ENV: все адреса на 127.0.0.1:1
+    settings = make_settings(monkeypatch)  # TEST_ENV: all addresses at 127.0.0.1:1
     services = build_services(settings)
     with caplog.at_level(logging.INFO, logger="app"):
-        asyncio.run(_provider_startup_check(services))  # не бросает
+        asyncio.run(_provider_startup_check(services))  # does not raise
     results = _check_records(caplog)
     assert len(results) == 3
     assert {record.outcome for record in results} == {"unreachable"}  # type: ignore[attr-defined]
@@ -304,7 +308,7 @@ def test_unreachable_warns_and_continues(
 def test_model_missing_warns_and_continues(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Модели слота нет в /api/tags → WARN (ловим опечатку), не фатально."""
+    """The slot model is not in /api/tags → WARN (we catch a typo), not fatal."""
     settings = make_settings(monkeypatch)
     services = _with_mock_operations(
         settings,
@@ -328,8 +332,8 @@ def test_model_missing_warns_and_continues(
 def test_di_assembly_without_slot_clients_is_noop(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """DI-сборка без клиентов слотов (фейковые сервисы):
-    проверка — заглушка ok, ни сети, ни событий (бриф §3)."""
+    """A DI assembly without the slot clients (fake services):
+    the check is an ok stub — no network, no events (the brief §3)."""
     settings = make_settings(monkeypatch)
     services = dataclasses.replace(
         build_services(settings),
@@ -341,30 +345,30 @@ def test_di_assembly_without_slot_clients_is_noop(
     assert _started_records(caplog) == []
 
 
-# --- настоящий lifespan: порядок init_db → проверка → воркер -------------------
+# --- the real lifespan: the order init_db → check → worker ---------------------
 
 
 def test_lifespan_unreachable_warns_and_starts(
     monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Сеть недоступна (loopback:1): WARN по операциям, сервис стартует."""
+    """The network is unreachable (loopback:1): WARN per operation, the service starts."""
     app = create_app(make_settings(monkeypatch))
     with caplog.at_level(logging.INFO, logger="app"):
         asyncio.run(_run_lifespan(app))
     events = {getattr(record, "event", None) for record in caplog.records}
     assert "provider_check_started" in events
     assert "provider_check_result" in events
-    assert "startup" in events  # «service started» — старт продолжился
+    assert "startup" in events  # "service started" — the start continued
     assert {record.outcome for record in _check_records(caplog)} == {  # type: ignore[attr-defined]
         "unreachable"
     }
 
 
 def test_lifespan_auth_failed_is_fatal(monkeypatch, capsys) -> None:
-    """lifespan: auth_failed операции → SystemExit(2) с hint.
+    """lifespan: an auth_failed operation → SystemExit(2) with a hint.
 
-    Маппинг 401/403 → auth_failed покрыт тестами клиента (пул 2);
-    здесь проверяется проводка lifespan: фатальный исход роняет старт.
+    The 401/403 → auth_failed mapping is covered by the client tests (pool 2);
+    here the lifespan wiring is checked: the fatal outcome drops the start.
     """
     monkeypatch.setattr(LLMClient, "check", lambda self: CHECK_AUTH_FAILED)
     app = create_app(make_settings(monkeypatch))
@@ -375,11 +379,11 @@ def test_lifespan_auth_failed_is_fatal(monkeypatch, capsys) -> None:
 
 
 def test_lifespan_ok_initializes_health(monkeypatch) -> None:
-    """ok по операциям → last_attempt_ok=True у сервисов сразу при старте.
+    """ok per operation → last_attempt_ok=True on the services right at the start.
 
-    check подменён на постоянный ok (детальные исходы покрыты тестами
-    клиента, пул 2) — здесь проводка lifespan: /health-носители
-    инициализируются до первого реального вызова.
+    check is replaced with a constant ok (the detailed outcomes are covered by
+    the client tests, pool 2) — here the lifespan wiring: the /health carriers
+    are initialized before the first real call.
     """
     monkeypatch.setattr(LLMClient, "check", lambda self: CHECK_OK)
     app = create_app(make_settings(monkeypatch))
