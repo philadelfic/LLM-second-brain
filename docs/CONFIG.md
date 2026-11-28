@@ -337,10 +337,55 @@ nothing.
 | `DEDUP_SIMILARITY` | `0.92` | "duplicate" cosine threshold |
 | `DEDUP_CANDIDATE_TOP_N` | `3` | cosine candidates for the dedup judge |
 | `DEDUP_CANDIDATE_SIMILARITY` | `0.80` | candidate lower threshold |
+| `DEDUP_ACTION_MODE` | `binary` | the dedup judge mode: `binary` (one `is_text_duplicate` question, merge/nothing — the behavior of 3.9) or `multilabel` (LSBN-F-31: four questions of the `judge_actions` group, the action merge/link/nothing derived by the code rules) |
+| `DEDUP_ACTION_DAILY_LIMIT` | `20` | the day quota of the AUTO-actions (`merge` + `link`) per calendar UTC day; above it the pair is journaled `dedup_deferred` and NO data changes (the remaining candidates of the note are not judged) |
 | `RRF_K` | `60` | RRF merge constant |
 | `SNIPPET_CHARS` | `120` | snippet length in search output |
 | `MAX_GET_BATCH` | `20` | max ids in one `memory_get` |
 | `RANKING_BOOSTS_ENABLED` | `true` | the boosts of the ranking (title / freshness / links) |
+
+### The dedup judge modes (3.10.0, LSBN-F-31)
+
+`DEDUP_ACTION_MODE` switches the dedup judge; the flip is env + restart, the
+default stays `binary` until the release gate (the owner's word).
+
+- `binary` — the 3.9 behavior bit-in-bit: one `is_text_duplicate` question on
+  the decision slot, the `dedup_judge` journal event, the action is
+  `merge` (a duplicate) or `nothing`; the generative fallback per the #39
+  contract.
+- `multilabel` — the four questions of the `judge_actions` group
+  (`same_entity`, `facts_match`, `contradicts`, `complements`, all in the
+  `log` threshold mode — no gate, the probabilities are journaled only) in
+  ONE decision call; the action is derived by the code rules:
+  - `merge` — same entity, matching facts, no contradiction (the only merge
+    branch; the existing `summary/merge` job, the 1500-note limit is spent);
+  - `link` — the same entity with different facts: `kind='conflict'` when
+    the texts contradict (the conflict priority over the duplicate: a
+    "duplicate by subject + contradiction" pair is NEVER merged), else
+    `kind='related'` ("complements" is a case of `related`); the texts of
+    both notes stay untouched;
+  - `nothing` — everything else; an inconsistent answer set (`same_entity`
+    false while `facts_match`/`contradicts` true) is journaled
+    `dedup_uncertain` and changes NO data.
+
+The quota (`DEDUP_ACTION_DAILY_LIMIT`) caps the auto-actions (`merge` +
+`link`) per UTC day; the rank of a pair only orders, it never gates — the
+cosine floor (`DEDUP_CANDIDATE_SIMILARITY`, 0.80) stays the only pre-judge
+threshold, and no numeric threshold on a probability exists. A spent quota
+journals `dedup_deferred`, the pair closes as processed, and the remaining
+candidates of the note are not judged (an answer that cannot apply is not
+paid for). The counter is in-process: a restart resets it (the journal keeps
+the history). The candidate walk stops at the first non-`nothing` action.
+
+Observability: every judged pair gets one `dedup_action` journal record (the
+four answers with their probabilities, the action, the kind, the rank, the
+mode, the `fallback` sign, the quota remainder); `/health.operations.decision`
+carries `actions` (`merge`/`conflict`/`related`/`nothing`/`uncertain`/
+`deferred`), `daily_limit` and `used_today` next to the D-33 fields.
+
+Rollback: set `DEDUP_ACTION_MODE=binary` and restart. The written
+`conflict`/`related` links stay — they are data, not a cache; the links
+survive the background recompute (the sticky kinds, the F-28 contract).
 
 ### Listings (3.1)
 
