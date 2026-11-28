@@ -1493,13 +1493,21 @@ class NoteService:
             # links keeps ONE row per pair (PK note_a<note_b) — the canon
             # "the highest priority mention > entities > cosine": a pair conflict
             # is resolved by a priority upsert (as in LinksService), not IGNORE.
+            # LSBN-F-28 (FR-28.1): the judged kind `conflict` (5) outranks every
+            # mechanical kind in BOTH CASE arms - without it a conflict row in
+            # either operand falls into ELSE 1 and a mechanical candidate would
+            # DOWNGRADE it (the judged kinds are not inherited by the parts,
+            # so today the arm is defense in depth - the split must never be
+            # the place that smooths a conflict away).
             _kind_upsert = (
                 "INSERT INTO links (note_a, note_b, kind, score) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(note_a, note_b) DO UPDATE SET "
                 "kind = excluded.kind, score = excluded.score "
-                "WHERE (CASE excluded.kind WHEN 'mention' THEN 3 "
+                "WHERE (CASE excluded.kind WHEN 'conflict' THEN 5 "
+                "WHEN 'mention' THEN 3 "
                 "WHEN 'entities' THEN 2 ELSE 1 END) "
-                "> (CASE links.kind WHEN 'mention' THEN 3 "
+                "> (CASE links.kind WHEN 'conflict' THEN 5 "
+                "WHEN 'mention' THEN 3 "
                 "WHEN 'entities' THEN 2 ELSE 1 END)"
             )
             for part in created:
