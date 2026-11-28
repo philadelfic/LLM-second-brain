@@ -55,7 +55,13 @@ import os
 from pathlib import Path
 
 from app.config import MAX_NOTE_CHARS_DEFAULT, ConfigError
-from app.services.decision import DECISION_KINDS, DecisionQuestion
+from app.services.decision import (
+    DECISION_KINDS,
+    THRESHOLD_MODES,
+    THRESHOLD_MODE_GATE,
+    DecisionQuestion,
+)
+from app.services.dedup_actions import JUDGE_ACTIONS_GROUP, QUESTION_NAMES
 
 
 def _build_decision_questions(
@@ -66,7 +72,11 @@ def _build_decision_questions(
             The validation is fatal (`ConfigError`, the `judge_system` markers
             precedent): an unknown `kind`, an empty name/text, a `choice` without
             labels or criteria, a name duplicate in a group, more questions in a group
-            than `DECISION_MAX_QUESTIONS`, a `threshold` outside 0..1. Returns
+            than `DECISION_MAX_QUESTIONS`, a `threshold` outside 0..1, an unknown
+            `threshold_mode` (LSBN-F-31: `gate` | `log`; a `threshold` on a `log`
+            question is legal and ignored by the gate). The `judge_actions` group
+            must carry exactly the four fixed questions (LSBN-F-31: the code rules
+            read the answers by name - a renamed subset breaks them). Returns
             `group -> tuple[DecisionQuestion]`.
 
     """
@@ -126,6 +136,15 @@ def _build_decision_questions(
                     raise ConfigError(
                         f"decision question «{name}»: threshold {value} is out of 0..1"
                     )
+            # LSBN-F-31: `gate` | `log`; an unknown value is a fatal wiring
+            # error (the `kind` precedent). A `threshold` next to `log` is
+            # legal and never applied (the gate short-circuits earlier).
+            threshold_mode = item.get("threshold_mode", THRESHOLD_MODE_GATE)
+            if threshold_mode not in THRESHOLD_MODES:
+                raise ConfigError(
+                    f"decision question «{name}»: unknown threshold_mode "
+                    f"«{threshold_mode}» — one of " + ", ".join(THRESHOLD_MODES)
+                )
             built.append(
                 DecisionQuestion(
                     name=name,
@@ -134,7 +153,19 @@ def _build_decision_questions(
                     labels=labels,
                     criteria=dict(criteria) if criteria else None,
                     threshold=float(threshold) if threshold is not None else None,
+                    threshold_mode=threshold_mode,
                 )
+            )
+        # LSBN-F-31: the multilabel judge group's composition is fixed by the
+        # code (dedup_actions.QUESTION_NAMES) - the built-in and a file
+        # override alike. A group without `complements` (a renamed/dropped
+        # question) cannot serve the action rules.
+        if str(group) == JUDGE_ACTIONS_GROUP and {
+            question.name for question in built
+        } != set(QUESTION_NAMES):
+            raise ConfigError(
+                f"decision questions group «{group}»: must contain exactly "
+                "the questions " + ", ".join(QUESTION_NAMES) + " (LSBN-F-31)"
             )
         result[str(group)] = tuple(built)
     return result
@@ -534,6 +565,68 @@ BUILTIN_DECISION_QUESTIONS: dict[str, tuple[dict, ...]] = {
             "criteria": {
                 "true": "both texts carry the same fact with matching details",
                 "false": "the texts differ in facts, details or intent",
+            },
+        },
+    ),
+    # LSBN-F-31: the multilabel judge - four `noul` questions about a pair,
+    # ALL in the `log` threshold mode (the probabilities rank the day's pairs;
+    # no gate - an "uncertain" answer must not kill the call). The composition
+    # is validated against dedup_actions.QUESTION_NAMES; the file
+    # `decision_questions.json` overrides the group WHOLE (like `judge`),
+    # keeping the same four names. The texts are EN, impersonal.
+    "judge_actions": (
+        {
+            "name": "same_entity",
+            "text": (
+                "Are TEXT 1 and TEXT 2 about the same entity or topic - the "
+                "same subject matter, not merely a related one?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "both texts are about the same entity or topic",
+                "false": "the texts are about different entities or topics",
+            },
+        },
+        {
+            "name": "facts_match",
+            "text": (
+                "Do the two texts state the same facts - matching details, "
+                "numbers, dates, statuses or configs restated in other words "
+                "rather than new ones?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "both texts carry the same facts with matching details",
+                "false": "each text carries facts the other does not",
+            },
+        },
+        {
+            "name": "contradicts",
+            "text": (
+                "Do the two texts contradict each other - does one state a "
+                "fact the other denies (a different value, status, date or "
+                "outcome)?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "a fact stated by one text is denied by the other",
+                "false": "no fact of one text is denied by the other",
+            },
+        },
+        {
+            "name": "complements",
+            "text": (
+                "Does one text add essential facts the other lacks, so that "
+                "together they cover more than either does alone?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "one text adds essential facts absent from the other",
+                "false": "neither text adds essential facts to the other",
             },
         },
     ),

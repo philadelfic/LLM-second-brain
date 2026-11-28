@@ -40,6 +40,10 @@ FACTS_MATCH = "facts_match"
 CONTRADICTS = "contradicts"
 COMPLEMENTS = "complements"
 
+#: The name of the multilabel judge group in the question registry (the
+#: binary `judge` group stays untouched - both modes run on one build).
+JUDGE_ACTIONS_GROUP = "judge_actions"
+
 #: The required make-up of the `judge_actions` group, in the normative order.
 #: The registry validates a group (built-in or file-override) against this
 #: tuple: the code rules below cannot work on a renamed subset.
