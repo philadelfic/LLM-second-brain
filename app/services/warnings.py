@@ -64,6 +64,11 @@ WARNINGS_JOB = "warnings"
 # The last two are introduced by #32, but the values are fixed here.
 KIND_NOTE_MISPLACED = "note_misplaced"
 KIND_NOTE_NO_NODE = "note_no_node"
+# LSBN-F-28 (FR-28.8): the conflict pair's review candidate for the human -
+# two notes about the same thing whose facts diverge; lives until a manual
+# resolution (OQ-1: no automatic resolution - that would be the very
+# smoothing this task forbids).
+KIND_NOTE_CONFLICT = "note_conflict"
 KIND_TERM_CONTEXTS_EXCESS = "term_contexts_excess"
 KIND_TERM_CONTEXT_CLUSTER = "term_context_cluster"
 
