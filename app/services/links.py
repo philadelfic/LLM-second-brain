@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.config import Settings
 from app.services import jobs
+from app.services.dedup_actions import LINK_CONFLICT, LINK_RELATED
 from app.services.jobs import JobSpec, queue_snapshot
 from app.services.search import SearchService
 from app.storage import vectors
@@ -65,7 +66,24 @@ if TYPE_CHECKING:  # annotations only: no runtime dependency on the worker
 
 # The link-kind priority: a note pair stores ONE row - the kind with the
 # highest priority wins (arch §3.2: mention > entities > cosine).
-_KIND_PRIORITY = {"mention": 3, "entities": 2, "cosine": 1}
+# LSBN-F-31 (the F-28 surface): the judge's kinds outrank every mechanical
+# kind - `conflict` (a fact contradiction the judge found, 5) and `related`
+# (the same entity with different facts, 4). Registration here is MANDATORY
+# for any new kind: `_merge_kind`/`_prefer` index the dict directly, so an
+# unregistered kind crashes the background `links` job with a KeyError and
+# the pair is lost at the first recompute.
+_KIND_PRIORITY = {
+    "conflict": 5,
+    "related": 4,
+    "mention": 3,
+    "entities": 2,
+    "cosine": 1,
+}
+
+# The kinds ONLY the judge writes (LSBN-F-31 6.1): the writer validates the
+# kind against this set - a foreign name is a loud error before any row is
+# touched, never a silent write.
+_JUDGED_KINDS = frozenset({LINK_CONFLICT, LINK_RELATED})
 
 # Significant words (arch §3.3): lowercase; the tokens are latin/digits/hyphen
 # query takes up to the _FTS_MAX_WORDS longest words - a query cost cap
@@ -523,6 +541,46 @@ class LinksService:
 
     #--- level 1: the computation and hygiene ---------------------------------------
 
+    def store_judged_pair(
+        self, note_id_1: int, note_id_2: int, kind: str, score: float
+    ) -> None:
+        """Write the judge's verdict on a pair as a link row (LSBN-F-31, 6.1).
+
+                    One transaction: the canonical order `note_a < note_b`, the upsert
+                    by the primary key with the "kind is never downgraded" rule
+                    (`_merge_kind`: an existing `conflict` survives a `related`
+                    verdict, an existing `cosine`/`mention` row is RAISED to the
+                    judged kind; at an equal priority the fresh verdict wins and
+                    refreshes the score). `score` - the pair's rank (FR-31.7). The
+                    `links_at` markers of both notes are NOT reset here: the
+                    background recompute keeps the row on its own schedule (the
+                    judged kinds are sticky, see `_resolve_pairs`).
+
+                    The kind is validated BEFORE any write: only the judged kinds
+                    (`conflict`/`related`) are writable here - a foreign name is a
+                    development error (`ValueError`), not a silent row.
+        """
+        if kind not in _JUDGED_KINDS:
+            raise ValueError(
+                f"store_judged_pair: kind {kind!r} is not a judged kind - "
+                "one of " + ", ".join(sorted(_JUDGED_KINDS))
+            )
+        note_a, note_b = sorted((int(note_id_1), int(note_id_2)))
+        with session(self._settings) as conn, transaction(conn):
+            row = conn.execute(
+                "SELECT kind, score FROM links WHERE note_a = ? AND note_b = ?",
+                (note_a, note_b),
+            ).fetchone()
+            stored = (row["kind"], row["score"]) if row is not None else None
+            merged_kind, merged_score = _merge_kind(stored, (kind, score))
+            conn.execute(
+                "INSERT INTO links (note_a, note_b, kind, score) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(note_a, note_b) DO UPDATE SET "
+                "kind = excluded.kind, score = excluded.score",
+                (note_a, note_b, merged_kind, merged_score),
+            )
+
     def compute_for_note(self, note_id: int) -> int:
         """Recompute one note's level-1 links; return the row count.
 
@@ -631,6 +689,10 @@ class LinksService:
                     without a ready vector the link is not lost - it waits for the vector
                     (arch §3.3).
 
+                    LSBN-F-31 (the F-28 stickiness contract): a judge-recorded pair
+                    (`conflict`/`related`) is kept regardless of the mechanical votes -
+                    the judge is the only side that can confirm such a pair.
+
         """
         kept: dict[int, tuple[str, float | None]] = {}
         # (a) the pairs the note finds itself - merged with the stored kind.
@@ -643,6 +705,16 @@ class LinksService:
             neighbour = self._neighbour_state(conn, other_id)
             if neighbour is None:
                 continue  # the neighbor is physically deleted: the hygiene will remove the orphaned row
+            if stored[0] in _JUDGED_KINDS:
+                # LSBN-F-31 (the F-28 stickiness contract, FR-28.3): a pair
+                # the judge recorded is STICKY - kept even when neither
+                # mechanical side confirms it and the cosine is computable
+                # (`_neighbour_kind` knows only mention/entities/cosine, so
+                # without this branch the verdict row would die at the first
+                # recompute of either note). The row leaves only through the
+                # hygiene (the neighbor physically deleted).
+                kept[other_id] = stored
+                continue
             if neighbour["links_at"] is None or neighbour["deleted_at"] is not None:
                 kept[other_id] = stored  # the neighbor awaits recomputation / is in trash - we keep it
                 continue
