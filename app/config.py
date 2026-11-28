@@ -612,6 +612,15 @@ class Settings(BaseSettings):
     history_retention_days: int = 0
     history_delta_inline_max: int = 2048
 
+    # --- the trash retention (LSBN-F-29, 3.10.0) ---------------------------
+    # TRASH_RETENTION_DAYS — the days a USER-deleted note stays in the trash
+    # before the cleanup job purges it (the note, its chunks, its vectors and
+    # its FTS rows — the physical deletion). 0 — keep the trash forever (no
+    # cleanup). The merge-absorbed notes (`deleted_source='merge'`) are NEVER
+    # purged: the cleanup predicate is strict — only 'user'. The range is
+    # 0..3650.
+    trash_retention_days: int = 30
+
     # --- area flags (No40, 3.2.0) ----------------------------------
     # AREA_*_ENABLED — the operator switch of an area (default "on",
     # FR-1.1/FR-1.2): a disabled area serves no MCP handles, its section and
@@ -1308,6 +1317,16 @@ class Settings(BaseSettings):
         need_low("history_max_versions", self.history_max_versions, 0)
         need_low("history_retention_days", self.history_retention_days, 0)
         need_low("history_delta_inline_max", self.history_delta_inline_max, 1)
+
+        # --- the trash retention (LSBN-F-29): 0 = keep the trash forever; the
+        # upper bound is 10 years (3650 days) — a longer life is a typo, not a
+        # policy.
+        need_low("trash_retention_days", self.trash_retention_days, 0)
+        if self.trash_retention_days > 3650:
+            errors.append(
+                "  - trash_retention_days: максимум 3650 дней, получено "
+                f"{self.trash_retention_days}"
+            )
 
         # --- backup (NFR-3) ---
         need_low("backup_interval_sec", self.backup_interval_sec, 1)
