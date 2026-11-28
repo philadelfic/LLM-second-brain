@@ -378,9 +378,14 @@ candidates of the note are not judged (an answer that cannot apply is not
 paid for). The counter is in-process: a restart resets it (the journal keeps
 the history). The candidate walk stops at the first non-`nothing` action.
 
-Observability: every judged pair gets one `dedup_action` journal record (the
-four answers with their probabilities, the action, the kind, the rank, the
-mode, the `fallback` sign, the quota remainder); `/health.operations.decision`
+Observability: every judged pair gets one journal record — `dedup_action`
+(the four answers with their probabilities, the action, the kind, the rank,
+the mode, the `fallback` sign, the quota remainder) EXCEPT the conflict pair
+(LSBN-F-28, OQ-6): its single record is `dedup_conflict` (the pair, the
+cosine, the class, the same four answers, the P(contradicts) convenience
+field, the rank, the initiator, the answer source). An unapplied action
+(a spent quota) is not silent: `dedup_deferred` names the `action` and the
+`link_kind` that did not apply. `/health.operations.decision`
 carries `actions` (`merge`/`conflict`/`related`/`nothing`/`uncertain`/
 `deferred`), `daily_limit` and `used_today` next to the D-33 fields.
 

@@ -208,7 +208,6 @@ from app.services.slot_breaker import SlotBreaker
 from app.services.slot_budget import slot_config_fingerprint
 from app.services.slot_outcome import SlotOutcome, outcome_of
 from app.services.validators import Violation
-from app.services.warnings import KIND_NOTE_CONFLICT
 
 if TYPE_CHECKING:  # a DI annotation only: warnings → worker, no cycle
     from app.services.warnings import WarningsService
@@ -279,6 +278,13 @@ NODES_RECLASS_KIND = "reclass"
 #: The deferred merge pair's warning kind (LSBN-F-23, p. 6): within 2 rounds
 #: the model gave no full coverage — both notes are alive; the pair awaits attention.
 MERGE_DEFERRED_WARNING = "merge_deferred"
+
+#: The conflict pair's warning kind (LSBN-F-28, FR-28.8): the human's review
+#: candidate — two notes about the same thing whose facts diverge; lives until
+#: a manual resolution. The canonical constant is `warnings.KIND_NOTE_CONFLICT`;
+#: the value is duplicated here (the MERGE_DEFERRED_WARNING precedent): the
+#: worker keeps its warnings surface annotation-only — no runtime import.
+NOTE_CONFLICT_WARNING = "note_conflict"
 
 # The pair attempt counter and the "needs attention" state (#39, arch §6.8):
 # non-transient outcomes freeze the pair — the task stops being taken
@@ -4493,12 +4499,16 @@ class BackgroundWorker:
                             note_id, older_id, str(link_kind), pair_rank
                         )
                         if str(link_kind) == LINK_CONFLICT:
-                            # LSBN-F-28 (FR-28.7): the conflict pair's SINGLE
-                            # journal record (OQ-6 - no `dedup_action`
-                            # duplicate): the pair, the cosine, the class, the
-                            # "contradicts" probability if the source gave one,
-                            # the rank, the initiator and the answer source. No
-                            # note texts here - id fields only.
+                            # LSBN-F-28 (FR-28.7 + the review fix): the
+                            # conflict pair's SINGLE journal record (OQ-6 - no
+                            # `dedup_action` duplicate): the pair, the cosine,
+                            # the class, the four answers with their
+                            # probabilities (the whole verdict travels with the
+                            # record - the P(contradicts) alone would lose the
+                            # rest when the gate revisits OQ-6), the "contradicts"
+                            # probability if the source gave one, the rank, the
+                            # initiator and the answer source. No note texts
+                            # here - id fields only.
                             logging.getLogger("app").info(
                                 "dedup: conflict pair - both notes kept, "
                                 "a manual review is needed",
@@ -4509,6 +4519,7 @@ class BackgroundWorker:
                                     "candidate_id": older_id,
                                     "cosine": cosine_value,
                                     "class": "conflict",
+                                    "answers": dict(pair_answers),
                                     "probability": (
                                         self._contradicts_probability(pair_answers)
                                     ),
@@ -4967,7 +4978,7 @@ class BackgroundWorker:
         }
         try:
             self._warnings.open(
-                KIND_NOTE_CONFLICT,
+                NOTE_CONFLICT_WARNING,
                 "note",
                 subject_id,
                 "в памяти конфликт: две заметки об одном, факты расходятся — "
@@ -4980,7 +4991,7 @@ class BackgroundWorker:
                 extra={
                     "event": "warning_open_failed",
                     "job": JUDGE_JOB,
-                    "kind": KIND_NOTE_CONFLICT,
+                    "kind": NOTE_CONFLICT_WARNING,
                     # The same field semantics as the merge_deferred event:
                     # older_id - the pair's earlier side (the smaller id, the
                     # warning's subject), note_id - the later one.
@@ -5168,6 +5179,13 @@ class BackgroundWorker:
                                 "job": JUDGE_JOB,
                                 "note_id": note_id,
                                 "candidate_id": candidate_id,
+                                # LSBN-F-28 (the review fix): the DEFERRED
+                                # action is named too - an unapplied conflict
+                                # leaves its class in the journal even though
+                                # no `dedup_conflict` record exists (nothing
+                                # was applied).
+                                "action": action,
+                                "link_kind": result.link_kind,
                                 "rank": result.rank,
                                 "quota_left": dedup_stats.quota_left(limit),
                             },
@@ -5197,15 +5215,11 @@ class BackgroundWorker:
                 },
             )
             if result.verdict:
-                return (
-                    candidate_id,
-                    cosine_value,
-                    MERGE,
-                    None,
-                    0.0,
-                    {},
-                    self._answer_source(result),
-                )
+                # The binary path's answer source is never consumed (the
+                # conflict branch - the only reader of the source - is
+                # unreachable in this mode, FR-28.11): None, the value is
+                # not computed (the review nit).
+                return (candidate_id, cosine_value, MERGE, None, 0.0, {}, None)
         return None
 
     def _log_dedup_action(

@@ -183,6 +183,21 @@ _MAP_COUNT_SQL = (
     "AND n.namespace IN (SELECT path FROM namespaces)"
 )
 
+# The SAME `_MAP_SQL` filter, minus the judged `conflict` rows: the count
+# of the neighbors the strict `related` cutoffs would also serve. The
+# `auto` map level falls back to level 0 only when this count is 0 - the
+# whole level-1 filter holds conflicts alone (LSBN-F-28, the F-16 contract
+# "like related"); a cross-node mention/entities/cosine neighbor keeps the
+# map on level 1 (the conflict rides along, FR-28.9).
+_MAP_COUNT_NON_CONFLICT_SQL = (
+    "SELECT COUNT(*) AS total FROM links l JOIN notes n ON n.id = "
+    "CASE WHEN l.note_a = ? THEN l.note_b ELSE l.note_a END "
+    "WHERE (l.note_a = ? OR l.note_b = ?) AND n.deleted_at IS NULL "
+    "AND (n.namespace != ? OR l.kind = 'conflict') "
+    "AND l.kind != 'conflict' "
+    "AND n.namespace IN (SELECT path FROM namespaces)"
+)
+
 # The conflict neighbors of one note (LSBN-F-28, FR-28.10): the source of
 # the `memory_get` hint. Read both ways, NO own-namespace cutoff (the pair
 # is same-namespace by construction); the same soft cutoffs as every link
@@ -500,10 +515,19 @@ class LinksService:
         if level == "1":
             level_used = 1  # the source - the stored links, even when they served empty
         if level in ("1", "auto") and links_at is not None:
-            rows, total = self._neighborhood_level1(
+            rows, total, non_conflict_rows = self._neighborhood_level1(
                 note_id, own_namespace, limit, offset
             )
             level_used = 1
+            if level == "auto" and rows and not non_conflict_rows:
+                # LSBN-F-28 (the F-16 contract "like related"): the level-1
+                # filter holds ONLY conflict rows - in the `related` cutoffs
+                # that is "no links", so the `auto` source falls back to the
+                # level-0 pool below (a same-namespace conflict row must not
+                # silence the map's cross-node neighbors). The conflict stays
+                # visible at level="1" (strict) and in the `memory_get` hint
+                # (OQ-5).
+                rows, total = [], 0
         if level != "1" and not rows:
             pool = self._related_level0_pool(note_id, own_namespace)
             total = len(pool)
@@ -524,14 +548,20 @@ class LinksService:
 
     def _neighborhood_level1(
         self, note_id: int, own_namespace: str, limit: int, offset: int
-    ) -> tuple[list[dict[str, Any]], int]:
+    ) -> tuple[list[dict[str, Any]], int, bool]:
         """A level-1 links page + the `total` of the same filter (LSBN-F-16).
 
                     The map query (`_MAP_SQL`: the output cutoffs with the
                     `conflict` same-namespace relaxation, FR-28.9; the order "kind
                     priority -> score -> freshness -> id"), with a LIMIT/OFFSET page;
                     a separate `COUNT(*)` of the same filter without the page gives
-                    the map's `total`. Called only for a note with the `links_at`
+                    the map's `total`. The third value - whether the WHOLE filter
+                    (not just the page) carries non-conflict rows: the `auto`
+                    source falls back to level 0 when the level-1 filter holds
+                    ONLY conflicts (LSBN-F-28, the F-16 contract "like related" -
+                    the `related` cutoffs would leave no neighbors at all; without
+                    the flag a single conflict row would silence the map's auto
+                    level). Called only for a note with the `links_at`
                     marker (the gate 4A decision, see `neighborhood`).
 
         """
@@ -546,6 +576,27 @@ class LinksService:
                     (note_id, note_id, note_id, own_namespace),
                 ).fetchone()["total"]
             )
+            # The same filter minus the judged kind: > 0 - the level carries
+            # neighbors `related` would also serve (no fallback needed).
+            non_conflict = int(
+                conn.execute(
+                    _MAP_COUNT_NON_CONFLICT_SQL,
+                    (note_id, note_id, note_id, own_namespace),
+                ).fetchone()["total"]
+            )
+        return (
+            [
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "namespace": row["namespace"],
+                    "kind": row["kind"],
+                }
+                for row in rows
+            ],
+            total,
+            non_conflict > 0,
+        )
         return (
             [
                 {

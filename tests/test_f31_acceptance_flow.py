@@ -4,8 +4,10 @@ A "flow" of 14 notes with KNOWN pairs (no models - the fakes): 3 merge
 pairs, 2 conflict pairs, 1 related pair and a control pair. The acceptance
 expectations: the action shares match the known pairs (3 merge jobs, 2
 conflict links, 1 related link), the control pair produces ZERO changes (no
-false merges), every judged pair has exactly one `dedup_action` record and
-`/health.operations.decision.actions` mirrors the journal.
+false merges), every judged pair has exactly ONE journal record (a
+`dedup_action`; a conflict pair's single record is `dedup_conflict`,
+LSBN-F-28 OQ-6) and `/health.operations.decision.actions` mirrors the
+journal.
 
 The LIVE acceptance run on the test contour (the real slot, the env flip by
 the owner's word) follows this exact scenario - this test pins its logic.

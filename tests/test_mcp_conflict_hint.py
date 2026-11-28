@@ -128,13 +128,63 @@ async def test_chunk_mode_carries_conflict_hint_marker_intact(mcp_server) -> Non
 @pytest.mark.asyncio
 async def test_map_read_has_no_conflict_key(mcp_server) -> None:
     """`map=true`: no `conflict` key - the map rows carry kind='conflict'
-    themselves (one channel per surface)."""
+    themselves (one channel per surface). The strict map level serves the
+    conflict row (the `auto` level falls back to the level-0 pool when the
+    level-1 filter holds conflicts alone - the F-28 review fix, F-16's
+    "like related" contract)."""
     got = (
-        await mcp_server.call_tool("memory_get", {"id": 1, "map": True})
+        await mcp_server.call_tool(
+            "memory_get", {"id": 1, "map": True, "map_level": "1"}
+        )
     ).structured_content
     assert "conflict" not in got
     assert got["total"] == 1
     assert got["neighbors"][0]["kind"] == "conflict"
+
+
+@pytest.mark.asyncio
+async def test_conflict_hint_degrades_on_failure(
+    settings: Settings, services: Services, mcp_server, monkeypatch
+) -> None:
+    """NFR §8.5: a hint failure never breaks the read - the read returns the
+    note as usual, the `conflict` key is silently absent."""
+
+    def boom(note_id):
+        raise RuntimeError("links storage is down")
+
+    monkeypatch.setattr(services.links, "conflicts", boom)
+    got = (await mcp_server.call_tool("memory_get", {"id": 1})).structured_content
+    assert got["notes"][0]["id"] == 1  # the read itself is intact
+    assert "conflict" not in got
+
+
+@pytest.mark.asyncio
+async def test_hint_title_of_a_titleless_note_is_empty_string(
+    settings: Settings, services: Services, mcp_server, monkeypatch
+) -> None:
+    """The review nit: reading note 1, whose conflict partner is a titleless
+    note (NULL title) - the hint object keeps its shape, `title` is an empty
+    string, never null."""
+    with session(settings) as conn, transaction(conn):
+        conn.execute(
+            "INSERT INTO notes (id, text, namespace, vector_status) "
+            "VALUES (4, 'заметка без заголовка', 'default', 'pending')"
+        )
+        conn.execute(
+            "INSERT INTO links (note_a, note_b, kind, score) "
+            "VALUES (1, 4, 'conflict', 0.8)"
+        )
+        # The hint serves the freshest conflict first - pin note 4's
+        # freshness explicitly (same-second inserts would tie into the
+        # smaller-id rule and make the expectation timing-dependent).
+        conn.execute(
+            "UPDATE notes SET updated_at = '2030-01-01T00:00:00Z' WHERE id = 4"
+        )
+    got = (await mcp_server.call_tool("memory_get", {"id": 1})).structured_content
+    # Note 4 is the freshest conflict side - the hint serves it first.
+    assert got["conflict"]["id"] == 4
+    assert got["conflict"]["title"] == ""
+    assert got["conflict"]["hint"] == CONFLICT_HINT_TEXT
 
 
 def json_dumps(payload) -> str:

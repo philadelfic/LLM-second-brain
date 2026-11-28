@@ -267,6 +267,11 @@ def test_conflict_journal_one_record_full_fields(dim8_multilabel, caplog) -> Non
     assert record.rank == pytest.approx(0.9 * 0.9)  # p_a * p_c (FR-31.7)
     assert record.initiator == "background"
     assert record.source == "decision"
+    # The whole verdict travels with the record (the review fix): the four
+    # answers with their probabilities.
+    assert set(record.answers) == set(QUESTION_NAMES)
+    assert record.answers["contradicts"]["probability"] == pytest.approx(0.9)
+    assert record.answers["same_entity"]["label"] == "true"
     # OQ-6: no `dedup_action` duplicate on the conflict pair.
     actions = [
         rec
@@ -277,6 +282,55 @@ def test_conflict_journal_one_record_full_fields(dim8_multilabel, caplog) -> Non
     # No note texts in the journal record (FR-28.7's rule).
     assert TEXT_OLDER not in record.getMessage()
     assert TEXT_NEWER not in record.getMessage()
+
+
+def test_unapplied_conflict_leaves_deferred_with_class(
+    dim8_multilabel, monkeypatch, caplog
+) -> None:
+    """The review fix: an UNAPPLIED conflict (the day quota spent) is not
+    silent - `dedup_deferred` names the action and the link kind; no links
+    row, no warning, no `dedup_conflict` (nothing was applied). The quota
+    counter is process-wide - the test exhausts it explicitly and resets it
+    back."""
+    monkeypatch.setenv("DEDUP_ACTION_DAILY_LIMIT", "1")
+    get_settings.cache_clear()
+    settings = get_settings()
+    from app.services import dedup_stats
+
+    dedup_stats.reset()
+    try:
+        assert dedup_stats.try_consume(1) is True  # the day's single action
+        notes = NoteService(settings, FailingEmbedder())
+        notes.save(TEXT_OLDER)
+        notes.save(TEXT_NEWER)
+        worker = BackgroundWorker(
+            settings,
+            HashEmbedder(8),
+            FixedSummarizer("Фикс-суммари.", merged="слитый текст"),
+            RecordingDedupLocal(candidates=[(1, 0.85)]),
+            judge=ScriptedMultilabelJudge(default=PROBS_CONFLICT),
+            warnings=WarningsService(settings),
+        )
+        with caplog.at_level(logging.INFO, logger="app"):
+            assert worker.process_pending() == 2
+            assert worker.process_judge_pending() == 2
+    finally:
+        dedup_stats.reset()
+    deferred = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "dedup_deferred"
+    ]
+    assert len(deferred) == 1
+    assert deferred[0].action == "link"
+    assert deferred[0].link_kind == "conflict"
+    assert _links_rows(settings) == []
+    assert _summary_jobs(settings) == []
+    with session(settings) as conn:
+        open_warnings = conn.execute(
+            "SELECT COUNT(*) AS n FROM warnings WHERE kind = 'note_conflict'"
+        ).fetchone()["n"]
+    assert open_warnings == 0
 
 
 def test_conflict_journal_seam_probability_none(dim8_multilabel, caplog) -> None:
@@ -327,13 +381,16 @@ def test_warning_note_conflict_one_per_pair_idempotent(dim8_multilabel) -> None:
     assert payload["class"] == "conflict"
     assert payload["cosine"] == pytest.approx(0.85)
     assert payload["probability"] == pytest.approx(0.9)
-    # The re-run: the pair is re-judged (a fresh pass) - the same warning row.
+    # The re-run: the pair is re-judged (a fresh pass) - the same warning
+    # row, and updated_at moves STRICTLY forward (the row is aged first:
+    # a >= comparison could never fail at the second resolution).
     first_id = rows[0]["id"]
-    with session(dim8_multilabel) as conn:
-        first_updated = conn.execute(
-            "SELECT updated_at FROM warnings WHERE id = ?", (first_id,)
-        ).fetchone()["updated_at"]
     with session(dim8_multilabel) as conn, transaction(conn):
+        conn.execute(
+            "UPDATE warnings SET updated_at = '2000-01-01T00:00:00Z' "
+            "WHERE id = ?",
+            (first_id,),
+        )
         conn.execute("UPDATE worker_jobs SET status = 'pending' WHERE slot = 'judge'")
     assert worker.process_judge_pending() == 2
     with session(dim8_multilabel) as conn:
@@ -341,8 +398,44 @@ def test_warning_note_conflict_one_per_pair_idempotent(dim8_multilabel) -> None:
             "SELECT id, updated_at FROM warnings WHERE kind = 'note_conflict'"
         ).fetchall()
     assert len(rows) == 1 and rows[0]["id"] == first_id
-    assert rows[0]["updated_at"] >= first_updated
+    assert rows[0]["updated_at"] > "2000-01-01T00:00:00Z"
     assert len(_links_rows(dim8_multilabel)) == 1  # still one links row
+
+
+def test_warning_survives_note_edit_lifted_on_merge(dim8_multilabel) -> None:
+    """The review fix (UC-5/OQ-1): an edit of EITHER side (title, comment,
+    even the text) does not resolve the conflict - the warning stays open;
+    the MERGE of the pair lifts it (the full #12 resolution)."""
+    worker = _conflict_worker(
+        dim8_multilabel, ScriptedMultilabelJudge(default=PROBS_CONFLICT)
+    )
+    assert worker.process_pending() == 2
+    assert worker.process_judge_pending() == 2
+    # The production wiring (app/main.py): the edit invalidation resolver.
+    warnings = WarningsService(dim8_multilabel)
+    notes = NoteService(dim8_multilabel, FailingEmbedder())
+    notes.set_warnings_resolver(warnings.resolve_for_subject)
+
+    def open_conflict() -> list:
+        with session(dim8_multilabel) as conn:
+            return conn.execute(
+                "SELECT id, resolved_at FROM warnings "
+                "WHERE kind = 'note_conflict' AND status = 'open'"
+            ).fetchall()
+
+    notes.update(1, title="новый заголовок первой")
+    rows = open_conflict()
+    assert len(rows) == 1 and rows[0]["resolved_at"] is None
+    notes.update(2, comment="пометка ко второй")
+    rows = open_conflict()
+    assert len(rows) == 1 and rows[0]["resolved_at"] is None
+    # The merge of the pair - the warning goes with it.
+    notes.merge_pair(older_id=1, merged_text="слитый текст", newer_id=2)
+    with session(dim8_multilabel) as conn:
+        rows = conn.execute(
+            "SELECT id, resolved_at FROM warnings WHERE kind = 'note_conflict'"
+        ).fetchall()
+    assert len(rows) == 1 and rows[0]["resolved_at"] is not None
 
 
 def test_warning_failure_does_not_break_loop(dim8_multilabel, caplog) -> None:

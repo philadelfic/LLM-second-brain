@@ -181,8 +181,8 @@ def _link_writes_row_no_merge(
         judge=judge,
     )
     with caplog.at_level(logging.INFO, logger="app"):
-        worker.process_pending() == 2
-        worker.process_judge_pending() == 2
+        assert worker.process_pending() == 2
+        assert worker.process_judge_pending() == 2
         assert worker.process_merge_pending() == 0
     # The texts are byte-equal, both notes alive (FR-31.5).
     after = _texts(dim8)

@@ -35,6 +35,12 @@ from app.services.notes import NoteService
 from app.storage.db import init_db, session, transaction
 
 DIM = 8
+SOURCE = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+
+def _vec(cosine: float) -> list[float]:
+    """A unit vector with the given cosine to SOURCE (the second dimension)."""
+    return [cosine, (1.0 - cosine * cosine) ** 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
 @pytest.fixture
@@ -58,9 +64,17 @@ def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Setti
         ):
             conn.execute(
                 "INSERT INTO notes (id, title, text, namespace, vector_status) "
-                "VALUES (?, ?, ?, ?, 'pending')",
+                "VALUES (?, ?, ?, ?, 'ok')",
                 (note_id, title, text, namespace),
             )
+        # Ready vectors: the level-0 pool of note 1 (KNN) serves note 3
+        # (cross-namespace, cosine 0.9); note 2 is cut by its own namespace.
+        from app.storage import vectors
+
+        vectors.upsert(conn, 1, SOURCE, "default")
+        vectors.upsert(conn, 2, _vec(0.9), "default")
+        vectors.upsert(conn, 3, _vec(0.9), "work")
+        vectors.upsert(conn, 4, _vec(0.4), "default")
     return settings
 
 
@@ -158,6 +172,38 @@ def test_conflicts_order_fresh_then_lower_id(settings: Settings) -> None:
 def test_conflicts_empty_without_rows(settings: Settings) -> None:
     service = LinksService(settings)
     assert service.conflicts(1) == []
+
+
+def test_auto_falls_back_when_level1_only_conflicts(settings: Settings) -> None:
+    """The review fix: a lone same-namespace conflict row does NOT silence
+    the `auto` map level - the F-16 contract is "like related": with the
+    strict cutoffs that is "no links", so `auto` serves the level-0 pool
+    (the cross-namespace neighbor is visible, level_used=0)."""
+    _add_link(settings, 1, 2, "conflict", 0.9)
+    service = LinksService(settings)
+    data = service.neighborhood(1, "auto", 8, 0)
+    assert data["level_used"] == 0
+    assert [item["id"] for item in data["neighbors"]] == [3]
+    assert data["total"] == 1
+    # The strict level stays honest: the conflict IS on level 1.
+    strict = service.neighborhood(1, "1", 8, 0)
+    assert strict["total"] == 1
+    assert strict["neighbors"][0]["kind"] == "conflict"
+
+
+def test_auto_keeps_level1_when_cross_node_rows_exist(settings: Settings) -> None:
+    """A cross-namespace row keeps the map on level 1 - the conflict rides
+    along (priority order: conflict first)."""
+    _add_link(settings, 1, 2, "conflict", 0.9)
+    _add_link(settings, 1, 3, "mention")
+    service = LinksService(settings)
+    data = service.neighborhood(1, "auto", 8, 0)
+    assert data["level_used"] == 1
+    assert data["total"] == 2
+    assert [(item["id"], item["kind"]) for item in data["neighbors"]] == [
+        (2, "conflict"),
+        (3, "mention"),
+    ]
 
 
 def test_kind_upsert_case_knows_conflict() -> None:

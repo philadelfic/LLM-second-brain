@@ -95,6 +95,7 @@ from app.services.jobs import queue_snapshot
 from app.services.listing import page_fields
 from app.services.namespaces import NamespaceService
 from app.services.splitter import split_text
+from app.services.warnings import KIND_NOTE_CONFLICT
 from app.storage import chunks, expirations, vectors
 from app.storage.db import (
     DEFAULT_NAMESPACE,
@@ -1093,8 +1094,14 @@ class NoteService:
                 )
                 # #12 (FR-4.4): a note edit invalidates its warnings
                 # — in THE SAME transaction (a warning would not survive a rollback).
+                # LSBN-F-28 (UC-5/OQ-1): `note_conflict` is the verdict of a PAIR -
+                # an edit of one side (even its text) does not resolve the
+                # conflict; the resolution is the owner's manual call. A MERGE
+                # keeps the full resolution (the pair is gone, the warning too).
                 if self._warnings_resolver is not None:
-                    self._warnings_resolver("note", note_id, conn=conn)
+                    self._warnings_resolver(
+                        "note", note_id, conn=conn, keep_kinds=(KIND_NOTE_CONFLICT,)
+                    )
         if not updated:
             return self._not_found(note_id)
         if text_changed:

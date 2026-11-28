@@ -690,16 +690,13 @@ def tool_descriptions(note_limit: int) -> dict[str, str]:
             "only fresh notes."
         ),
         "memory_get": (
-            "Read notes. Single id (or one-item ids): FULL text plus `links` — "
-            "related notes from OTHER namespaces. `map=true`: a neighbor map, "
-            "line per neighbor {id, title, namespace, kind, direction (mention "
-            "only)}; reply: `map_level_used`, `total`. `conflict` — there is a "
-            "note with a contradicting fact; compare both sources (single id "
-            "and chunk mode only, a map row already carries kind='conflict'). "
+            "Read notes. Single id: FULL text plus `links` (other namespaces); "
+            "`conflict` — a contradicting note exists: compare both sources, do "
+            "not merge (single id and chunk mode only). `map=true`: neighbor map "
+            "{id, title, namespace, kind, direction}, `map_level_used`, `total`. "
             "Longer batch: headers {id, title, namespace, chars} within "
-            "`budget_chars` (default 2000) — read point-wise by id. Long "
-            "notes: `query` (chunks by meaning), `chunk=N` (navigate N±1), "
-            "`limit` — chunks per row."
+            "`budget_chars` (default 2000), read point-wise. Long notes: `query` "
+            "(chunks by meaning), `chunk=N`, `limit` — chunks per row."
         ),
     "memory_save": (
         "Save atomic durable facts: one self-contained note — name the subject "
@@ -1041,7 +1038,9 @@ async def _conflict_of(services: Services, note_id: int) -> dict[str, Any] | Non
     other = conflicts[0]
     return {
         "id": other["id"],
-        "title": other["title"],
+        # A titleless note (the legacy path before title generation) - an
+        # empty string, never null: the hint object's shape is stable.
+        "title": other["title"] or "",
         "hint": CONFLICT_HINT_TEXT,
     }
 
