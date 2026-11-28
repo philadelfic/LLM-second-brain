@@ -123,6 +123,9 @@ CREATE TABLE IF NOT EXISTS notes (
   created_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
   updated_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
   deleted_at     TEXT    NULL,
+  -- LSBN-F-29: the source of the deletion — 'user' | 'merge'; NULL = an active
+  -- note. Not a reference: no FK, no index.
+  deleted_source TEXT    NULL,
   namespace      TEXT    NOT NULL DEFAULT 'default',
   classified_at  TEXT    NULL,
   hint_path      TEXT    NULL,
@@ -904,6 +907,12 @@ def init_db(settings: Settings, *, note_chars: int | None = None) -> None:
             # the embedding check: history is about content and never addresses
             # vector tables.
             _migrate_history_schema(conn, settings)
+            # LSBN-F-29: the notes.deleted_source column ('user' | 'merge' |
+            # NULL) + the backfill of the inherited trash. AFTER the history
+            # schema — the backfill reads `record_versions` (the merge delete
+            # versions) — and BEFORE the first trash cleanup (the job starts
+            # after the init).
+            _migrate_deleted_source_column(conn)
             # Vectors (Phase 3 + the 2026-08-29 decision; Phase 7: + chunk
             # vectors): created at the first start; on a mismatch between the
             # recorded configuration (model/dimension) and env — a full
@@ -1113,6 +1122,37 @@ def _migrate_expiration_columns(conn: sqlite3.Connection) -> None:
     if "expires_at" not in columns:
         conn.execute("ALTER TABLE notes ADD COLUMN expires_at TEXT")
     conn.execute(_NOTE_EXPIRATIONS_DDL)
+
+
+def _migrate_deleted_source_column(conn: sqlite3.Connection) -> None:
+    """The LSBN-F-29 zero migration: notes.deleted_source TEXT (nullable).
+
+            Fresh databases get the column from _NOTES_DDL; inherited ones —
+            ALTER TABLE ADD COLUMN (idempotent). The values: 'user' (a user
+            deletion) | 'merge' (a merge absorption) | NULL (an active note).
+
+            The backfill of the inherited trash: a note with a merge delete
+            version (`record_versions` entity='note', event='delete',
+            source='merge') — 'merge'; the rest of the trash — 'user'. The
+            backfill is idempotent: it touches only the rows with a NULL
+            label (the already labelled rows keep their label).
+
+            The call site is AFTER `_migrate_history_schema` — the backfill
+            reads `record_versions`, and that table is created there.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(notes)")}
+    if "deleted_source" not in columns:
+        conn.execute("ALTER TABLE notes ADD COLUMN deleted_source TEXT")
+    conn.execute(
+        "UPDATE notes SET deleted_source = 'merge' "
+        "WHERE deleted_at IS NOT NULL AND deleted_source IS NULL "
+        "AND id IN (SELECT entity_id FROM record_versions "
+        "WHERE entity = 'note' AND event = 'delete' AND source = 'merge')"
+    )
+    conn.execute(
+        "UPDATE notes SET deleted_source = 'user' "
+        "WHERE deleted_at IS NOT NULL AND deleted_source IS NULL"
+    )
 
 
 def _migrate_node_order_columns(conn: sqlite3.Connection) -> None:

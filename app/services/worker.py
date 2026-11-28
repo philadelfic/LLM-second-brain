@@ -190,6 +190,8 @@ from app.services.jobs import next_interval  # noqa: F401  - re-export kept for 
 from app.services.judge import Judge, JudgeError, JudgeResult
 from app.services.links import LinksService
 from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
+# LSBN-F-29 (FR-10): the merge verdicts — the reason of the merge journal record.
+from app.services.logs import MERGE_VERDICT_FALLBACK, MERGE_VERDICT_JUDGE
 from app.services.namespaces import NamespaceService
 from app.services.search import SearchService
 from app.services.notes import NoteService
@@ -3053,6 +3055,12 @@ class BackgroundWorker:
                         "count": deleted,
                     },
                 )
+            # LSBN-F-29 (FR-4): the SECOND pass of the same job — the trash
+            # cleanup: the user-deleted notes that outlived the retention
+            # (TRASH_RETENTION_DAYS) are physically deleted. The same job, the
+            # same interval, no new JobSpec (the brief's trap 8). The event
+            # ('trash_cleanup') is written by the pass itself.
+            await asyncio.to_thread(self.process_trash_notes)
         return deleted
 
     def process_expired_notes(self) -> int:
@@ -3082,6 +3090,60 @@ class BackgroundWorker:
             with session(self._settings) as conn, transaction(conn):
                 delete_note_physical(conn, note_id)
                 deleted += 1
+        return deleted
+
+    def process_trash_notes(self) -> int:
+        """Purge the user-deleted notes past the trash retention; the count.
+
+                    LSBN-F-29 (FR-4/FR-5): the second pass of the `expiration`
+                    job — the notes the operator deleted (`deleted_at` +
+                    `deleted_source='user'`) that outlived
+                    `TRASH_RETENTION_DAYS` are physically deleted (the note,
+                    its chunks, its vectors and its FTS rows — the same
+                    `delete_note_physical` as the TTL pass).
+
+                    The predicate is STRICT: `deleted_source='user'` only —
+                    the merge-absorbed notes (`'merge'`, the F-30 unmerge
+                    base) are never purged, and the TTL notes are not seen
+                    here at all (they are alive — `deleted_at IS NULL` — and
+                    their own pass deletes them).
+
+                    `trash_retention_days <= 0` — the cleanup is off: 0
+                    immediately, nothing is purged. The retention is counted
+                    in days from `deleted_at` (the same ISO-8601 UTC format
+                    as the column). Each note — a short transaction of its
+                    own: one failure does not roll back the others.
+        """
+        retention = self._settings.trash_retention_days
+        if retention <= 0:
+            return 0
+        with session(self._settings) as conn:
+            rows = conn.execute(
+                "SELECT id FROM notes WHERE deleted_at IS NOT NULL "
+                "AND deleted_source = 'user' AND deleted_at <= "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)",
+                (f"-{retention} days",),
+            ).fetchall()
+        if not rows:
+            return 0
+        deleted = 0
+        for row in rows:
+            note_id = int(row["id"])
+            with session(self._settings) as conn, transaction(conn):
+                delete_note_physical(conn, note_id)
+                deleted += 1
+        if deleted:
+            # The observable of the pass — one event with the numbers (the
+            # `expiration_cleanup` precedent: an empty pass is silent).
+            logging.getLogger("app").info(
+                "trash cleanup: purged the notes past the retention",
+                extra={
+                    "event": "trash_cleanup",
+                    "job": EXPIRATION_JOB,
+                    "deleted": deleted,
+                    "retention_days": retention,
+                },
+            )
         return deleted
 
     # --- job queues per slots (Phase 11, decision #10) ------------------------
@@ -4390,12 +4452,25 @@ class BackgroundWorker:
                         )
                     else:
                         # A merge job into the summary slot's queue (decision #10).
+                        # LSBN-F-29 (FR-10): the verdict of the pair travels
+                        # with the job — the merge journal records WHY the pair
+                        # was merged ("judge DUPLICATE" — the judge answered
+                        # that, or "cosine fallback" — no judge, the similarity
+                        # threshold decided).
                         self._create_job(
                             "summary",
                             "merge",
                             note_id,
                             payload=json.dumps(
-                                {"older_id": older_id, "cosine": cosine_value}
+                                {
+                                    "older_id": older_id,
+                                    "cosine": cosine_value,
+                                    "verdict": (
+                                        MERGE_VERDICT_JUDGE
+                                        if self._judge is not None
+                                        else MERGE_VERDICT_FALLBACK
+                                    ),
+                                }
                             ),
                         )
                     # Fix cycle 1 (the review minor): the quota slot and the
@@ -4577,6 +4652,15 @@ class BackgroundWorker:
                     # contract: it is written with a NULL title and goes to the
                     # `title` queue (release 3.9.0, LSBN-S-12).
                     [(part.title, part.text) for part in merge_result.parts],
+                    # LSBN-F-29 (FR-10): the merge metrics — the journal record
+                    # of the merge (the reason): the similarity, the model that
+                    # merged, the judge model and the verdict of the pair.
+                    metrics={
+                        "cosine": payload.get("cosine"),
+                        "model": merge_result.meta.model,
+                        "judge_model": self._settings.judge_model,
+                        "verdict": payload.get("verdict"),
+                    },
                 )
                 if not outcome["merged"]:
                     # The earlier note vanished (the operator deleted it) between the read and

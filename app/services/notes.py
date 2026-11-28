@@ -1129,7 +1129,11 @@ class NoteService:
         with session(write_settings) as conn, transaction(conn):
             cursor = conn.execute(
                 "UPDATE notes SET deleted_at = "
-                "strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now'), "
+                # LSBN-F-29 (FR-1): the source of the deletion — 'user' (the
+                # operator's deletion; the trash cleanup purges it after the
+                # retention) | 'merge' (a merge absorption; never purged).
+                "deleted_source = 'user' "
                 "WHERE id = ? AND deleted_at IS NULL",
                 (note_id,),
             )
@@ -1151,11 +1155,108 @@ class NoteService:
             }
         return {"id": note_id, "deleted": True}
 
+    def _merge_versions(
+        self,
+        conn: sqlite3.Connection,
+        older_id: int,
+        newer_id: int,
+    ) -> tuple[int | None, int | None]:
+        """The head versions of both sides of a merge — BEFORE the mutations.
+
+                    LSBN-F-29 (FR-11): the journal record points at the
+                    snapshots of both sides — the version of the earlier note
+                    BEFORE the merge and the version of the absorbed one. The
+                    head versions are read on the caller's connection, before
+                    the UPDATE (the `record_change` of a merge reads the row
+                    AFTER it — a post-merge projection; the head read earlier
+                    is the "version before merge").
+
+                    `(None, None)` — the snapshots are not readable: the
+                    history is off, the versions are pruned or the record has
+                    no history yet. The merge is NOT blocked by that (the
+                    absorbed text stays physically in the notes table — the
+                    trash keeps it), only the journal record carries no
+                    version.
+        """
+        inline_max = self._settings.history_delta_inline_max
+        versions: list[int | None] = []
+        for entity_id in (older_id, newer_id):
+            version = history.head_version(conn, history.ENTITY_NOTE, entity_id)
+            snapshot = (
+                history.reconstruct(
+                    conn,
+                    history.ENTITY_NOTE,
+                    entity_id,
+                    version,
+                    inline_max=inline_max,
+                )
+                if version > 0
+                else None
+            )
+            # An empty reconstruction (a version without content — an event
+            # version) is not a readable snapshot.
+            readable = bool(snapshot)
+            versions.append(version if readable else None)
+        if any(version is None for version in versions):
+            return None, None
+        return versions[0], versions[1]
+
+    def _write_merge_journal(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        older_id: int,
+        newer_id: int,
+        v_older: int | None,
+        v_newer: int | None,
+        metrics: dict[str, Any] | None,
+        parts: list[int] | None = None,
+        survivor_chars: int | None = None,
+    ) -> None:
+        """The merge record in the logs area — on the merge's own connection.
+
+                    LSBN-F-29 (FR-9/FR-10/FR-11): the record is written in
+                    the SAME transaction as the merge mutations (the caller's
+                    connection — no session and no transaction of its own): a
+                    rollback of the merge rolls the record back too.
+
+                    The record's baseline version (the logs area's canon — a
+                    record without a version is a gap) is written in the same
+                    transaction too.
+        """
+        from app.services.logs import write_merge_entry
+
+        journal_metrics = dict(metrics or {})
+        journal_metrics.pop("parts", None)
+        journal_metrics.pop("survivor_chars", None)
+        log_id = write_merge_entry(
+            conn,
+            self._settings,
+            older_id=older_id,
+            newer_id=newer_id,
+            v_older=v_older,
+            v_newer=v_newer,
+            parts=parts,
+            survivor_chars=survivor_chars,
+            **journal_metrics,
+        )
+        row = conn.execute(
+            "SELECT * FROM assistant_logs WHERE id = ?", (log_id,)
+        ).fetchone()
+        if row is not None:
+            history.record_initial(
+                conn,
+                history.ENTITY_ASSISTANT_LOG,
+                log_id,
+                history.assistant_log_projection(row),
+            )
+
     def merge_pair(
         self,
         older_id: int,
         merged_text: str,
         newer_id: int,
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Merge duplicates in ONE transaction (pool 6): update the earlier note
                     and soft-delete the later one.
@@ -1184,6 +1285,11 @@ class NoteService:
         self._validate_text(merged_text)
         chunks_data = self._chunks_of(merged_text)
         with session(self._settings) as conn, transaction(conn):
+            # LSBN-F-29 (FR-11): the head versions of BOTH sides — BEFORE the
+            # mutations (the `record_change` below reads the row AFTER the
+            # UPDATE — a post-merge projection; the head version read here is
+            # the "version before merge" the journal points at).
+            v_older, v_newer = self._merge_versions(conn, older_id, newer_id)
             # The earlier one: the full regular update set (the title untouched, the namespace
             # preserved). The deleted_at IS NULL guard — the operator's delete.
             cursor = conn.execute(
@@ -1206,7 +1312,11 @@ class NoteService:
                 vectors.drop(conn, older_id)
                 cursor = conn.execute(
                     "UPDATE notes SET deleted_at = "
-                    "strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+                    "strftime('%Y-%m-%dT%H:%M:%SZ','now'), "
+                    # LSBN-F-29 (FR-1): the absorbed note goes to trash with
+                    # the 'merge' label — never purged by the trash cleanup
+                    # (the F-30 unmerge base).
+                    "deleted_source = 'merge' "
                     "WHERE id = ? AND deleted_at IS NULL",
                     (newer_id,),
                 )
@@ -1239,6 +1349,19 @@ class NoteService:
                 if self._warnings_resolver is not None:
                     self._warnings_resolver("note", older_id, conn=conn)
                     self._warnings_resolver("note", newer_id, conn=conn)
+                # LSBN-F-29 (FR-9/FR-10/FR-11): the merge record in the logs
+                # area — in THIS transaction (after the mutations, before the
+                # COMMIT): a rollback of the merge rolls the record back too.
+                # Only a real merge (merged=True) leaves a record.
+                self._write_merge_journal(
+                    conn,
+                    older_id=older_id,
+                    newer_id=newer_id,
+                    v_older=v_older,
+                    v_newer=v_newer,
+                    metrics=metrics,
+                    survivor_chars=len(merged_text),
+                )
         if merged:
             self._notify_summary_pending()
             # The merge rewrote the earlier note's text and returned it to the
@@ -1256,6 +1379,7 @@ class NoteService:
         older_id: int,
         newer_id: int,
         parts: list[tuple[str, str]],
+        metrics: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Replace a duplicate pair with a list of parts in ONE transaction (F-23, p. 5).
 
@@ -1320,6 +1444,9 @@ class NoteService:
                     "deleted": {"older": False, "newer": False},
                 }
             source_ids = (older_id, newer_id)
+            # LSBN-F-29 (FR-11): the head versions of BOTH sides — BEFORE the
+            # mutations (the delete version-events below raise the heads).
+            v_older, v_newer = self._merge_versions(conn, older_id, newer_id)
             # The originals' inheritable links — a snapshot BEFORE the parts are inserted.
             # LSBN-F-31 (fix cycle 1, the review major): the judge's kinds
             # (`conflict`/`related`) are NOT inherited. They are the verdict about
@@ -1405,7 +1532,11 @@ class NoteService:
             for key, source_id in (("older", older_id), ("newer", newer_id)):
                 cursor = conn.execute(
                     "UPDATE notes SET deleted_at = "
-                    "strftime('%Y-%m-%dT%H:%M:%SZ','now') "
+                    "strftime('%Y-%m-%dT%H:%M:%SZ','now'), "
+                    # LSBN-F-29 (FR-1): BOTH originals go to trash with the
+                    # 'merge' label — the trash cleanup never purges them
+                    # (the F-30 unmerge base).
+                    "deleted_source = 'merge' "
                     "WHERE id = ? AND deleted_at IS NULL",
                     (source_id,),
                 )
@@ -1423,6 +1554,18 @@ class NoteService:
             if self._warnings_resolver is not None:
                 self._warnings_resolver("note", older_id, conn=conn)
                 self._warnings_resolver("note", newer_id, conn=conn)
+            # LSBN-F-29 (FR-9/FR-10/FR-11): the merge record in the logs area
+            # — in THIS transaction (after the mutations, before the COMMIT): a
+            # rollback of the merge rolls the record back too.
+            self._write_merge_journal(
+                conn,
+                older_id=older_id,
+                newer_id=newer_id,
+                v_older=v_older,
+                v_newer=v_newer,
+                metrics=metrics,
+                parts=[int(part["id"]) for part in created],
+            )
         self._notify_summary_pending()
         # The parts wait for vectorization — wake the embedding loop without waiting for the back-off.
         self._notify_vector_pending()
@@ -1526,18 +1669,54 @@ class NoteService:
                     active — and it counts as pending again until generation. Since Phase 8
                     the vectorization pending is the regular state of every new/updated
                     note.
+
+                    LSBN-F-29 (FR-7/FR-8): the state counters are added — the
+                    notes by state (active / trash by the deletion source) and
+                    the vectors by the state of their note (active / trash /
+                    orphan — a vector without a note row). Two SQL queries
+                    (one over `notes`, one over `notes_vec`): no models, no
+                    disk walk. `notes_count` keeps its legacy meaning (the
+                    active notes — the same number as `notes_active`).
         """
         with session(self._settings) as conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS notes_count, "
-                "COALESCE(SUM(vector_status = 'pending'), 0) AS pending_vector, "
-                "COALESCE(SUM(summary_status = 'pending'), 0) AS pending_summary "
-                "FROM notes WHERE deleted_at IS NULL"
+                "SELECT "
+                "COALESCE(SUM(deleted_at IS NULL), 0) AS notes_active, "
+                "COALESCE(SUM(deleted_at IS NOT NULL AND deleted_source = 'user'), 0) "
+                "AS notes_trash_user, "
+                "COALESCE(SUM(deleted_at IS NOT NULL AND deleted_source = 'merge'), 0) "
+                "AS notes_trash_merge, "
+                "COALESCE(SUM(deleted_at IS NOT NULL AND deleted_source IS NULL), 0) "
+                "AS notes_trash_other, "
+                "COALESCE(SUM(deleted_at IS NULL AND vector_status = 'pending'), 0) "
+                "AS pending_vector, "
+                "COALESCE(SUM(deleted_at IS NULL AND summary_status = 'pending'), 0) "
+                "AS pending_summary "
+                "FROM notes"
+            ).fetchone()
+            vectors = conn.execute(
+                "SELECT "
+                "COALESCE(SUM(CASE WHEN n.id IS NULL THEN 1 ELSE 0 END), 0) "
+                "AS vectors_orphan, "
+                "COALESCE(SUM(CASE WHEN n.id IS NOT NULL AND n.deleted_at IS NULL "
+                "THEN 1 ELSE 0 END), 0) AS vectors_active, "
+                "COALESCE(SUM(CASE WHEN n.id IS NOT NULL AND n.deleted_at IS NOT NULL "
+                "THEN 1 ELSE 0 END), 0) AS vectors_trash "
+                "FROM notes_vec v LEFT JOIN notes n ON n.id = v.note_id"
             ).fetchone()
         return {
-            "notes_count": row["notes_count"],
+            # The legacy counter (the active notes — the same number as
+            # `notes_active`; the external readers of /health do not break).
+            "notes_count": row["notes_active"],
             "pending_vector": row["pending_vector"],
             "pending_summary": row["pending_summary"],
+            "notes_active": row["notes_active"],
+            "notes_trash_user": row["notes_trash_user"],
+            "notes_trash_merge": row["notes_trash_merge"],
+            "notes_trash_other": row["notes_trash_other"],
+            "vectors_active": vectors["vectors_active"],
+            "vectors_trash": vectors["vectors_trash"],
+            "vectors_orphan": vectors["vectors_orphan"],
         }
 
     def vector_queue_stat(self) -> dict[str, int | None]:

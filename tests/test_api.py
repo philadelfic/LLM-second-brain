@@ -68,6 +68,15 @@ class TestHealth:
             "judge_ok": None,
             "decision_ok": None,
             "notes_count": 0,
+            # LSBN-F-29 (FR-7): the state counters — the notes and the vectors
+            # by state (an empty database — zeros).
+            "notes_active": 0,
+            "notes_trash_user": 0,
+            "notes_trash_merge": 0,
+            "notes_trash_other": 0,
+            "vectors_active": 0,
+            "vectors_trash": 0,
+            "vectors_orphan": 0,
             # LSBN-S-1: the soft limit of a note — from the settings (LSBN-T-26).
             "note_chars_limit": 2000,
             # LSBN-D-14 (3.6.2): the operator brake of the background dedup — from the settings.
@@ -174,6 +183,14 @@ class TestHealth:
             "judge_ok",
             "decision_ok",
             "notes_count",
+            # LSBN-F-29 (FR-7): the state counters.
+            "notes_active",
+            "notes_trash_user",
+            "notes_trash_merge",
+            "notes_trash_other",
+            "vectors_active",
+            "vectors_trash",
+            "vectors_orphan",
             "note_chars_limit",
             "dedup_enabled",  # LSBN-D-14 (3.6.2): the brake of the background dedup
             "pending_vector",
