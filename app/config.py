@@ -956,8 +956,8 @@ class Settings(BaseSettings):
         # the auto-actions (>= 1; a zero quota would defer everything).
         if self.dedup_action_mode not in ("binary", "multilabel"):
             errors.append(
-                "  - dedup_action_mode: только binary или multilabel, "
-                f"получено {self.dedup_action_mode!r}"
+                "  - dedup_action_mode: only binary or multilabel, "
+                f"got {self.dedup_action_mode!r}"
             )
         need_low("dedup_action_daily_limit", self.dedup_action_daily_limit, 1)
         if self.dedup_candidate_similarity > self.dedup_similarity:

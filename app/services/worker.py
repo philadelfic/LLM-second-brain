@@ -4398,6 +4398,16 @@ class BackgroundWorker:
                                 {"older_id": older_id, "cosine": cosine_value}
                             ),
                         )
+                    # Fix cycle 1 (the review minor): the quota slot and the
+                    # action counter are taken AFTER the successful write - a
+                    # failed write keeps both (the pair retries pending, and
+                    # the retry re-peekes the quota instead of paying twice).
+                    dedup_stats.try_consume(
+                        self._settings.dedup_action_daily_limit
+                    )
+                    dedup_stats.note_action(
+                        MERGE if action == MERGE else str(link_kind)
+                    )
             self._mark_job_done(job["id"])
             done += 1
         return done
@@ -4875,6 +4885,7 @@ class BackgroundWorker:
                     candidate_id,
                     cosine_value,
                     result,
+                    action=action,
                     quota_left=dedup_stats.quota_left(limit),
                 )
                 if action != NOTHING:
@@ -4884,7 +4895,11 @@ class BackgroundWorker:
                     # is NOT carried over); the remaining candidates are not
                     # judged - there is no point paying for an answer that
                     # will not apply (spec 7, the edge cases).
-                    if not dedup_stats.try_consume(limit):
+                    # Fix cycle 1 (the review minor): the slot is NOT consumed
+                    # here - only PEEKED. The consumption happens in
+                    # process_judge_pending AFTER the successful write, so a
+                    # failed write does not waste a slot (a retry re-peekes).
+                    if dedup_stats.quota_left(limit) <= 0:
                         logging.getLogger("app").info(
                             "dedup: day quota spent - the action deferred",
                             extra={
@@ -4898,9 +4913,6 @@ class BackgroundWorker:
                         )
                         dedup_stats.note_action("deferred")
                         return None
-                    dedup_stats.note_action(
-                        MERGE if action == MERGE else str(result.link_kind)
-                    )
                     return (
                         candidate_id,
                         cosine_value,
@@ -4933,6 +4945,7 @@ class BackgroundWorker:
         cosine_value: float,
         result: JudgeResult,
         *,
+        action: str,
         quota_left: int | None = None,
     ) -> None:
         """The `dedup_action` journal event (LSBN-F-31, spec 6.3): ONE record
@@ -4944,6 +4957,10 @@ class BackgroundWorker:
                     `dedup_uncertain` (FR-31.9): the action is `nothing`, the data
                     is not touched. `quota_left` - the P-5 counter's remainder
                     (None - the quota is not wired, the key is not written).
+                    `action` - the RESOLVED action of the walk (a verdict-only
+                    result of the generative fallback reads as `merge`): the
+                    journal names the action that WILL be applied, not the raw
+                    field (fix cycle 1, the review minor).
         """
         fields: dict[str, object] = {
             "event": "dedup_action",
@@ -4952,7 +4969,7 @@ class BackgroundWorker:
             "candidate_id": candidate_id,
             "cosine": cosine_value,
             "answers": dict(result.answers),
-            "action": result.action,
+            "action": action,
             "link_kind": result.link_kind,
             "rank": result.rank,
             "mode": self._settings.dedup_action_mode,

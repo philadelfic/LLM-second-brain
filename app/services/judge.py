@@ -415,7 +415,7 @@ class JudgeService:
         questions = self._decider.questions_for(JUDGE_ACTIONS_GROUP)
         if not questions:
             raise DecisionUnavailable(
-                "в реестре нет группы вопросов судьи judge_actions",
+                "the registry has no judge_actions question group",
                 reason="unsupported",
             )
         state = self._prompts.judge_user.format(

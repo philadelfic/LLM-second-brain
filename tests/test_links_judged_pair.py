@@ -187,3 +187,48 @@ def test_unconfirmed_cosine_pair_still_dies(seeded) -> None:
         )
     LinksService(seeded).compute_for_note(1)
     assert _row(seeded, 1, 3) is None
+
+
+def test_judged_row_is_not_inherited_by_merge_parts(seeded) -> None:
+    """The review major (fix cycle 1): merge_into_parts must NOT copy the
+    judge's rows onto the parts. A copied `conflict`/`related` would be
+    STICKY in `_resolve_pairs` - an eternal false conflict on a note the
+    judge never saw. The closure criterion: after store_judged_pair(N,X,
+    'conflict') and merge_into_parts(N,O) there is NO (part,X) row with a
+    judged kind - BEFORE and AFTER compute_for_note of the parts and X."""
+    from app.services.notes import NoteService
+
+    LinksService(seeded).store_judged_pair(1, 2, "conflict", 0.8)  # N=1, X=2
+    result = NoteService(seeded).merge_into_parts(
+        older_id=1,
+        newer_id=3,
+        parts=[("Часть одна", "текст первой части"), ("Часть две", "текст второй")],
+    )
+    part_ids = [int(item["id"]) for item in result["parts"]]
+    assert len(part_ids) == 2
+
+    def judged_rows() -> list[tuple[int, int, str]]:
+        with session(seeded) as conn:
+            rows = conn.execute(
+                "SELECT note_a, note_b, kind FROM links "
+                "WHERE kind IN ('conflict', 'related') ORDER BY note_a, note_b"
+            ).fetchall()
+        return [(row["note_a"], row["note_b"], row["kind"]) for row in rows]
+
+    # BEFORE the recompute: the judged row lives only on the original pair.
+    assert judged_rows() == [(1, 2, "conflict")]
+    # The parts carry the mention links to the sources - not the judge's kind.
+    with session(seeded) as conn:
+        part_rows = conn.execute(
+            "SELECT note_a, note_b, kind FROM links "
+            "WHERE note_a IN (?, ?) OR note_b IN (?, ?) ORDER BY note_a, note_b",
+            (part_ids[0], part_ids[1], part_ids[0], part_ids[1]),
+        ).fetchall()
+    assert all(row["kind"] == "mention" for row in part_rows)
+
+    # AFTER the recompute of both parts and X: still no judged copy.
+    links = LinksService(seeded)
+    for part_id in part_ids:
+        links.compute_for_note(part_id)
+    links.compute_for_note(2)
+    assert judged_rows() == [(1, 2, "conflict")]
