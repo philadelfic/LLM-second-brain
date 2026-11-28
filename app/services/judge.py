@@ -73,6 +73,7 @@ from app.services.decision import DecisionService, DecisionUnavailable
 from app.services.dedup_actions import (
     JUDGE_ACTIONS_GROUP,
     MERGE,
+    NOTHING,
     derive,
     labels_of,
     rank,
@@ -534,7 +535,21 @@ class JudgeService:
             )
         self.last_attempt_ok = True
         self.last_meta = outcome.meta
-        return JudgeResult(verdict=bool(outcome.value), meta=outcome.meta)
+        verdict = bool(outcome.value)
+        if self._settings.dedup_action_mode == "multilabel":
+            # LSBN-F-31 (FR-31.12): the fallback answers BINARY - the action
+            # is only `merge` (a duplicate verdict) or `nothing`; a `link`
+            # is never derived here (no four answers to derive it from).
+            # `fallback` marks the pair's `dedup_action` record: the decision
+            # slot did not answer (unavailable/unsupported or the slot is
+            # disabled) - the #39 contract.
+            return JudgeResult(
+                verdict=verdict,
+                meta=outcome.meta,
+                action=MERGE if verdict else NOTHING,
+                fallback=True,
+            )
+        return JudgeResult(verdict=verdict, meta=outcome.meta)
 
     def verify_split(self, source: str, parts: list[str]) -> str | None:
         """The split verdict: None — nothing is lost, else the judge's reason.
