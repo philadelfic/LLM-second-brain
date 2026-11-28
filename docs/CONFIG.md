@@ -323,6 +323,7 @@ nothing.
 | `PORT` | `8080` | HTTP port |
 | `MCP_PATH` | `/mcp` | MCP server path |
 | `DB_PATH` | `/data/notes.db` | SQLite path |
+| `TRASH_RETENTION_DAYS` | `30` | how long a USER-deleted note stays in the trash before the cleanup job purges it (0 — keep it forever; the merge-absorbed notes are never purged) |
 | `MAX_NOTE_CHARS` | `35000` | note length limit |
 | `MAX_QUERY_CHARS` | `512` | search query length limit |
 

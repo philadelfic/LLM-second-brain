@@ -13,6 +13,9 @@ validation (P-2), the cleanup pass and its boundary (P-3), the counters
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fakes import HashEmbedder
 
@@ -20,9 +23,24 @@ from app.config import get_settings
 from app.services.notes import NoteService
 from app.services.worker import BackgroundWorker
 from app.storage import chunks, vectors
-from app.storage.db import init_db, session, transaction
+from app.storage.db import delete_note_physical, init_db, session, transaction
 
 DIM = 8
+
+# The ISO-8601 UTC format of the `deleted_at` column (the same one the DB
+# writes): "YYYY-MM-DDTHH:MM:SSZ".
+_ISO = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _days_ago(days: int) -> str:
+    """The `deleted_at` value of a note deleted `days` days ago.
+
+            The dates are computed from the CURRENT moment — a test with a
+            hardcoded date would be green at any retention (the relative
+            boundary is the point).
+    """
+    moment = datetime.now(UTC) - timedelta(days=days)
+    return moment.strftime(_ISO)
 
 
 @pytest.fixture
@@ -91,6 +109,13 @@ def _row_counts(settings, note_id: int) -> dict[str, int]:
             "fts": conn.execute(
                 "SELECT COUNT(*) FROM notes_fts WHERE rowid = ?", (note_id,)
             ).fetchone()[0],
+            "comment_fts": conn.execute(
+                "SELECT COUNT(*) FROM notes_comment_fts WHERE rowid = ?", (note_id,)
+            ).fetchone()[0],
+            "links": conn.execute(
+                "SELECT COUNT(*) FROM links WHERE note_a = ? OR note_b = ?",
+                (note_id, note_id),
+            ).fetchone()[0],
         }
 
 
@@ -143,11 +168,11 @@ def test_migration_backfills_the_trash_labels(tmp_path, monkeypatch) -> None:
         conn.execute("ALTER TABLE notes DROP COLUMN deleted_source")
         conn.execute(
             "INSERT INTO notes (text, title, deleted_at) VALUES ('a', 'A', ?)",
-            ("2026-01-01T00:00:00Z",),
+            (_days_ago(400),),
         )
         conn.execute(
             "INSERT INTO notes (text, title, deleted_at) VALUES ('b', 'B', ?)",
-            ("2026-01-02T00:00:00Z",),
+            (_days_ago(401),),
         )
         conn.execute(
             "INSERT INTO record_versions (entity, entity_id, version, event, source, "
@@ -213,8 +238,12 @@ def test_cleanup_purges_only_the_expired_user_trash(
 ) -> None:
     """A user deletion older than the retention — purged from all the indexes;
             a fresh one — stays; a merge absorption — stays (never purged).
+
+            The dates are RELATIVE to now: a note deleted 31 days ago is
+            purged, one deleted 29 days ago is not (the boundary is the
+            point — a hardcoded date would be green at any retention).
     """
-    settings = settings  # the retention is the default (30 days)
+    retention = settings.trash_retention_days  # the default (30 days)
     old_id = notes.save("давно удалённая")["id"]
     fresh_id = notes.save("недавно удалённая")["id"]
     merged_id = notes.save("поглощённая слиянием")["id"]
@@ -223,15 +252,9 @@ def test_cleanup_purges_only_the_expired_user_trash(
     notes.merge_into_parts(
         merged_id, notes.save("вторая сторона пары")["id"], [("Часть", "текст части")]
     )
-    _set_deleted_at(
-        settings, old_id, "2020-01-01T00:00:00Z"  # 31+ days ago
-    )
-    _set_deleted_at(
-        settings, fresh_id, "2026-11-27T00:00:00Z"  # 29 days ago
-    )
-    _set_deleted_at(
-        settings, merged_id, "2020-01-01T00:00:00Z"  # a year ago
-    )
+    _set_deleted_at(settings, old_id, _days_ago(retention + 1))
+    _set_deleted_at(settings, fresh_id, _days_ago(retention - 1))
+    _set_deleted_at(settings, merged_id, _days_ago(365))
     _add_vector(settings, old_id)
     _add_vector(settings, fresh_id)
     _add_vector(settings, merged_id)
@@ -243,6 +266,8 @@ def test_cleanup_purges_only_the_expired_user_trash(
         "chunks": 0,
         "vec": 0,
         "fts": 0,
+        "comment_fts": 0,
+        "links": 0,
     }
     assert _row_counts(settings, fresh_id)["notes"] == 1
     assert _row_counts(settings, merged_id)["notes"] == 1
@@ -256,6 +281,130 @@ def test_cleanup_purges_only_the_expired_user_trash(
     assert versions > 0
 
 
+def test_cleanup_boundary_moves_with_the_retention(
+    notes, settings, worker, monkeypatch
+) -> None:
+    """The boundary is the retention itself: a note deleted (retention + 1)
+            days ago is purged, one deleted (retention - 1) days ago is not —
+            the SQL threshold and the dates agree.
+    """
+    retention = settings.trash_retention_days
+    old_id = notes.save("давно удалённая")["id"]
+    fresh_id = notes.save("недавно удалённая")["id"]
+    notes.delete(old_id)
+    notes.delete(fresh_id)
+    _set_deleted_at(settings, old_id, _days_ago(retention + 1))
+    _set_deleted_at(settings, fresh_id, _days_ago(retention - 1))
+
+    assert worker.process_trash_notes() == 1
+    assert _row_counts(settings, old_id)["notes"] == 0
+    assert _row_counts(settings, fresh_id)["notes"] == 1
+
+
+def test_the_second_pass_of_the_expiration_job_is_the_cleanup(
+    notes, settings, worker
+) -> None:
+    """FR-4 is anchored in the JOB: the second pass of `_process_expiration`
+            purges the trash — without it the note stays.
+
+            The check reads the job's own run (the async wrapper), so the
+            pass cannot be removed from the chain unnoticed.
+    """
+    retention = settings.trash_retention_days
+    old_id = notes.save("давно удалённая")["id"]
+    notes.delete(old_id)
+    _set_deleted_at(settings, old_id, _days_ago(retention + 1))
+
+    assert asyncio.run(worker._process_expiration()) == 0  # no expired notes
+    assert _row_counts(settings, old_id)["notes"] == 0  # the trash is purged
+
+
+def test_a_restored_note_is_not_purged(notes, settings, worker) -> None:
+    """The race with the operator's restore: the note is restored between the
+            selection of the candidates and the delete transaction — the note
+            (its row, its vector, its FTS and its versions) stays.
+
+            The restore is planted right after the candidates are read (the
+            first connection of the pass) — the window the reviewer described.
+    """
+    import contextlib
+
+    from app.services import worker as worker_module
+
+    retention = settings.trash_retention_days
+    note_id = notes.save("восстановленная между выбором и транзакцией")["id"]
+    notes.delete(note_id)
+    _set_deleted_at(settings, note_id, _days_ago(retention + 1))
+    _add_vector(settings, note_id)
+
+    real_session = worker_module.session
+    opened = {"n": 0}
+
+    @contextlib.contextmanager
+    def racing_session(settings_arg):
+        # The first connection of the pass reads the candidates; the restore
+        # lands right after that read, before the delete transaction.
+        with real_session(settings_arg) as conn:
+            yield conn
+        opened["n"] += 1
+        if opened["n"] == 1:
+            with real_session(settings_arg) as conn:
+                conn.execute(
+                    "UPDATE notes SET deleted_at = NULL WHERE id = ?", (note_id,)
+                )
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(worker_module, "session", racing_session)
+    try:
+        assert worker.process_trash_notes() == 0
+    finally:
+        monkeypatch.undo()
+
+    counts = _row_counts(settings, note_id)
+    assert counts["notes"] == 1
+    assert counts["vec"] == 1
+    assert counts["fts"] == 1
+    with session(settings) as conn:
+        versions = conn.execute(
+            "SELECT COUNT(*) FROM record_versions WHERE entity = 'note' "
+            "AND entity_id = ?",
+            (note_id,),
+        ).fetchone()[0]
+    assert versions > 0
+
+
+def test_a_broken_note_does_not_stop_the_pass(notes, settings, worker) -> None:
+    """A poison note (the deletion fails) does not block the rest of the
+            trash: the failure is journaled and the pass goes on.
+    """
+    retention = settings.trash_retention_days
+    broken_id = notes.save("сломанная заметка")["id"]
+    good_id = notes.save("обычная заметка")["id"]
+    notes.delete(broken_id)
+    notes.delete(good_id)
+    _set_deleted_at(settings, broken_id, _days_ago(retention + 1))
+    _set_deleted_at(settings, good_id, _days_ago(retention + 1))
+
+    real_delete = delete_note_physical
+
+    def failing_delete(conn, target_id: int) -> None:
+        if target_id == broken_id:
+            raise RuntimeError("the row is broken")
+        real_delete(conn, target_id)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(
+        "app.services.worker.delete_note_physical", failing_delete
+    )
+    try:
+        assert worker.process_trash_notes() == 1  # the good note is purged
+    finally:
+        monkeypatch.undo()
+
+    assert _row_counts(settings, broken_id)["notes"] == 1  # it stays in the trash
+    assert _row_counts(settings, good_id)["notes"] == 0
+
+
 def test_cleanup_is_off_when_the_retention_is_zero(
     notes, settings, worker, monkeypatch
 ) -> None:
@@ -266,7 +415,7 @@ def test_cleanup_is_off_when_the_retention_is_zero(
     worker = BackgroundWorker(settings, HashEmbedder(DIM))
     note_id = notes.save("удалённая навсегда")["id"]
     notes.delete(note_id)
-    _set_deleted_at(settings, note_id, "2020-01-01T00:00:00Z")
+    _set_deleted_at(settings, note_id, _days_ago(400))
     assert worker.process_trash_notes() == 0
     assert _row_counts(settings, note_id)["notes"] == 1
 
@@ -277,7 +426,7 @@ def test_cleanup_event(caplog, notes, settings, worker) -> None:
 
     note_id = notes.save("удалённая давно")["id"]
     notes.delete(note_id)
-    _set_deleted_at(settings, note_id, "2020-01-01T00:00:00Z")
+    _set_deleted_at(settings, note_id, _days_ago(400))
     with caplog.at_level(logging.INFO, logger="app"):
         assert worker.process_trash_notes() == 1
     events = [
@@ -374,7 +523,7 @@ def test_cleanup_leaves_no_orphans(notes, settings, worker) -> None:
     service = NoteService(settings, HashEmbedder(DIM))
     note_id = notes.save("удалённая давно")["id"]
     notes.delete(note_id)
-    _set_deleted_at(settings, note_id, "2020-01-01T00:00:00Z")
+    _set_deleted_at(settings, note_id, _days_ago(400))
     _add_vector(settings, note_id)
     assert service.health_counts()["vectors_trash"] == 1
     assert worker.process_trash_notes() == 1
@@ -421,7 +570,7 @@ def test_chunk_rows_go_with_the_purged_note(notes, settings, worker) -> None:
     """The physical deletion — the chunks of the note go too."""
     note_id = notes.save("удалённая с чанками")["id"]
     notes.delete(note_id)
-    _set_deleted_at(settings, note_id, "2020-01-01T00:00:00Z")
+    _set_deleted_at(settings, note_id, _days_ago(400))
     with session(settings) as conn, transaction(conn):
         chunks.replace_note_chunks(conn, note_id, [("удалённая с чанками", 10)])
     assert chunks_count(settings, note_id) == 1

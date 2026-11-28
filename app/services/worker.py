@@ -3113,6 +3113,14 @@ class BackgroundWorker:
                     in days from `deleted_at` (the same ISO-8601 UTC format
                     as the column). Each note — a short transaction of its
                     own: one failure does not roll back the others.
+
+                    The race with the operator's restore: the candidates are
+                    read on ONE connection, but every note is deleted in a
+                    transaction of its own — a note restored (deleted_at=NULL)
+                    between the two would be purged with its vectors and
+                    versions. The predicate is therefore RE-CHECKED inside
+                    the delete transaction: a note that no longer matches
+                    (restored, re-labelled) is left alone.
         """
         retention = self._settings.trash_retention_days
         if retention <= 0:
@@ -3129,9 +3137,34 @@ class BackgroundWorker:
         deleted = 0
         for row in rows:
             note_id = int(row["id"])
-            with session(self._settings) as conn, transaction(conn):
-                delete_note_physical(conn, note_id)
-                deleted += 1
+            try:
+                with session(self._settings) as conn, transaction(conn):
+                    # The predicate again — inside the transaction: the
+                    # operator's restore between the selection and this
+                    # transaction leaves the note alive.
+                    still_ours = conn.execute(
+                        "SELECT 1 FROM notes WHERE id = ? AND deleted_at IS NOT NULL "
+                        "AND deleted_source = 'user' AND deleted_at <= "
+                        "strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)",
+                        (note_id, f"-{retention} days"),
+                    ).fetchone()
+                    if still_ours is None:
+                        continue
+                    delete_note_physical(conn, note_id)
+                    deleted += 1
+            except Exception as exc:  # noqa: BLE001 — one note does not stop the pass
+                # A poison note (a broken row, a locked DB) must not block the
+                # rest of the trash: the failure is journaled and the pass goes
+                # on (the note stays in the trash — the next pass retries).
+                logging.getLogger("app").warning(
+                    "trash cleanup: a note was not purged — the pass continues",
+                    extra={
+                        "event": "trash_cleanup_failed",
+                        "job": EXPIRATION_JOB,
+                        "note_id": note_id,
+                        "detail": str(exc),
+                    },
+                )
         if deleted:
             # The observable of the pass — one event with the numbers (the
             # `expiration_cleanup` precedent: an empty pass is silent).
