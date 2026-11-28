@@ -66,8 +66,8 @@ SOURCE_MIGRATION_SPLIT = "migration_split"
 
 MIGRATION_NOTES_TABLE = "migration_notes"
 
-# Note statuses in a migration (design §3): 'ожидает' — waiting to be split
-# (the text stays in the previous base); 'нарезана'/'карантин'/'expired' — the M2 job.
+# Note statuses in a migration (design §3): waiting — waiting to be split
+# (the text stays in the previous base); split/quarantine/expired — the M2 job.
 _MIGRATION_NOTES_DDL = f"""
 CREATE TABLE IF NOT EXISTS {MIGRATION_NOTES_TABLE} (
   old_id     INTEGER PRIMARY KEY,
@@ -467,7 +467,7 @@ def create_new_base(
                     {"file": prev_name, "note_chars": _live_limit_or(src, target)},
                 ],
             )
-            # Non-fitting → 'ожидает' (the text stays in the previous base): the ids are
+            # Non-fitting → the waiting status (the text stays in the previous base): the ids are
             # taken from the SOURCE — the new base does not have them, the long ones did
             # not pour. A cross-connection in one INSERT is impossible — a transfer.
             long_ids = [
@@ -741,7 +741,7 @@ def reverse_pour(
                 )
             # The away base joins the end of the chain; state → phase (done on a return
             # up, aborted on an interruption — M3): the receiver's migration_notes are
-            # untouched (after a forward pour the 'ожидает' rows were written to the away
+            # untouched (after a forward pour the waiting rows were written to the away
             # base, not the receiver).
             away_name = Path(away_file).name
             _set_meta(src, META_SCHEMA_NOTE_CHARS, str(target))
@@ -939,7 +939,7 @@ def backfill_origin_note_ids(settings: Settings) -> dict:
     """Fill notes.origin_note_id of the already split notes (3.6.2).
 
     The source of truth is a `migration_notes` row of a split source
-    ('нарезана' + the new_ids JSON of its parts), not a meta stamp: `meta` is
+    (the split status + the new_ids JSON of its parts), not a meta stamp: `meta` is
     poured between bases (_POUR_SPECS), and a stamp would claim the work done
     in a base that never had the split. Idempotency lives in the data —
     `WHERE origin_note_id IS NULL`: a repeated start changes nothing, and a

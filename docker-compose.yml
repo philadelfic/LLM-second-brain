@@ -250,6 +250,8 @@ services:
       HISTORY_MAX_VERSIONS: "0"         # versions kept per record (0 — keep everything; >0 — prune with re-base)
       HISTORY_RETENTION_DAYS: "0"       # version retention in days (0 — unlimited; >0 — prune with re-base)
       HISTORY_DELTA_INLINE_MAX: "2048"  # threshold "full value ↔ line delta", chars (≥1)
+      # --- the trash retention (LSBN-F-29, release 3.10.0) ---
+      TRASH_RETENTION_DAYS: "30"       # trash retention in days (0 — keep forever; merge deletions are never purged)
       # --- area flags (No40, release 3.2.0): skills/terms/user-facts surfaces ---
       AREA_SKILLS_ENABLED: "true"       # skills area on/off; its queue stays visible in /health.areas
       AREA_TERMS_ENABLED: "true"        # terms area on/off; its queue stays visible in /health.areas

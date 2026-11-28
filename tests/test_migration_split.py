@@ -31,7 +31,7 @@ from app.storage.migration import (
 )
 from fakes import FixedSummarizer
 
-_LONG = "длинная заметка про миграцию хранилища " * 150  # ~5100 знаков
+_LONG = "длинная заметка про миграцию хранилища " * 150  # ~5100 chars
 
 
 class _SplitJudge:
@@ -382,7 +382,7 @@ class TestSplitJob:
         """Facts coverage < SPLIT_FACTS_FLOOR — quarantine WITHOUT a judge call."""
         settings = get_settings()
         facts = "таймаут 3600 секунд, релиз 3.6.3, хост db.internal:5432; "
-        long_facts = facts * 60  # > 1500 знаков
+        long_facts = facts * 60  # > 1500 chars
         init_db(settings, note_chars=20000)
         with session(settings) as conn, transaction(conn):
             conn.execute("INSERT INTO notes(id, text) VALUES (2, ?)", (long_facts,))

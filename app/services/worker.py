@@ -170,6 +170,8 @@ from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
 from app.services.classifier import Classification, ClassificationError, Classifier
 from app.services.decision import SLOT_DECISION, DecisionService
 from app.services.dedup import DeduplicationService
+from app.services.dedup_actions import CONTRADICTS, LINK, LINK_CONFLICT, MERGE, NOTHING
+from app.services import dedup_stats
 from app.services.embedding import Embedder, EmbeddingError
 # The back-off and its ceiling moved into the job framework (lsb-0014, arch §3.3):
 # the framework owns the reliability contract; the worker's loops reuse the names.
@@ -185,9 +187,13 @@ from app.services.jobs import (
     run_loop,
 )
 from app.services.jobs import next_interval  # noqa: F401  - re-export kept for the queue-contract test (tests/test_jobs.py)
-from app.services.judge import Judge, JudgeError
+from app.services.judge import Judge, JudgeError, JudgeResult
+from app.services.links import LinksService
 from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
+# LSBN-F-29 (FR-10): the merge verdicts — the reason of the merge journal record.
+from app.services.logs import MERGE_VERDICT_FALLBACK, MERGE_VERDICT_JUDGE
 from app.services.namespaces import NamespaceService
+from app.services.search import SearchService
 from app.services.notes import NoteService
 from app.services.operations import (
     GENERATIVE_OPERATIONS,
@@ -272,6 +278,13 @@ NODES_RECLASS_KIND = "reclass"
 #: The deferred merge pair's warning kind (LSBN-F-23, p. 6): within 2 rounds
 #: the model gave no full coverage — both notes are alive; the pair awaits attention.
 MERGE_DEFERRED_WARNING = "merge_deferred"
+
+#: The conflict pair's warning kind (LSBN-F-28, FR-28.8): the human's review
+#: candidate — two notes about the same thing whose facts diverge; lives until
+#: a manual resolution. The canonical constant is `warnings.KIND_NOTE_CONFLICT`;
+#: the value is duplicated here (the MERGE_DEFERRED_WARNING precedent): the
+#: worker keeps its warnings surface annotation-only — no runtime import.
+NOTE_CONFLICT_WARNING = "note_conflict"
 
 # The pair attempt counter and the "needs attention" state (#39, arch §6.8):
 # non-transient outcomes freeze the pair — the task stops being taken
@@ -362,8 +375,8 @@ _OPERATION_BY_TASK: dict[tuple[str, str], str] = {
     # group.
     (MERGE_JOB, "merge"): MERGE_JOB,
     ("classify", NODES_RECLASS_KIND): "classify",
-    # The note-carrier rows (release 3.10.0, P-17/D-4; the design §4.5, "обязательная
-    # регистрация"): `_quarantine_note` writes the quarantine carrier of summarize,
+    # The note-carrier rows (release 3.10.0, P-17/D-4; the design §4.5, "mandatory
+    # registration"): `_quarantine_note` writes the quarantine carrier of summarize,
     # title and the classify sweep with slot = kind = operation. The pair MUST be
     # known here: otherwise the repeated forward run of the slot migration reads it
     # as "unknown" and stamps attention on the carriers — they would hang forever
@@ -390,7 +403,7 @@ def _note_carrier_free_sql(operation: str, note_ref: str = "notes.id") -> str:
     """The SQL fragment "the note has no frozen carrier row of `operation`".
 
             The ONE predicate of the quarantine carriers (release 3.10.0, P-17/D-4;
-            the design §4.5, "одним фрагментом SQL во всех местах"): a note frozen
+            the design §4.5, "one SQL fragment in every place"): a note frozen
             by a carrier (`slot = kind = operation`, `status = 'pending'`,
             `attention_at IS NOT NULL`) is not taken by the loop and is not counted
             in `pending` — the work waits for a human. The readers: the summarize/
@@ -1097,6 +1110,14 @@ class BackgroundWorker:
         # it needs no summarization notifier — after the merge the worker wakes
         # its own loops (notify_summary_pending/notify_embedding_pending).
         self._notes = NoteService(settings, embedding=embedding)
+        # LSBN-F-31: the writer of the judged pairs (`link` action). The same
+        # deps as `self._notes` (the shared embedder - the service is
+        # assembled here, like NoteService); the worker uses ONLY
+        # `store_judged_pair` (pure SQL) - the recompute of the links goes on
+        # its own `links` job with the shared instance of build_services.
+        self._links = LinksService(
+            settings, search=SearchService(settings, embedding=embedding)
+        )
         # Grooming (Phase 10, Step 4): the default-note classifier after
         # summarization; None — a test mode without classification.
         self._classifier = classifier
@@ -2494,7 +2515,7 @@ class BackgroundWorker:
     def _release_edited_carriers(self, operation: str) -> int:
         """Release the carriers whose note text changed since the freeze (P-17).
 
-                    The edit protocol (the design §4.5, "правка текста"): at the
+                    The edit protocol (the design §4.5, "text editing"): at the
                     beginning of the carrier's run (`process_summary_pending`,
                     `process_title_pending`, `_sweep_classifier`) the frozen carriers
                     of `operation` are compared by the stored text fingerprint with the
@@ -2545,7 +2566,7 @@ class BackgroundWorker:
                 return {"job_id": job_id, "released": False, "found": False}
             was_attention = row["attention_at"] is not None
             # The note-carrier row (release 3.10.0, P-17/D-4; the design §4.5,
-            # "снятая строка носителя закрывается"): nobody processes a carrier, so
+            # "a released carrier row is closed"): nobody processes a carrier, so
             # a released carrier is CLOSED (`status = 'done'`) — a `pending` row
             # would hang forever (the purge removes only `done`). The pair test is
             # the membership of the row's OWN (slot, kind) in `_NOTE_CARRIER_OPS`:
@@ -3041,6 +3062,12 @@ class BackgroundWorker:
                         "count": deleted,
                     },
                 )
+            # LSBN-F-29 (FR-4): the SECOND pass of the same job — the trash
+            # cleanup: the user-deleted notes that outlived the retention
+            # (TRASH_RETENTION_DAYS) are physically deleted. The same job, the
+            # same interval, no new JobSpec (the brief's trap 8). The event
+            # ('trash_cleanup') is written by the pass itself.
+            await asyncio.to_thread(self.process_trash_notes)
         return deleted
 
     def process_expired_notes(self) -> int:
@@ -3070,6 +3097,93 @@ class BackgroundWorker:
             with session(self._settings) as conn, transaction(conn):
                 delete_note_physical(conn, note_id)
                 deleted += 1
+        return deleted
+
+    def process_trash_notes(self) -> int:
+        """Purge the user-deleted notes past the trash retention; the count.
+
+                    LSBN-F-29 (FR-4/FR-5): the second pass of the `expiration`
+                    job — the notes the operator deleted (`deleted_at` +
+                    `deleted_source='user'`) that outlived
+                    `TRASH_RETENTION_DAYS` are physically deleted (the note,
+                    its chunks, its vectors and its FTS rows — the same
+                    `delete_note_physical` as the TTL pass).
+
+                    The predicate is STRICT: `deleted_source='user'` only —
+                    the merge-absorbed notes (`'merge'`, the F-30 unmerge
+                    base) are never purged, and the TTL notes are not seen
+                    here at all (they are alive — `deleted_at IS NULL` — and
+                    their own pass deletes them).
+
+                    `trash_retention_days <= 0` — the cleanup is off: 0
+                    immediately, nothing is purged. The retention is counted
+                    in days from `deleted_at` (the same ISO-8601 UTC format
+                    as the column). Each note — a short transaction of its
+                    own: one failure does not roll back the others.
+
+                    The race with the operator's restore: the candidates are
+                    read on ONE connection, but every note is deleted in a
+                    transaction of its own — a note restored (deleted_at=NULL)
+                    between the two would be purged with its vectors and
+                    versions. The predicate is therefore RE-CHECKED inside
+                    the delete transaction: a note that no longer matches
+                    (restored, re-labelled) is left alone.
+        """
+        retention = self._settings.trash_retention_days
+        if retention <= 0:
+            return 0
+        with session(self._settings) as conn:
+            rows = conn.execute(
+                "SELECT id FROM notes WHERE deleted_at IS NOT NULL "
+                "AND deleted_source = 'user' AND deleted_at <= "
+                "strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)",
+                (f"-{retention} days",),
+            ).fetchall()
+        if not rows:
+            return 0
+        deleted = 0
+        for row in rows:
+            note_id = int(row["id"])
+            try:
+                with session(self._settings) as conn, transaction(conn):
+                    # The predicate again — inside the transaction: the
+                    # operator's restore between the selection and this
+                    # transaction leaves the note alive.
+                    still_ours = conn.execute(
+                        "SELECT 1 FROM notes WHERE id = ? AND deleted_at IS NOT NULL "
+                        "AND deleted_source = 'user' AND deleted_at <= "
+                        "strftime('%Y-%m-%dT%H:%M:%SZ','now', ?)",
+                        (note_id, f"-{retention} days"),
+                    ).fetchone()
+                    if still_ours is None:
+                        continue
+                    delete_note_physical(conn, note_id)
+                    deleted += 1
+            except Exception as exc:  # noqa: BLE001 — one note does not stop the pass
+                # A poison note (a broken row, a locked DB) must not block the
+                # rest of the trash: the failure is journaled and the pass goes
+                # on (the note stays in the trash — the next pass retries).
+                logging.getLogger("app").warning(
+                    "trash cleanup: a note was not purged — the pass continues",
+                    extra={
+                        "event": "trash_cleanup_failed",
+                        "job": EXPIRATION_JOB,
+                        "note_id": note_id,
+                        "detail": str(exc),
+                    },
+                )
+        if deleted:
+            # The observable of the pass — one event with the numbers (the
+            # `expiration_cleanup` precedent: an empty pass is silent).
+            logging.getLogger("app").info(
+                "trash cleanup: purged the notes past the retention",
+                extra={
+                    "event": "trash_cleanup",
+                    "job": EXPIRATION_JOB,
+                    "deleted": deleted,
+                    "retention_days": retention,
+                },
+            )
         return deleted
 
     # --- job queues per slots (Phase 11, decision #10) ------------------------
@@ -3119,7 +3233,7 @@ class BackgroundWorker:
         self._ensure_job_table()
         with session(self._settings) as conn, transaction(conn):
             # The carriers' hygiene (release 3.10.0, P-17/D-4; the design §4.5,
-            # "гигиена"): a note gone to the trash will never be summarized/titled/
+            # "hygiene"): a note gone to the trash will never be summarized/titled/
             # classified again — its carrier rows are CLOSED here (`status = 'done'`,
             # `attention_at = NULL`), or they would hang in the attention lists
             # forever. The pair `kind IN (...) AND slot = kind` is exactly the set
@@ -4367,15 +4481,98 @@ class BackgroundWorker:
                         break
                     continue  # the work stays pending — a retry on back-off
                 if best is not None:
-                    older_id, cosine_value = best
-                    # A merge job into the summary slot's queue (decision #10).
-                    self._create_job(
-                        "summary",
-                        "merge",
-                        note_id,
-                        payload=json.dumps(
-                            {"older_id": older_id, "cosine": cosine_value}
-                        ),
+                    (
+                        older_id,
+                        cosine_value,
+                        action,
+                        link_kind,
+                        pair_rank,
+                        pair_answers,
+                        pair_source,
+                    ) = best
+                    if action == LINK:
+                        # LSBN-F-31: the `link` action writes the judged pair -
+                        # no merge job, no text touched (a contradiction and a
+                        # "complements" pair stay two live notes; the 1500-note
+                        # limit is not spent). `link_kind` is conflict|related.
+                        self._links.store_judged_pair(
+                            note_id, older_id, str(link_kind), pair_rank
+                        )
+                        if str(link_kind) == LINK_CONFLICT:
+                            # LSBN-F-28 (FR-28.7 + the review fix): the
+                            # conflict pair's SINGLE journal record (OQ-6 - no
+                            # `dedup_action` duplicate): the pair, the cosine,
+                            # the class, the four answers with their
+                            # probabilities (the whole verdict travels with the
+                            # record - the P(contradicts) alone would lose the
+                            # rest when the gate revisits OQ-6), the "contradicts"
+                            # probability if the source gave one, the rank, the
+                            # initiator and the answer source. No note texts
+                            # here - id fields only.
+                            logging.getLogger("app").info(
+                                "dedup: conflict pair - both notes kept, "
+                                "a manual review is needed",
+                                extra={
+                                    "event": "dedup_conflict",
+                                    "job": JUDGE_JOB,
+                                    "note_id": note_id,
+                                    "candidate_id": older_id,
+                                    "cosine": cosine_value,
+                                    "class": "conflict",
+                                    "answers": dict(pair_answers),
+                                    "probability": (
+                                        self._contradicts_probability(pair_answers)
+                                    ),
+                                    "rank": pair_rank,
+                                    "initiator": "background",
+                                    "source": pair_source,
+                                },
+                            )
+                            # LSBN-F-28 (FR-28.8): the human's review candidate
+                            # - one open warning per pair (the upsert key is
+                            # the smaller id), the failure never breaks the
+                            # dedup loop (the merge_deferred precedent).
+                            self._open_conflict_warning(
+                                note_id,
+                                older_id,
+                                cosine=cosine_value,
+                                probability=(
+                                    self._contradicts_probability(pair_answers)
+                                ),
+                                rank=pair_rank,
+                            )
+                    else:
+                        # A merge job into the summary slot's queue (decision #10).
+                        # LSBN-F-29 (FR-10): the verdict of the pair travels
+                        # with the job — the merge journal records WHY the pair
+                        # was merged ("judge DUPLICATE" — the judge answered
+                        # that, or "cosine fallback" — no judge, the similarity
+                        # threshold decided).
+                        self._create_job(
+                            "summary",
+                            "merge",
+                            note_id,
+                            payload=json.dumps(
+                                {
+                                    "older_id": older_id,
+                                    "cosine": cosine_value,
+                                    "verdict": (
+                                        MERGE_VERDICT_JUDGE
+                                        if self._judge is not None
+                                        else MERGE_VERDICT_FALLBACK
+                                    ),
+                                }
+                            ),
+                        )
+                    # Fix cycle 1 (the review minor): the quota slot and the
+                    # action counter are taken AFTER the successful write - a
+                    # failed write keeps both (the pair retries pending, and
+                    # the retry re-peekes the quota instead of paying twice).
+                    dedup_stats.try_consume(
+                        self._settings.dedup_action_daily_limit
+                    )
+                    dedup_stats.note_action(
+                        MERGE if action == MERGE else str(link_kind)
                     )
             self._mark_job_done(job["id"])
             done += 1
@@ -4546,6 +4743,15 @@ class BackgroundWorker:
                     # contract: it is written with a NULL title and goes to the
                     # `title` queue (release 3.9.0, LSBN-S-12).
                     [(part.title, part.text) for part in merge_result.parts],
+                    # LSBN-F-29 (FR-10): the merge metrics — the journal record
+                    # of the merge (the reason): the similarity, the model that
+                    # merged, the judge model and the verdict of the pair.
+                    metrics={
+                        "cosine": payload.get("cosine"),
+                        "model": merge_result.meta.model,
+                        "judge_model": self._settings.judge_model,
+                        "verdict": payload.get("verdict"),
+                    },
                 )
                 if not outcome["merged"]:
                     # The earlier note vanished (the operator deleted it) between the read and
@@ -4690,7 +4896,7 @@ class BackgroundWorker:
                     (upsert: re-deferring the same pair moves updated_at, does not
                     multiply rows); the payload carries the later note, the rounds
                     count, the reason and the loop's numbers (the stop reason and
-                    the last violation — OQ-4 "отложение с числами"). With the
+                    the last violation — OQ-4 "deferral with the numbers"). With the
                     warnings service unavailable (test DI builds) the deferring
                     remains a journal event only — it does not spoil the data.
         """
@@ -4735,7 +4941,88 @@ class BackgroundWorker:
                 },
             )
 
+    def _open_conflict_warning(
+        self,
+        note_id: int,
+        candidate_id: int,
+        *,
+        cosine: float,
+        probability: float | None,
+        rank: float,
+    ) -> None:
+        """Open the pair's `note_conflict` warning (LSBN-F-28, FR-28.8).
+
+                    One open warning per pair (OQ-4): the subject is the SMALLER id -
+                    the upsert key `(subject_type, subject_id, kind)` stays stable
+                    whichever side re-judges the pair (a repeat updates the row,
+                    never multiplies it); `payload.other_id` carries the other
+                    side. The payload is id/number fields only - no note texts
+                    (FR-28.7's rule, the same for the human channel). The message
+                    is a human-facing review request (OQ-1: the resolution is
+                    manual). With the warnings service unavailable (test DI
+                    builds) the conflict stays a journal event only; a failure
+                    here never breaks the dedup loop (the merge_deferred
+                    precedent) - the loop logs `warning_open_failed` and the pair
+                    stays processed.
+        """
+        if self._warnings is None:
+            return
+        subject_id = min(note_id, candidate_id)
+        other_id = max(note_id, candidate_id)
+        payload = {
+            "other_id": other_id,
+            "cosine": cosine,
+            "class": "conflict",
+            "probability": probability,
+            "rank": rank,
+        }
+        try:
+            self._warnings.open(
+                NOTE_CONFLICT_WARNING,
+                "note",
+                subject_id,
+                "в памяти конфликт: две заметки об одном, факты расходятся — "
+                "нужен разбор",
+                payload,
+            )
+        except Exception:  # noqa: BLE001 — a warning does not break the loop
+            logging.getLogger("app").warning(
+                "dedup: failed to record note_conflict warning",
+                extra={
+                    "event": "warning_open_failed",
+                    "job": JUDGE_JOB,
+                    "kind": NOTE_CONFLICT_WARNING,
+                    # The same field semantics as the merge_deferred event:
+                    # older_id - the pair's earlier side (the smaller id, the
+                    # warning's subject), note_id - the later one.
+                    "older_id": subject_id,
+                    "note_id": other_id,
+                },
+            )
+
     # --- background dedup (Phase 8, Stages 2–3) -------------------------------
+
+    @staticmethod
+    def _answer_source(result: JudgeResult) -> str:
+        """Who answered the pair for the journal (LSBN-F-28, FR-28.7):
+        `decision` - the decision slot, `generative` - the generative fallback
+        (`JudgeResult.fallback`). The conflict branch of the real generative
+        path is unreachable (FR-28.11): a `dedup_conflict` record's source is
+        `decision` on the live wiring."""
+        return "generative" if result.fallback else "decision"
+
+    @staticmethod
+    def _contradicts_probability(answers: dict) -> float | None:
+        """The pair's "contradicts" probability for the conflict journal
+        (LSBN-F-28, FR-28.7): the multilabel answers carry it per question
+        (`{label, probability}`); None - the source did not give one (a
+        verdict-only binary seam, FR-28.7's null case)."""
+        answer = answers.get(CONTRADICTS)
+        if isinstance(answer, dict):
+            probability = answer.get("probability")
+            if probability is not None:
+                return float(probability)
+        return None
 
     def _find_dedup_candidates(
         self, note_id: int, vector: list[float], namespace: str = "default"
@@ -4776,21 +5063,41 @@ class BackgroundWorker:
         note_id: int,
         candidates: list[tuple[int, float]],
         by_id: dict,
-    ) -> tuple[int, float] | None:
-        """Pick a candidate for merging: the judge (Stage 3.2) or the fallback.
+    ) -> tuple[int, float, str, str | None, float, dict, str | None] | None:
+        """Pick a candidate and the pair's action: the judge (Stage 3.2) or the fallback.
 
                     The judge (Judge): asked per each live candidate in closeness
-                    descending order (the find_candidates output order); the first
-                    "DUPLICATE" verdict — the sentence (candidate_id, cosine). "NOT
-                    DUPLICATE" for all — None: no merge, the note counts as processed
-                    (repeating the question over an unchanged text is pointless: dedup
-                    waits for the next vectorization, and that happens only after a text
-                    change). Each pair is logged (event=dedup_judge) — the prefilter
-                    verdicts' observability.
+                    descending order (the find_candidates output order). The return -
+                    `(candidate_id, cosine, action, link_kind, rank, answers, source)`
+                    of the FIRST candidate with a non-`nothing` action, or None: no
+                    action, the note counts as processed (repeating the question over
+                    an unchanged text is pointless: dedup waits for the next
+                    vectorization, and that happens only after a text change). The
+                    walk stops at the first non-`nothing` action (LSBN-F-31, OQ-7:
+                    the candidates go by descending cosine, the closest is the
+                    likeliest merge; a second action on the same note would multiply
+                    connectivity without a request). `source` - who answered the pair
+                    (LSBN-F-28, FR-28.7): `decision`/`generative` by
+                    `JudgeResult.fallback`; None - no judge at all (the cosine
+                    fallback answered nothing).
+
+                    LSBN-F-31 (`multilabel`): the four-question judge; the action
+                    comes on the JudgeResult (derived by the code rules in
+                    JudgeService). Every judged pair is journaled (`dedup_action`,
+                    spec 6.3) EXCEPT the conflict pair (LSBN-F-28, OQ-6): its single
+                    record is `dedup_conflict`, written when the action is APPLIED
+                    (process_judge_pending) - a second event on the same pair would
+                    break the "how many conflicts" count.
+
+                    The `binary` mode: the single question, the former
+                    `dedup_judge` event (no new fields), the first "DUPLICATE"
+                    verdict is a `merge` action - the outcome bit-in-bit. The
+                    conflict branch is unreachable here: no four answers exist to
+                    derive it from (LSBN-F-28, FR-28.11).
 
                     The fallback without a judge (DI None, the Stage-2.2 test mode): the
                     first candidate with cosine ≥ DEDUP_SIMILARITY (the output is
-                    sorted).
+                    sorted) - a `merge` action.
 
                     JudgeError is propagated — process_judge_pending treats a judge
                     failure as a merge failure: the work stays pending (NFR-3) or, for
@@ -4804,7 +5111,7 @@ class BackgroundWorker:
         """
         if self._judge is None:
             # The Stage-2.2 fallback (a test mode): the output is sorted.
-            return next(
+            found = next(
                 (
                     pair
                     for pair in candidates
@@ -4812,6 +5119,10 @@ class BackgroundWorker:
                 ),
                 None,
             )
+            if found is None:
+                return None
+            return (found[0], found[1], MERGE, None, 0.0, {}, None)
+        multilabel = self._settings.dedup_action_mode == "multilabel"
         for candidate_id, cosine_value in candidates:
             result = self._judge.judge(
                 by_id[note_id]["text"], by_id[candidate_id]["text"]
@@ -4823,6 +5134,75 @@ class BackgroundWorker:
                 note_id=note_id,
                 candidate_id=candidate_id,
             )
+            if multilabel:
+                action = result.action
+                if action == NOTHING and result.verdict:
+                    # A verdict-only result in the multilabel mode: the
+                    # generative fallback (P-6 maps the verdict into the
+                    # action explicitly) or a binary test double - its
+                    # "duplicate" is a merge.
+                    action = MERGE
+                limit = self._settings.dedup_action_daily_limit
+                if action == LINK and result.link_kind == LINK_CONFLICT:
+                    # LSBN-F-28 (OQ-6): the conflict pair's single journal
+                    # record is `dedup_conflict`, written when the action is
+                    # APPLIED (process_judge_pending). No `dedup_action`
+                    # duplicate here - two records on one pair would break
+                    # the "how many conflicts" count. The quota deferral
+                    # below keeps its own `dedup_deferred` event.
+                    pass
+                else:
+                    self._log_dedup_action(
+                        note_id,
+                        candidate_id,
+                        cosine_value,
+                        result,
+                        action=action,
+                        quota_left=dedup_stats.quota_left(limit),
+                    )
+                if action != NOTHING:
+                    # FR-31.8: the day quota of the auto-actions. A spent
+                    # quota defers the pair: the journal gets `dedup_deferred`,
+                    # NO data changes, the job closes as processed (the action
+                    # is NOT carried over); the remaining candidates are not
+                    # judged - there is no point paying for an answer that
+                    # will not apply (spec 7, the edge cases).
+                    # Fix cycle 1 (the review minor): the slot is NOT consumed
+                    # here - only PEEKED. The consumption happens in
+                    # process_judge_pending AFTER the successful write, so a
+                    # failed write does not waste a slot (a retry re-peekes).
+                    if dedup_stats.quota_left(limit) <= 0:
+                        logging.getLogger("app").info(
+                            "dedup: day quota spent - the action deferred",
+                            extra={
+                                "event": "dedup_deferred",
+                                "job": JUDGE_JOB,
+                                "note_id": note_id,
+                                "candidate_id": candidate_id,
+                                # LSBN-F-28 (the review fix): the DEFERRED
+                                # action is named too - an unapplied conflict
+                                # leaves its class in the journal even though
+                                # no `dedup_conflict` record exists (nothing
+                                # was applied).
+                                "action": action,
+                                "link_kind": result.link_kind,
+                                "rank": result.rank,
+                                "quota_left": dedup_stats.quota_left(limit),
+                            },
+                        )
+                        dedup_stats.note_action("deferred")
+                        return None
+                    return (
+                        candidate_id,
+                        cosine_value,
+                        action,
+                        result.link_kind,
+                        result.rank,
+                        dict(result.answers),
+                        self._answer_source(result),
+                    )
+                dedup_stats.note_action("uncertain" if result.uncertain else NOTHING)
+                continue
             logging.getLogger("app").info(
                 "dedup: judge verdict for cosine candidate",
                 extra={
@@ -4835,8 +5215,67 @@ class BackgroundWorker:
                 },
             )
             if result.verdict:
-                return (candidate_id, cosine_value)
+                # The binary path's answer source is never consumed (the
+                # conflict branch - the only reader of the source - is
+                # unreachable in this mode, FR-28.11): None, the value is
+                # not computed (the review nit).
+                return (candidate_id, cosine_value, MERGE, None, 0.0, {}, None)
         return None
+
+    def _log_dedup_action(
+        self,
+        note_id: int,
+        candidate_id: int,
+        cosine_value: float,
+        result: JudgeResult,
+        *,
+        action: str,
+        quota_left: int | None = None,
+    ) -> None:
+        """The `dedup_action` journal event (LSBN-F-31, spec 6.3): ONE record
+        per judged pair in the `multilabel` mode - the four answers with their
+        probabilities and the derived action. Probabilities NEVER go to the DB
+        (the owner decision of 08.10.2026) - the journal is their only store.
+
+                    An inconsistent label set (`uncertain`) additionally gets
+                    `dedup_uncertain` (FR-31.9): the action is `nothing`, the data
+                    is not touched. `quota_left` - the P-5 counter's remainder
+                    (None - the quota is not wired, the key is not written).
+                    `action` - the RESOLVED action of the walk (a verdict-only
+                    result of the generative fallback reads as `merge`): the
+                    journal names the action that WILL be applied, not the raw
+                    field (fix cycle 1, the review minor).
+        """
+        fields: dict[str, object] = {
+            "event": "dedup_action",
+            "job": JUDGE_JOB,
+            "note_id": note_id,
+            "candidate_id": candidate_id,
+            "cosine": cosine_value,
+            "answers": dict(result.answers),
+            "action": action,
+            "link_kind": result.link_kind,
+            "rank": result.rank,
+            "mode": self._settings.dedup_action_mode,
+            "fallback": result.fallback,
+        }
+        if quota_left is not None:
+            fields["quota_left"] = quota_left
+        logging.getLogger("app").info(
+            "dedup: judge action for cosine candidate", extra=fields
+        )
+        if result.uncertain:
+            logging.getLogger("app").info(
+                "dedup: inconsistent judge answers - no action",
+                extra={
+                    "event": "dedup_uncertain",
+                    "job": JUDGE_JOB,
+                    "note_id": note_id,
+                    "candidate_id": candidate_id,
+                    "cosine": cosine_value,
+                    "answers": dict(result.answers),
+                },
+            )
 
     # --- the summary loop: title generation (decision #9) ---------------------
 

@@ -172,6 +172,9 @@ OPTIONAL_ENV: dict[str, tuple[str, object]] = {
     # Phase 8 (Stage 2.1): background dedup — cosine candidates.
     "DEDUP_CANDIDATE_TOP_N": ("dedup_candidate_top_n", 3),
     "DEDUP_CANDIDATE_SIMILARITY": ("dedup_candidate_similarity", 0.80),
+    # LSBN-F-31 (3.10.0): the dedup judge mode and the daily quota of the auto-actions.
+    "DEDUP_ACTION_MODE": ("dedup_action_mode", "binary"),
+    "DEDUP_ACTION_DAILY_LIMIT": ("dedup_action_daily_limit", 20),
     # Phase 8 (Stage 3.1): the dedup LLM judge lfm2.5:latest (think:false).
     "JUDGE_THINK": ("judge_think", False),
     "JUDGE_MODEL_TYPE": ("judge_model_type", "generation"),  # №49
@@ -257,6 +260,9 @@ OPTIONAL_ENV: dict[str, tuple[str, object]] = {
     "HISTORY_MAX_VERSIONS": ("history_max_versions", 0),
     "HISTORY_RETENTION_DAYS": ("history_retention_days", 0),
     "HISTORY_DELTA_INLINE_MAX": ("history_delta_inline_max", 2048),
+    # Release 3.10.0 (LSBN-F-29): the trash retention — the days a user-deleted
+    # note stays in the trash before the cleanup job purges it (0 — forever).
+    "TRASH_RETENTION_DAYS": ("trash_retention_days", 30),
     # Release 3.2.0, the area flags №40 (spec no40-01): the operator
     # area switches, default "enabled" (FR-1.1/FR-1.2).
     "AREA_SKILLS_ENABLED": ("area_skills_enabled", True),

@@ -218,7 +218,7 @@ def test_dead_channel_keeps_the_ladder_and_never_pauses(
         assert _ladder_run(worker, backoff) == 0
         assert backoff.interval == next_interval(before, INTERVAL_SEC)
 
-    # The cap (app/services/jobs.py: MAX_INTERVAL_SEC) — the "не долбится"
+    # The cap (app/services/jobs.py: MAX_INTERVAL_SEC) — the "does not hammer"
     # contract of the canon; the retries stop accelerating.
     assert backoff.interval == 900.0
 

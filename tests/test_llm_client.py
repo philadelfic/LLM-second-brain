@@ -154,12 +154,12 @@ def openai_chat_ok(content: str = "Ответ модели.") -> httpx.Response:
 
 
 def tags_body(*names: str) -> httpx.Response:
-    """Ответ GET /api/tags (ollama)."""
+    """The GET /api/tags response (ollama)."""
     return httpx.Response(200, json={"models": [{"name": n} for n in names]})
 
 
 def models_body(*ids: str) -> httpx.Response:
-    """Ответ GET /v1/models (openai)."""
+    """The GET /v1/models response (openai)."""
     return httpx.Response(200, json={"object": "list", "data": [{"id": i} for i in ids]})
 
 
@@ -397,7 +397,7 @@ class TestTransientErrors:
             client.chat(SYSTEM, USER, num_predict=10)
         assert exc_info.value.transient is True
         assert exc_info.value.status == status
-        assert recorder.calls == 1  # клиент не ретраит — решение за вызывающим
+        assert recorder.calls == 1  # the client does not retry — the caller decides
 
     @pytest.mark.parametrize("status", [400, 404, 422])
     def test_client_errors_not_transient(self, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
@@ -853,7 +853,7 @@ class TestCheck:
         )
         assert client.check() == CHECK_OK
         assert recorder.requests[0].url.path == "/v1/models"
-        assert recorder.requests[0].headers["Authorization"] == "Bearer sk-test"  # см. ниже
+        assert recorder.requests[0].headers["Authorization"] == "Bearer sk-test"  # see below
         assert recorder.calls == 1
 
     def test_openai_model_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:

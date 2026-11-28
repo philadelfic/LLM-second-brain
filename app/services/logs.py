@@ -177,6 +177,190 @@ HINT_SOURCE_UNKNOWN = (
 # it distinguishes "the field untouched" from "the field cleared" (an empty string).
 _UNSET: Any = object()
 
+# --- the merge journal (LSBN-F-29, 3.10.0) -----------------------------------
+
+# The merge record's action prefix: "merge: note {older_id} ← note {newer_id}".
+MERGE_LOG_ACTION_PREFIX = "merge: note "
+
+# The merge record's source: the merge job's origin ("job:merge"). A record
+# written outside the job (a direct call in a test) — the explicit value.
+MERGE_LOG_SOURCE = "job:merge"
+
+# The verdicts of a merge (the reason of the record): the judge answered
+# DUPLICATE, or the pair was taken by the cosine fallback (no judge).
+MERGE_VERDICT_JUDGE = "judge DUPLICATE"
+MERGE_VERDICT_FALLBACK = "cosine fallback"
+
+# The refusal text for an unmerge without a journal record (FR-13): the
+# snapshot of the earlier note is missing — only the history can restore it.
+HINT_NO_MERGE_SNAPSHOT = (
+    "no merge record — the snapshot is missing; only the earlier note is "
+    "restorable by history"
+)
+
+
+def _trimmed(text: str, limit: int) -> str:
+    """Trim a text to the limit — at a word boundary (the logs area limits).
+
+            A system-written record (the merge journal) is not refused by a
+            limit: the text is trimmed deterministically — the tail is cut at
+            the last space before the limit (a word is not cut in half).
+    """
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    if space > 0:
+        cut = cut[:space]
+    return cut.rstrip()
+
+
+def write_merge_entry(
+    conn: sqlite3.Connection,
+    settings: Settings,
+    *,
+    older_id: int,
+    newer_id: int,
+    v_older: int | None,
+    v_newer: int | None,
+    cosine: float | None = None,
+    model: str | None = None,
+    judge_model: str | None = None,
+    verdict: str | None = None,
+    parts: list[int] | None = None,
+    survivor_chars: int | None = None,
+) -> int:
+    """Write the merge record into the logs area — ON THE CALLER'S CONNECTION.
+
+            LSBN-F-29 (FR-9/FR-10): the record is written in the SAME
+            transaction as the merge mutations — the caller's connection, no
+            session and no transaction of its own (the `history.record_*`
+            precedent): a rollback of the merge rolls the record back too.
+
+            The content (FR-10) — the fields of the `assistant_logs` schema
+            only: the action ("what was done"), the reason (the verdict and
+            the metrics), the object of the change (`note`, the earlier side
+            — the key of the record), the version before the merge and the
+            references to the snapshots of BOTH sides, the outcome (what came
+            out), the verification (the snapshots are readable), the source
+            (the job) and the session.
+
+            `v_older`/`v_newer` — the head versions of both sides BEFORE the
+            merge; `None` (either of them) — the snapshots are not readable
+            (the history is off or the versions are pruned): the version is
+            NULL, the references carry no version, the verification says so.
+            The merge itself is never blocked by that (FR-11).
+
+            The metrics (`cosine`, `model`, `judge_model`, `verdict`) — what
+            the merge was made of; the absent ones are not written (the
+            reason stays honest). The outcome: the parts of a merge into
+            parts (`parts`) or the survivor of a merged pair
+            (`survivor_chars`).
+
+            Returns the id of the new record.
+    """
+    # The source/session — the origin of the call (the `bind_origin` context
+    # var): the merge job's own channel ("job:merge"); outside the job — the
+    # explicit merge source. The session — as the origin (usually None).
+    origin_source, origin_session = history.current_origin()
+    source = (
+        origin_source
+        if origin_source.startswith(JOB_SOURCE_PREFIX)
+        else MERGE_LOG_SOURCE
+    )
+    session_value = origin_session
+    # The prompt version — the seed's version (the only prompt identity the
+    # code has; OQ-3).
+    from app.services.prompts import SEED_VERSION
+
+    seed_version = SEED_VERSION
+    # The verdict and the metrics — the reason of the record. The metrics
+    # come FIRST: a trimmed tail never loses them (the reason's limit).
+    reason_parts: list[str] = []
+    if verdict:
+        reason_parts.append(verdict)
+    if cosine is not None:
+        reason_parts.append(f"cosine={cosine:.4f}")
+    if model:
+        reason_parts.append(f"model={model}")
+    if judge_model:
+        reason_parts.append(f"judge_model={judge_model}")
+    reason_parts.append(f"prompt=parts-by-delimiter@{seed_version}")
+    reason = "; ".join(reason_parts)
+    # The outcome — the parts of a merge into parts or the survivor of a pair.
+    if parts is not None:
+        outcome = (
+            f"{len(parts)} part(s): ids "
+            f"{', '.join(str(part_id) for part_id in parts)}; "
+            "both originals in trash"
+        )
+    elif survivor_chars is not None:
+        outcome = f"survivor {survivor_chars} chars; absorbed note in trash"
+    else:
+        outcome = "merged"
+    # The snapshots of both sides — the references and the version.
+    if v_older is not None and v_newer is not None:
+        entity_version: int | None = int(v_older)
+        entity_ref = f"note:{older_id}@{v_older}; note:{newer_id}@{v_newer}"
+        verified = "pre-merge versions readable"
+    else:
+        entity_version = None
+        entity_ref = f"note:{older_id}; note:{newer_id}"
+        verified = "history disabled — no snapshots"
+    action = f"{MERGE_LOG_ACTION_PREFIX}{older_id} ← note {newer_id}"
+    cursor = conn.execute(
+        "INSERT INTO assistant_logs (action, reason, entity, entity_id, "
+        "entity_version, entity_ref, outcome, verified, source, session, "
+        "vector_status) VALUES (?, ?, 'note', ?, ?, ?, ?, ?, ?, ?, 'pending')",
+        (
+            _trimmed(action, settings.logs_action_max_chars),
+            _trimmed(reason, settings.logs_reason_max_chars),
+            int(older_id),
+            entity_version,
+            _trimmed(entity_ref, settings.logs_entity_ref_max_chars),
+            _trimmed(outcome, settings.logs_outcome_max_chars),
+            _trimmed(verified, settings.logs_verified_max_chars),
+            source,
+            session_value,
+        ),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def find_merge_entry(settings: Settings, note_id: int) -> dict[str, Any] | None:
+    """The newest live merge record of a note — or `None` (FR-13).
+
+            The base for the unmerge (F-30): the record of the merge the note
+            took part in — `entity='note'`, `entity_id=note_id` (the earlier
+            side — the key of the record), `source='job:merge'`, not deleted.
+            The newest one wins.
+
+            The answer: `{id, entity_version, entity_ref, outcome,
+            created_at}`; `entity_version` is None when the record carries no
+            version (the snapshots were not readable — F-30 decides what to do
+            with that).
+
+            A note merged BEFORE the journal existed — no record: `None` (the
+            caller refuses with `HINT_NO_MERGE_SNAPSHOT`).
+    """
+    with db_session(settings) as conn:
+        row = conn.execute(
+            "SELECT id, entity_version, entity_ref, outcome, created_at "
+            "FROM assistant_logs WHERE entity = 'note' AND entity_id = ? "
+            "AND source = ? AND deleted_at IS NULL "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (int(note_id), MERGE_LOG_SOURCE),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": int(row["id"]),
+        "entity_version": row["entity_version"],
+        "entity_ref": row["entity_ref"],
+        "outcome": row["outcome"],
+        "created_at": row["created_at"],
+    }
+
 
 class LogValidationError(ValueError):
     """A violation of the log record shape (dictionary, links, limits, source).

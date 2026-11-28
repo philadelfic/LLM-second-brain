@@ -38,7 +38,7 @@ _LONG = "длинная заметка про окно раскатки наре
 
 
 def _seed_legacy(settings: Settings, waiting: int) -> None:
-    """Legacy base (CHECK 20000): 1 short + `waiting` long 'ожидает' notes."""
+    """Legacy base (CHECK 20000): 1 short + `waiting` long notes in the waiting status."""
     init_db(settings, note_chars=20000)
     with session(settings) as conn, transaction(conn):
         conn.execute("INSERT INTO notes(id, text) VALUES (1, 'короткая заметка')")
@@ -49,7 +49,7 @@ def _seed_legacy(settings: Settings, waiting: int) -> None:
 
 
 def _migrate_down(monkeypatch: pytest.MonkeyPatch, waiting: int) -> None:
-    """Full descent 20000 → 1500: the active base + `waiting` 'ожидает' notes."""
+    """Full descent 20000 → 1500: the active base + `waiting` notes in the waiting status."""
     settings = get_settings()
     _seed_legacy(settings, waiting)
     monkeypatch.setenv("MAX_NOTE_CHARS", "1500")
@@ -101,7 +101,7 @@ class TestBatch:
     def test_job_takes_exactly_migration_batch(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The job run takes exactly MIGRATION_BATCH 'ожидает' notes (not all at once):
+        """The job run takes exactly MIGRATION_BATCH waiting notes (not all at once):
         6 waiting, batch 4 → runs 4 → 2 → 0 (the queue is drained)."""
         monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
         monkeypatch.setenv("EMBEDDING_DIM", "8")

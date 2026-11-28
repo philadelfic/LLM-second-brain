@@ -425,7 +425,7 @@ class FixedClassifier:
             return Classification(None, 0.0)
         return self.result
 
-    def close(self) -> None:  # интерфейс-совместимость с ClassificationService
+    def close(self) -> None:  # interface compatibility with ClassificationService
         return None
 
 
@@ -593,7 +593,17 @@ def _expected_fields(name: str) -> set[str]:
     from app.services.operations import GENERATIVE_OPERATIONS
 
     if name == "decision":
-        return {"model", "provider", "source", "paused"}
+        # LSBN-F-31 (OQ-4): the action counters and the day quota joined the
+        # D-33 channel (model/provider/source/paused keep their shape).
+        return {
+            "model",
+            "provider",
+            "source",
+            "paused",
+            "actions",
+            "daily_limit",
+            "used_today",
+        }
     fields = {
         "model",
         "provider",

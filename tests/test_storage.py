@@ -64,6 +64,7 @@ class TestSchemaCreated:
             "expires_at", "links_at", "node_order_at", "warnings_at",
             "comment",  # no24-01 (3.2.0): the note mark (NULL = none)
             "origin_note_id",  # 3.6.2: the origin group of the part (NULL = ordinary)
+            "deleted_source",  # LSBN-F-29 (3.10.0): the source of the deletion
         }
         # The DDL defaults: an empty summary, pending statuses, an unknown author.
         assert columns["summary"]["dflt_value"] == "''"
@@ -370,10 +371,10 @@ class TestFtsSync:
     ) -> None:
         """Trigram semantics: substrings of ≥3 chars, including the Russian forms.
 
-        "развёртыван…" is a common piece of the word. The full word of the
-        query that is not in the text (a different suffix) is NOT searched —
-        such is the trigram contract (REQUIREMENTS §5.4: substrings, without
-        an external stemmer).
+        The query shares a common stem piece with the text. The full word of
+        the query that is not in the text (a different suffix) is NOT
+        searched — such is the trigram contract (REQUIREMENTS §5.4:
+        substrings, without an external stemmer).
         """
         with session(get_settings()) as conn:
             conn.execute(

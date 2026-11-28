@@ -1,12 +1,14 @@
-"""Поиск и листинг навыков (lsb-0007-02): гибрид области, проба, изоляция.
+"""The skill search and listing (lsb-0007-02): the area hybrid, a probe, the isolation.
 
-ARCH lsb-0007 §3.3 + субстрат §3.5: `SkillsService.search` — гибрид области
-через `AreaSearch` (vec0-KNN по `skills_vec`, вектор = `name + description`;
-FTS5/BM25 по `skills_fts` — `name`/`description`/`steps`/`text` → RRF),
-фильтр `deleted_at IS NULL`, выдача без тел, пусто — мягкий ответ с дословным
-hint канона §3.8 (проба: навыка нет — валидный исход). Отказ эмбеддера —
-FTS-only + warning (NFR-3). Изоляция проверяется в обе стороны: поиск навыков
-не отдаёт заметки/термины/факты, поиск заметок не отдаёт навыки.
+ARCH lsb-0007 §3.3 + the substrate §3.5: `SkillsService.search` — the area
+hybrid through `AreaSearch` (vec0-KNN over `skills_vec`, the vector =
+`name + description`; FTS5/BM25 over `skills_fts` —
+`name`/`description`/`steps`/`text` → RRF), the `deleted_at IS NULL` filter,
+the results without bodies, empty — a soft answer with the verbatim hint of
+the canon §3.8 (the probe: no skill — a valid outcome). An embedder failure —
+FTS-only + a warning (NFR-3). The isolation is checked in both directions:
+the skill search does not return notes/terms/facts, the note search does not
+return skills.
 """
 
 from __future__ import annotations
@@ -29,24 +31,25 @@ from app.storage.db import init_db, session, transaction
 
 DIM = 8
 
-# Канон §3.8 — дословный текст hint'а пустого `skills_search` (проверяем
-# константу против литерала: править текст можно только в арх-доке).
+# The canon §3.8 — the verbatim text of the empty `skills_search` hint (the
+# constant is checked against the literal: the text may only be edited in the
+# arch doc).
 CANON_HINT_SEARCH_EMPTY = (
     "no skill found for this task — do the task as usual; if you worked out a "
     "repeatable procedure, save it via skills_save"
 )
 
-# №38: дословная короткая подсказка непустого поиска — «тело — только
-# `skills_get`» (EN, ≤120 симв.; правится только в арх-доке §7.4).
+# No. 38: the verbatim short hint of a non-empty search — "bodies are read
+# only via `skills_get`" (EN, ≤120 chars; edited only in the arch doc §7.4).
 CANON_HINT_SKILLS_BODY = "skill bodies are read only via skills_get"
 
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД размерности 8 + настройки (вектора — HashEmbedder, без сети).
+    """A DB of dimension 8 + settings (the vectors — HashEmbedder, no network).
 
-    Сид skill-создателя (lsb-0007-04) снимаем: пул 02 проверяет поиск и
-    листинг на пустом реестре.
+    The skill-creator seed (lsb-0007-04) is removed: pool 02 checks the search
+    and the listing on an empty registry.
     """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
@@ -59,12 +62,12 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def service(settings) -> SkillsService:
-    """SkillsService над инициализированной БД (DI-эмбеддер — HashEmbedder)."""
+    """SkillsService over an initialized DB (the DI embedder — HashEmbedder)."""
     return SkillsService(settings, HashEmbedder(DIM))
 
 
 def form(**overrides: object) -> dict[str, object]:
-    """Валидная форма навыка; overrides правят отдельные поля."""
+    """A valid skill form; the overrides edit individual fields."""
     payload: dict[str, object] = {
         "name": "Deploy the service",
         "description": "How to deploy this service",
@@ -76,7 +79,7 @@ def form(**overrides: object) -> dict[str, object]:
 
 
 def _skill_row(skill_id: int) -> dict:
-    """Прямая вычитка строки навыка (проверки статуса вектора)."""
+    """A direct read of the skill row (the vector status checks)."""
     with session(get_settings()) as conn:
         return dict(
             conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
@@ -88,36 +91,36 @@ def _vectors_count() -> int:
         return area_vectors.count(conn, "skills_vec")
 
 
-# --- гибрид области ---------------------------------------------------------
+# --- the area hybrid ----------------------------------------------------------
 
 
 class TestSearchHybrid:
-    """vec0-KNN + FTS5/BM25 → RRF; выдача компактна, тел нет (§3.3)."""
+    """vec0-KNN + FTS5/BM25 → RRF; the results are compact, no bodies (§3.3)."""
 
     def test_found_by_fts_right_after_save(self, service: SkillsService) -> None:
-        """Запись мгновенная: FTS-сторона работает до векторизации (pending)."""
+        """The save is instant: the FTS side works before the vectorization (pending)."""
         created = service.save(**form())
         assert created["created"] is True
         assert _skill_row(created["id"])["vector_status"] == "pending"
-        assert _vectors_count() == 0  # вектора ещё нет — петля areas не гонялась
+        assert _vectors_count() == 0  # no vector yet — the areas loop has not run
 
         result = service.search("deploy the service")
         assert [hit["id"] for hit in result["results"]] == [created["id"]]
         assert result["warning"] is None
-        # №38: подсказка есть, но ровно одна — на верхнем уровне ответа.
+        # No. 38: there is a hint, but exactly one — at the top level of the answer.
         assert result["hint"] == HINT_SKILLS_BODY
         hit = result["results"][0]
-        # Проекция области + score: только id/name/description (тел нет).
+        # The area projection + score: only id/name/description (no bodies).
         assert set(hit) == {"id", "name", "description", "score"}
         assert hit["name"] == "Deploy the service"
         assert hit["description"] == "How to deploy this service"
         assert hit["score"] > 0.0
 
     def test_found_by_vector_after_areas_loop(self, settings) -> None:
-        """Петля areas даёт вектор = `name + description`, и он даёт хит."""
+        """The areas loop makes the vector = `name + description`, and it gives a hit."""
         service = SkillsService(settings, HashEmbedder(DIM))
         skill_id = service.save(**form())["id"]
-        # Второй навык — чтобы векторный хит был выбором, а не единственным.
+        # A second skill — so the vector hit is a choice, not the only item.
         other_id = service.save(
             **form(name="Rotate the API key", description="Key rotation routine")
         )["id"]
@@ -126,35 +129,36 @@ class TestSearchHybrid:
         assert _skill_row(skill_id)["vector_status"] == "ok"
         with session(settings) as conn:
             stored = area_vectors.get_vector(conn, "skills_vec", "skill_id", skill_id)
-        # Вектор — ровно по `name + description` (субстрат §3.3), не по телу.
+        # The vector is exactly over `name + description` (the substrate §3.3), not over the body.
         assert stored == pytest.approx(
             HashEmbedder(DIM).embed("Deploy the service\nHow to deploy this service"),
             abs=1e-6,
         )
 
-        # Запрос без FTS-совпадения (нет подстроки в тексте навыка), но с
-        # общими триграммами: «ployser» — триграммы plo/loy/ser есть в тексте,
-        # подстрокой целиком — нет. Поэтому хит возможен только векторной
-        # стороной; векторный источник отдаёт всех кандидатов (без порога),
-        # значит проверяем именно первого — сильнейший КНН-хит.
+        # A query without an FTS match (no substring of the skill text) but
+        # with common trigrams: "ployser" — the trigrams plo/loy/ser are in
+        # the text, the whole substring is not. So a hit is possible only via
+        # the vector side; the vector source returns all candidates (no
+        # threshold), so we check the first one — the strongest KNN hit.
         query = "ployser"
         result = service.search(query)
         assert result["results"][0]["id"] == skill_id
-        # top_k=1: близкий по триграммам навык выше несвязанного (KNN-ранг).
+        # top_k=1: the trigram-close skill ranks above the unrelated one (the KNN rank).
         assert [hit["id"] for hit in service.search(query, top_k=1)["results"]] == [
             skill_id
         ]
         assert result["warning"] is None
-        # Контроль: та же проба без эмбеддера (FTS-only) не находит ничего —
-        # значит хит выше дал именно вектор.
+        # The control: the same probe without an embedder (FTS-only) finds
+        # nothing — so the hit above came exactly from the vector.
         fts_only = SkillsService(settings, FailingEmbedder()).search(query)
         assert fts_only["results"] == []
         assert fts_only["hint"] == HINT_SEARCH_EMPTY
-        assert other_id != skill_id  # второй навык существует — выбор осмыслен
+        assert other_id != skill_id  # the second skill exists — the choice is meaningful
 
     def test_top_k_default_and_truncation(self, service: SkillsService) -> None:
-        # Описания разные: с антисинонимией создания (lsb-0007-03) три навыка
-        # с общим описанием — дубли, и создался бы только первый.
+        # The descriptions differ: with the creation anti-synonymy
+        # (lsb-0007-03) three skills with one description would be duplicates
+        # and only the first would be created.
         routines = [
             "Publish nightly package",
             "Roll out production release",
@@ -179,25 +183,25 @@ class TestSearchHybrid:
         assert result["hint"] == HINT_SEARCH_EMPTY
 
     def test_deleted_after_areas_loop_not_found(self, settings) -> None:
-        """Удалённый навык не виден и на векторной стороне (KNN → deleted_at)."""
+        """A deleted skill is invisible on the vector side too (KNN → deleted_at)."""
         service = SkillsService(settings, HashEmbedder(DIM))
         skill_id = service.save(**form())["id"]
         assert BackgroundWorker(
             settings, HashEmbedder(DIM)
         ).process_pending_areas() == 1
-        assert _vectors_count() == 1  # вектор в индексе есть
+        assert _vectors_count() == 1  # the vector is in the index
         assert service.delete(skill_id)["deleted"] is True
         result = service.search("deploy the service")
         assert result["results"] == []
         assert result["hint"] == HINT_SEARCH_EMPTY
-        assert _vectors_count() == 1  # физически вектор жив (trash, §3.2)
+        assert _vectors_count() == 1  # the vector is physically alive (trash, §3.2)
 
 
-# --- пустой результат и hint'ы ----------------------------------------------
+# --- the empty result and the hints --------------------------------------------
 
 
 class TestSearchEmpty:
-    """Пусто — мягкий ответ с дословным hint канона §3.8, не исключение."""
+    """Empty — a soft answer with the verbatim hint of the canon §3.8, not an exception."""
 
     def test_canon_hint_is_verbatim(self) -> None:
         assert HINT_SEARCH_EMPTY == CANON_HINT_SEARCH_EMPTY
@@ -218,15 +222,16 @@ class TestSearchEmpty:
         assert result["hint"] == CANON_HINT_SEARCH_EMPTY
 
 
-# --- одна подсказка на весь поиск (№38, arch §7.1/§7.4) ----------------------
-# Канон §3.8: у `skills_search` подсказка РОВНО одна и только на верхнем уровне
-# ответа (не в элементах `results`): непустой поиск → `HINT_SKILLS_BODY`
-# («тело — только `skills_get`»), пустой → `HINT_SEARCH_EMPTY`. Мягкий отказ
-# (`fail + hint` на транспорте) не подменяется — проверка идёт ДО поиска.
+# --- one hint for the whole search (no. 38, arch §7.1/§7.4) -------------------
+# The canon §3.8: `skills_search` has EXACTLY one hint and only at the top
+# level of the answer (not in the `results` items): a non-empty search →
+# `HINT_SKILLS_BODY` ("bodies are read only via `skills_get`"), an empty one →
+# `HINT_SEARCH_EMPTY`. A soft refusal (`fail + hint` on the transport) is not
+# substituted — the check happens BEFORE the search.
 
 
 class TestSearchSingleHint:
-    """№38: одна подсказка на ответ; в элементах выдачи её нет."""
+    """No. 38: one hint per answer; the result items have none."""
 
     def test_nonempty_search_has_one_hint(self, service: SkillsService) -> None:
         service.save(**form())
@@ -235,7 +240,7 @@ class TestSearchSingleHint:
         assert result["hint"] == CANON_HINT_SKILLS_BODY
 
     def test_empty_search_has_one_hint(self, service: SkillsService) -> None:
-        """Пустой поиск — прежний единственный `HINT_SEARCH_EMPTY`, не два."""
+        """An empty search — the same single `HINT_SEARCH_EMPTY`, not two."""
         result = service.search("deploy the service")
         assert result["results"] == []
         assert result["hint"] == CANON_HINT_SEARCH_EMPTY
@@ -248,8 +253,9 @@ class TestSearchSingleHint:
         assert all("hint" not in hit for hit in result["results"])
 
     def test_soft_refusal_keeps_fail_hint(self, service: SkillsService) -> None:
-        """Невалидный `top_k`/пустой запрос — отказ сервиса (транспорт отдаёт
-        его как `fail + hint`): текст прежний, подсказкой поиска не подменён."""
+        """An invalid `top_k`/an empty query — a service refusal (the transport
+        returns it as `fail + hint`): the text is the same, not substituted
+        with the search hint."""
         with pytest.raises(SkillValidationError) as bad_top_k:
             service.search("deploy", top_k=0)
         with pytest.raises(SkillValidationError) as bad_query:
@@ -261,14 +267,14 @@ class TestSearchSingleHint:
 
     def test_canon_hint_is_verbatim(self) -> None:
         assert HINT_SKILLS_BODY == CANON_HINT_SKILLS_BODY
-        assert len(HINT_SKILLS_BODY) <= 120  # бюджет вшитого текста (F-11)
+        assert len(HINT_SKILLS_BODY) <= 120  # the budget of the inlined text (F-11)
 
 
-# --- валидация --------------------------------------------------------------
+# --- validation ----------------------------------------------------------------
 
 
 class TestSearchValidation:
-    """`top_k` — границы как у поиска заметок; нарушение — мягкий отказ."""
+    """`top_k` — the bounds are those of the note search; a violation — a soft refusal."""
 
     @pytest.mark.parametrize("top_k", [0, -1, MAX_TOP_K + 1, 999])
     def test_invalid_top_k_rejected(self, service: SkillsService, top_k: int) -> None:
@@ -283,18 +289,18 @@ class TestSearchValidation:
     def test_query_length_violations_are_service_errors(
         self, service: SkillsService
     ) -> None:
-        """Длина запроса вне домена области → тот же тип отказа сервиса."""
+        """A query length outside the area domain → the same service refusal type."""
         with pytest.raises(SkillValidationError, match="query"):
             service.search("")
         with pytest.raises(SkillValidationError, match="query"):
             service.search("x" * (get_settings().max_query_chars + 1))
 
 
-# --- деградация -------------------------------------------------------------
+# --- degradation ----------------------------------------------------------------
 
 
 class TestSearchDegradation:
-    """Отказ эмбеддера: FTS-only + warning в ответе сервиса (NFR-3)."""
+    """An embedder failure: FTS-only + a warning in the service answer (NFR-3)."""
 
     def test_fts_only_finds_and_keeps_warning(self, settings) -> None:
         service = SkillsService(settings, HashEmbedder(DIM))
@@ -303,7 +309,7 @@ class TestSearchDegradation:
         result = degraded.search("deploy the service")
         assert [hit["id"] for hit in result["results"]] == [skill_id]
         assert result["warning"] == WARNING_FTS_ONLY
-        # Деградация не меняет правило подсказки: одна, на верхнем уровне.
+        # The degradation does not change the hint rule: one, at the top level.
         assert result["hint"] == HINT_SKILLS_BODY
 
     def test_fts_only_empty_keeps_warning_and_hint(self, settings) -> None:
@@ -314,14 +320,14 @@ class TestSearchDegradation:
         assert result["hint"] == CANON_HINT_SEARCH_EMPTY
 
 
-# --- изоляция ---------------------------------------------------------------
+# --- isolation ------------------------------------------------------------------
 
-# Слова, которых нет ни у одного навыка: только заметка/термин/факт.
+# Words no skill has: only a note/term/fact.
 OTHER_WORDING = "zanzibar pipeline"
 
 
 def _seed_other_areas() -> tuple[int, int]:
-    """Записи терминов/фактов пользователя про ОТДЕЛЬНУЮ тему (изоляция)."""
+    """User term/fact records about a SEPARATE topic (the isolation)."""
     with session(get_settings()) as conn, transaction(conn):
         term_id = int(
             conn.execute(
@@ -340,7 +346,7 @@ def _seed_other_areas() -> tuple[int, int]:
 
 
 class TestIsolation:
-    """Изоляция в обе стороны: навыки ↔ заметки и другие области (§3.2)."""
+    """The isolation in both directions: skills ↔ notes and the other areas (§3.2)."""
 
     def test_skills_search_ignores_notes_and_other_areas(self, settings) -> None:
         service = SkillsService(settings, HashEmbedder(DIM))
@@ -350,21 +356,21 @@ class TestIsolation:
             "zanzibar pipeline runbook", title="Pipeline notes"
         )["id"]
 
-        # Слова заметки/термина/факта в области навыков не находятся вовсе.
+        # The words of the note/term/fact are not found in the skills area at all.
         leaked = service.search(OTHER_WORDING)
         assert leaked["results"] == []
         assert leaked["hint"] == HINT_SEARCH_EMPTY
 
-        # По своим словам область отдаёт только навык — одной записью,
-        # проекцией навыка (полей заметок/терминов/фактов нет).
+        # Over its own words the area returns only the skill — one record,
+        # the skill projection (no note/term/fact fields).
         result = service.search("deploy the service")
         assert [hit["name"] for hit in result["results"]] == ["Deploy the service"]
         assert result["results"][0]["id"] == skill_id
         assert set(result["results"][0]) == {"id", "name", "description", "score"}
-        # Sanity: записи других источников действительно созданы (их тексты
-        # выше в области навыков не нашлись).
+        # Sanity: the records of the other sources are really created (their
+        # texts above were not found in the skills area).
         assert all(row_id > 0 for row_id in (term_id, fact_id, note_id))
-        assert service.list()["total"] == 1  # заметки/термины/факты — не навыки
+        assert service.list()["total"] == 1  # notes/terms/facts are not skills
 
     def test_memory_search_ignores_skills(self, settings) -> None:
         service = SkillsService(settings, HashEmbedder(DIM))
@@ -378,36 +384,36 @@ class TestIsolation:
         )["results"]
         assert [hit["title"] for hit in results] == ["Deploy notes"]
         assert note_id == results[0]["id"]
-        # Выдача заметок — проекция заметки: полей навыка (name/description) нет.
+        # The note results are the note projection: no skill fields (name/description).
         assert all("name" not in hit and "description" not in hit for hit in results)
-        # Слова, которые есть только у навыка (в заметке их нет), не находятся.
+        # The words only the skill has (absent from the note) are not found.
         assert SearchService(settings, HashEmbedder(DIM)).search(
             "verify ship build"
         )["results"] == []
 
 
-# --- листинг ----------------------------------------------------------------
+# --- listing --------------------------------------------------------------------
 
 
 class TestList:
-    """Листинг компактен (§3.3): без тел, без архивов версий, только активные."""
+    """The listing is compact (§3.3): no bodies, no version archives, only active."""
 
     def test_items_without_bodies_and_archive(self, service: SkillsService) -> None:
         first = service.save(**form())["id"]
         second = service.save(**form(name="Rotate the API key"))["id"]
-        # Правка пишет версию в общую историю — в листинге её нет.
+        # An edit writes a version into the common history — the listing has none.
         service.save(**form(id=first, name="Deploy the service v2"))
 
         listed = service.list()
         assert listed["total"] == 2
         assert {item["name"] for item in listed["items"]} == {
-            "Deploy the service v2",  # правка: в выдаче активная версия
+            "Deploy the service v2",  # the edit: the active version is in the results
             "Rotate the API key",
         }
         assert {item["id"] for item in listed["items"]} == {first, second}
         for item in listed["items"]:
-            assert set(item) == {"id", "name", "description"}  # тел нет
-        assert len(listed["items"]) == 2  # архивная версия не плодит запись
+            assert set(item) == {"id", "name", "description"}  # no bodies
+        assert len(listed["items"]) == 2  # the archived version does not multiply records
 
     def test_deleted_skill_hidden_and_total_correct(
         self, service: SkillsService

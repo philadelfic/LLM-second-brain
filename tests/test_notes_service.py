@@ -28,10 +28,10 @@ from app.storage.db import init_db, session
 
 
 def unique(text: str) -> str:
-    """Уникальный текст: HashEmbedder не примет нумерованные siblings за дубли.
+    """A unique text: HashEmbedder must not take numbered siblings for duplicates.
 
-    Дедуп (Фаза 3) отсекает близкие тексты — тестам счётчиков/пагинации нужны
-    гарантированно «разные» заметки; вводим uuid-хвост в текст.
+    The dedup (Phase 3) cuts off close texts — the counter/pagination tests
+    need guaranteed "different" notes; a uuid tail is added to the text.
     """
     import uuid
 

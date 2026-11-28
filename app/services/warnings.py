@@ -41,7 +41,7 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -64,6 +64,11 @@ WARNINGS_JOB = "warnings"
 # The last two are introduced by #32, but the values are fixed here.
 KIND_NOTE_MISPLACED = "note_misplaced"
 KIND_NOTE_NO_NODE = "note_no_node"
+# LSBN-F-28 (FR-28.8): the conflict pair's review candidate for the human -
+# two notes about the same thing whose facts diverge; lives until a manual
+# resolution (OQ-1: no automatic resolution - that would be the very
+# smoothing this task forbids).
+KIND_NOTE_CONFLICT = "note_conflict"
 KIND_TERM_CONTEXTS_EXCESS = "term_contexts_excess"
 KIND_TERM_CONTEXT_CLUSTER = "term_context_cluster"
 
@@ -230,13 +235,25 @@ class WarningsService:
         subject_id: int,
         *,
         conn: sqlite3.Connection | None = None,
+        keep_kinds: Collection[str] | None = None,
     ) -> int:
         """Clear ALL of a subject's open warnings (a note edit, FR-4.4).
 
                     Called in THE SAME transaction as the edit (a ready `conn`).
+
+                    `keep_kinds` - the kinds an edit does NOT invalidate
+                    (LSBN-F-28, UC-5/OQ-1): a `note_conflict` is the verdict of a
+                    PAIR, the conflicting fact does not vanish because one side
+                    was edited (even its text - resolving the conflict is the
+                    owner's manual call, an automatic resolution would be the
+                    very smoothing F-28 forbids). The MERGE path passes no
+                    exception: a merged pair lifts the warning with the usual
+                    resolver (#12).
         """
         with self._connection(conn) as active:
-            count = self._resolve_in(active, subject_type, subject_id)
+            count = self._resolve_in(
+                active, subject_type, subject_id, keep_kinds=keep_kinds
+            )
         if count:
             self._log(
                 "warnings: resolved warnings on subject edit",
@@ -254,6 +271,7 @@ class WarningsService:
         subject_id: int,
         *,
         kind: str | None = None,
+        keep_kinds: Collection[str] | None = None,
     ) -> int:
         sql = (
             "UPDATE warnings SET resolved_at = "
@@ -265,6 +283,10 @@ class WarningsService:
         if kind is not None:
             sql += " AND kind = ?"
             params.append(kind)
+        if keep_kinds:
+            placeholders = ",".join("?" * len(keep_kinds))
+            sql += f" AND kind NOT IN ({placeholders})"
+            params.extend(keep_kinds)
         return int(conn.execute(sql, params).rowcount)
 
     def dismiss(self, warning_id: int) -> dict:

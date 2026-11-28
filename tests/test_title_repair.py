@@ -123,9 +123,10 @@ assert len(SIX_WORDS.split()) == 6
 def test_six_words_quarantined_valid_note_written(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """6 слов — претензия, и после исчерпания раундов заголовок НЕ записан,
-    attention выставлено после первого прохода; вторая заметка батча получает
-    свой валидный заголовок; замороженная не берётся снова (FR-40.9)."""
+    """6 words — a claim; after the rounds are exhausted the title is NOT
+    written, attention is set after the first pass; the second note of the
+    batch gets its own valid title; the frozen one is not taken again
+    (FR-40.9)."""
     settings = _settings(tmp_path, monkeypatch, TITLE_MAX_ROUNDS="2")
     valid = "план миграции базы"
     # Calls 1-2 — the frozen note's rounds (the same answer: no progress);
@@ -160,8 +161,9 @@ def test_six_words_quarantined_valid_note_written(
 def test_markdown_verdict_claim_then_valid_verbatim(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`**Вердикт: DONE**` — претензия (markdown, spec 6.2); валидный ответ
-    второго раунда записан ДОСЛОВНО (обрезки больше нет)."""
+    """A markdown verdict (`**Verdict: DONE**` wording, spec 6.2) is a claim;
+    the valid answer of the second round is written VERBATIM (no trimming
+    anymore)."""
     settings = _settings(tmp_path, monkeypatch)
     provider = _ScriptedProvider({"title": ["**Вердикт: DONE**", "итоги релиза"]})
     note_id = _seed_note(settings, "заметка с наездами на формат")

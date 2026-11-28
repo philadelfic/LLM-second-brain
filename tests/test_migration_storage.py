@@ -241,7 +241,7 @@ class TestCreateNewBase:
             assert conn.execute("SELECT COUNT(*) FROM notes_vec").fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM notes_chunks_vec").fetchone()[0] == 1
             assert conn.execute("SELECT COUNT(*) FROM terms_vec").fetchone()[0] == 1
-            # The migration meta (design §3): the stamp, the chain, the state, 'ожидает'.
+            # The migration meta (design §3): the stamp, the chain, the state, the waiting notes.
             assert note_chars_limit(conn) == 1500
             state_rows = conn.execute(
                 "SELECT value FROM meta WHERE key = 'schema.note_chars'"

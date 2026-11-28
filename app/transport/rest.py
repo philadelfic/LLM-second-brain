@@ -454,6 +454,19 @@ class HealthResponse(BaseModel):
     # no check yet; False — the startup check/call suppressed the slot).
     decision_ok: bool | None
     notes_count: int
+    # LSBN-F-29 (FR-7): the state counters — the notes by state (active /
+    # trash by the deletion source: 'user' | 'merge' | other — a row with a
+    # NULL label, a manual DB edit) and the vectors by the state of their
+    # note (active / trash / orphan — a vector without a note row; a defect
+    # if it is not zero). `notes_count` keeps its legacy meaning (the active
+    # notes — the same number as `notes_active`).
+    notes_active: int
+    notes_trash_user: int
+    notes_trash_merge: int
+    notes_trash_other: int
+    vectors_active: int
+    vectors_trash: int
+    vectors_orphan: int
     # LSBN-S-1: the note text's soft limit (the save/update/merge validation).
     # 3.4.1 (LSBN-T-26): from the build settings — the same number as the new databases' CHECK
     # and the self-migration target (one number — one place: MAX_NOTE_CHARS).
@@ -741,6 +754,14 @@ def build_rest_router(settings: Settings) -> APIRouter:
             judge_ok=services.judge.last_attempt_ok,
             decision_ok=decision_ok,
             notes_count=counts["notes_count"],
+            # LSBN-F-29 (FR-7): the state counters (SQL only — no models).
+            notes_active=counts["notes_active"],
+            notes_trash_user=counts["notes_trash_user"],
+            notes_trash_merge=counts["notes_trash_merge"],
+            notes_trash_other=counts["notes_trash_other"],
+            vectors_active=counts["vectors_active"],
+            vectors_trash=counts["vectors_trash"],
+            vectors_orphan=counts["vectors_orphan"],
             # LSBN-S-1: the note's soft limit is visible to the operator (from settings).
             note_chars_limit=settings.max_note_chars,
             # LSBN-D-14: the dedup brake is visible to the operator (from settings).

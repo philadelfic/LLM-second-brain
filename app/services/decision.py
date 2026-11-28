@@ -74,9 +74,24 @@ DECISION_REASONS = ("unavailable", "unsupported", "low_confidence")
 # 13.11.2026): `confidence` — the excess over chance (a `choice` answer carries it),
 # `probability` — the bare label probability (`noul`, `score`, and `choice` whose
 # answer came without a confidence).
+# LSBN-F-31: `applied_scale` carries a THIRD value — `none` — for a question in the
+# `log` threshold mode: no comparison happened at all, the journal shows a null
+# threshold. `none` is NOT a comparison scale, so it is not in `DECISION_SCALES`.
 SCALE_CONFIDENCE = "confidence"
 SCALE_PROBABILITY = "probability"
 DECISION_SCALES = (SCALE_CONFIDENCE, SCALE_PROBABILITY)
+SCALE_NONE = "none"
+
+# LSBN-F-31: how a question's answer is judged. `gate` (the default - the
+# historical behavior) - the threshold+zone check of `_accepted`; `log` - the
+# answer is fixed and journaled with NO gate: `low_confidence` never fires for
+# it. The multilabel judge (the `judge_actions` group) ranks the day's pairs
+# by the probabilities instead of thresholding them - an "uncertain" answer
+# (~0.5) must not kill the whole call and push the pair to the generative
+# binary path.
+THRESHOLD_MODE_GATE = "gate"
+THRESHOLD_MODE_LOG = "log"
+THRESHOLD_MODES = (THRESHOLD_MODE_GATE, THRESHOLD_MODE_LOG)
 
 # Failure statuses meaning "waiting is pointless": the breaker opens immediately
 # (like AUTH of generative slots, block 2).
@@ -117,6 +132,11 @@ class DecisionQuestion:
     # node paths with their descriptions here.
     criteria: Mapping[str, str | None] | None = None
     threshold: float | None = None
+    # LSBN-F-31: `gate` (default - the historical behavior) or `log` (the
+    # answer is fixed and journaled, `_accepted` passes it without a
+    # comparison). A `threshold` on a `log` question is legal and IGNORED -
+    # the author may keep the number for reference, the gate never reads it.
+    threshold_mode: str = THRESHOLD_MODE_GATE
 
 
 @dataclass(frozen=True)
@@ -501,7 +521,13 @@ class DecisionService:
 
                     Which threshold it is and on which scale it lives — the single
                     answer is `_applied_threshold` (the same pair goes to the journal).
+
+                    LSBN-F-31: a question in the `log` threshold mode is accepted
+                    WITHOUT any comparison — the threshold and the zone do not
+                    participate, `low_confidence` cannot fire for it.
         """
+        if question.threshold_mode == THRESHOLD_MODE_LOG:
+            return True
         zone = self._settings.decision_uncertainty_zone
         threshold, scale = self._applied_threshold(answer, question)
         value = answer.confidence if scale == SCALE_CONFIDENCE else answer.probability
@@ -515,7 +541,7 @@ class DecisionService:
 
     def _applied_threshold(
         self, answer: DecisionAnswer, question: DecisionQuestion
-    ) -> tuple[float, str]:
+    ) -> tuple[float | None, str]:
         """The threshold ACTUALLY applied to the answer and the scale it lives on.
 
                     LSBN-F-37: the priority is question → knob. A question threshold
@@ -536,7 +562,13 @@ class DecisionService:
                     The returned pair is what the journal writes next to the answer
                     (`applied_threshold`/`applied_scale` in `decision_answer`): a reader
                     of the log must never guess which number the threshold belongs to.
+
+                    LSBN-F-31: a `log`-mode question has NO applied threshold — the
+                    pair is `(None, "none")` (`SCALE_NONE`): no comparison happened,
+                    the question's `threshold` field (if any) is ignored.
         """
+        if question.threshold_mode == THRESHOLD_MODE_LOG:
+            return None, SCALE_NONE
         by_confidence = answer.kind == "choice" and answer.confidence is not None
         if answer.kind == "choice" and answer.confidence is None:
             self._warn_bare_probability()
