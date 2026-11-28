@@ -172,6 +172,9 @@ OPTIONAL_ENV: dict[str, tuple[str, object]] = {
     # Phase 8 (Stage 2.1): background dedup — cosine candidates.
     "DEDUP_CANDIDATE_TOP_N": ("dedup_candidate_top_n", 3),
     "DEDUP_CANDIDATE_SIMILARITY": ("dedup_candidate_similarity", 0.80),
+    # LSBN-F-31 (3.10.0): the dedup judge mode and the daily quota of the auto-actions.
+    "DEDUP_ACTION_MODE": ("dedup_action_mode", "binary"),
+    "DEDUP_ACTION_DAILY_LIMIT": ("dedup_action_daily_limit", 20),
     # Phase 8 (Stage 3.1): the dedup LLM judge lfm2.5:latest (think:false).
     "JUDGE_THINK": ("judge_think", False),
     "JUDGE_MODEL_TYPE": ("judge_model_type", "generation"),  # №49
