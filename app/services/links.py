@@ -151,6 +151,69 @@ _RELATED_COUNT_SQL = (
     "AND n.namespace IN (SELECT path FROM namespaces)"
 )
 
+# The environment map's level-1 query (LSBN-F-28, FR-28.9): the copy of
+# `_RELATED_SQL` with ONE relaxation - a `conflict` neighbor is served even
+# in the OWN namespace (`n.namespace != ? OR l.kind = 'conflict'`): a dedup
+# pair is always same-namespace by construction, so the strict cutoff would
+# hide every conflict from the map. The CASE carries the judged priority
+# (conflict 5) - without it the row would order as the lowest kind. All the
+# other cutoffs (soft-deleted, notes of deleted nodes) are the same.
+# `related()` keeps `_RELATED_SQL` and its shape unchanged (OQ-5: the
+# conflict reaches the agent through the map and the `memory_get` hint, not
+# through the `related` list - there it would read as "just a linked note").
+_MAP_SQL = (
+    "SELECT n.id AS id, n.title AS title, n.namespace AS namespace, "
+    "l.kind AS kind, n.text AS text FROM links l JOIN notes n ON n.id = "
+    "CASE WHEN l.note_a = ? THEN l.note_b ELSE l.note_a END "
+    "WHERE (l.note_a = ? OR l.note_b = ?) AND n.deleted_at IS NULL "
+    "AND (n.namespace != ? OR l.kind = 'conflict') "
+    "AND n.namespace IN (SELECT path FROM namespaces) "
+    "ORDER BY CASE l.kind WHEN 'conflict' THEN 5 WHEN 'mention' THEN 3 "
+    "WHEN 'entities' THEN 2 ELSE 1 END DESC, l.score DESC, "
+    "n.updated_at DESC, n.id DESC LIMIT ? OFFSET ?"
+)
+
+# The same filter as `_MAP_SQL`, without the order and the page - the map's
+# `total` (LSBN-F-16 pagination counts the relaxed filter too).
+_MAP_COUNT_SQL = (
+    "SELECT COUNT(*) AS total FROM links l JOIN notes n ON n.id = "
+    "CASE WHEN l.note_a = ? THEN l.note_b ELSE l.note_a END "
+    "WHERE (l.note_a = ? OR l.note_b = ?) AND n.deleted_at IS NULL "
+    "AND (n.namespace != ? OR l.kind = 'conflict') "
+    "AND n.namespace IN (SELECT path FROM namespaces)"
+)
+
+# The SAME `_MAP_SQL` filter, minus the judged `conflict` rows: the count
+# of the neighbors the strict `related` cutoffs would also serve. The
+# `auto` map level falls back to level 0 only when this count is 0 - the
+# whole level-1 filter holds conflicts alone (LSBN-F-28, the F-16 contract
+# "like related"); a cross-node mention/entities/cosine neighbor keeps the
+# map on level 1 (the conflict rides along, FR-28.9).
+_MAP_COUNT_NON_CONFLICT_SQL = (
+    "SELECT COUNT(*) AS total FROM links l JOIN notes n ON n.id = "
+    "CASE WHEN l.note_a = ? THEN l.note_b ELSE l.note_a END "
+    "WHERE (l.note_a = ? OR l.note_b = ?) AND n.deleted_at IS NULL "
+    "AND (n.namespace != ? OR l.kind = 'conflict') "
+    "AND l.kind != 'conflict' "
+    "AND n.namespace IN (SELECT path FROM namespaces)"
+)
+
+# The conflict neighbors of one note (LSBN-F-28, FR-28.10): the source of
+# the `memory_get` hint. Read both ways, NO own-namespace cutoff (the pair
+# is same-namespace by construction); the same soft cutoffs as every link
+# output (trash excluded, notes of deleted nodes excluded). The order -
+# freshness, then the smaller id: the hint serves the first conflict, the
+# full list is the map. No note text is selected - the hint carries
+# id/title only.
+_CONFLICT_SQL = (
+    "SELECT n.id AS id, n.title AS title FROM links l JOIN notes n ON "
+    "n.id = CASE WHEN l.note_a = ? THEN l.note_b ELSE l.note_a END "
+    "WHERE (l.note_a = ? OR l.note_b = ?) AND l.kind = 'conflict' "
+    "AND n.deleted_at IS NULL "
+    "AND n.namespace IN (SELECT path FROM namespaces) "
+    "ORDER BY n.updated_at DESC, n.id ASC"
+)
+
 # The significant words' stop-word list (ru+en) - a code constant, not env (arch §3.3).
 _STOP_WORDS = frozenset(
     {
@@ -452,10 +515,19 @@ class LinksService:
         if level == "1":
             level_used = 1  # the source - the stored links, even when they served empty
         if level in ("1", "auto") and links_at is not None:
-            rows, total = self._neighborhood_level1(
+            rows, total, non_conflict_rows = self._neighborhood_level1(
                 note_id, own_namespace, limit, offset
             )
             level_used = 1
+            if level == "auto" and rows and not non_conflict_rows:
+                # LSBN-F-28 (the F-16 contract "like related"): the level-1
+                # filter holds ONLY conflict rows - in the `related` cutoffs
+                # that is "no links", so the `auto` source falls back to the
+                # level-0 pool below (a same-namespace conflict row must not
+                # silence the map's cross-node neighbors). The conflict stays
+                # visible at level="1" (strict) and in the `memory_get` hint
+                # (OQ-5).
+                rows, total = [], 0
         if level != "1" and not rows:
             pool = self._related_level0_pool(note_id, own_namespace)
             total = len(pool)
@@ -476,24 +548,39 @@ class LinksService:
 
     def _neighborhood_level1(
         self, note_id: int, own_namespace: str, limit: int, offset: int
-    ) -> tuple[list[dict[str, Any]], int]:
+    ) -> tuple[list[dict[str, Any]], int, bool]:
         """A level-1 links page + the `total` of the same filter (LSBN-F-16).
 
-                    The same query as `_related_level1` (`_RELATED_SQL`: the output
-                    cutoffs, the order "kind priority -> score -> freshness -> id"), with
-                    a LIMIT/OFFSET page; a separate `COUNT(*)` of the same filter without
-                    the page gives the map's `total`. Called only for a note with the
-                    `links_at` marker (the gate 4A decision, see `neighborhood`).
+                    The map query (`_MAP_SQL`: the output cutoffs with the
+                    `conflict` same-namespace relaxation, FR-28.9; the order "kind
+                    priority -> score -> freshness -> id"), with a LIMIT/OFFSET page;
+                    a separate `COUNT(*)` of the same filter without the page gives
+                    the map's `total`. The third value - whether the WHOLE filter
+                    (not just the page) carries non-conflict rows: the `auto`
+                    source falls back to level 0 when the level-1 filter holds
+                    ONLY conflicts (LSBN-F-28, the F-16 contract "like related" -
+                    the `related` cutoffs would leave no neighbors at all; without
+                    the flag a single conflict row would silence the map's auto
+                    level). Called only for a note with the `links_at`
+                    marker (the gate 4A decision, see `neighborhood`).
 
         """
         with session(self._settings) as conn:
             rows = conn.execute(
-                _RELATED_SQL,
+                _MAP_SQL,
                 (note_id, note_id, note_id, own_namespace, limit, offset),
             ).fetchall()
             total = int(
                 conn.execute(
-                    _RELATED_COUNT_SQL,
+                    _MAP_COUNT_SQL,
+                    (note_id, note_id, note_id, own_namespace),
+                ).fetchone()["total"]
+            )
+            # The same filter minus the judged kind: > 0 - the level carries
+            # neighbors `related` would also serve (no fallback needed).
+            non_conflict = int(
+                conn.execute(
+                    _MAP_COUNT_NON_CONFLICT_SQL,
                     (note_id, note_id, note_id, own_namespace),
                 ).fetchone()["total"]
             )
@@ -508,7 +595,44 @@ class LinksService:
                 for row in rows
             ],
             total,
+            non_conflict > 0,
         )
+        return (
+            [
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "namespace": row["namespace"],
+                    "kind": row["kind"],
+                }
+                for row in rows
+            ],
+            total,
+        )
+
+    def conflicts(self, note_id: int) -> list[dict[str, Any]]:
+        """The note's active conflict neighbors (`kind='conflict'`, LSBN-F-28).
+
+                    The `memory_get` hint's source (FR-28.10): the other sides of the
+                    stored conflict links of this note, read both ways, WITHOUT the
+                    own-namespace cutoff (a conflict pair is same-namespace by
+                    construction - the `related` cutoff would hide every conflict).
+                    The caller itself must be an active note (trash/unknown - `[]`,
+                    the `related()` precedent); the neighbors are cut the same way
+                    (trash excluded, notes of deleted nodes excluded). The order -
+                    freshness, then the smaller id: the hint serves the first
+                    conflict, the full list is the environment map. The element is
+                    `{id, title}` - no text (the hint never carries note bodies).
+                    No conflicts - `[]`, a normal answer. SQL only, no models.
+
+        """
+        if self._note_state(note_id) is None:
+            return []  # no active note (trash / an unknown id)
+        with session(self._settings) as conn:
+            rows = conn.execute(
+                _CONFLICT_SQL, (note_id, note_id, note_id)
+            ).fetchall()
+        return [{"id": row["id"], "title": row["title"]} for row in rows]
 
     def _mention_directions(
         self, note_id: int, neighbors: list[dict[str, Any]]

@@ -152,8 +152,21 @@ def _links_rows(settings) -> list:
         ).fetchall()
 
 
-def _link_writes_row_no_merge(dim8, caplog, probs, expected_kind) -> None:
-    """`link` (both kinds): one links row, no merge job, texts byte-equal."""
+def _link_writes_row_no_merge(
+    dim8,
+    caplog,
+    probs,
+    expected_kind,
+    *,
+    expect_dedup_action: bool = True,
+) -> None:
+    """`link` (both kinds): one links row, no merge job, texts byte-equal.
+
+    LSBN-F-28 (OQ-6): the CONFLICT pair's single journal record is
+    `dedup_conflict` (written when the action is applied in
+    process_judge_pending) - `dedup_action` does not duplicate it; every
+    other judged pair (e.g. `related`) keeps its one `dedup_action`.
+    """
     texts = ["ранняя заметка про бэкапы", "поздняя заметка про деплои"]
     notes = NoteService(dim8, FailingEmbedder())
     notes.save(texts[0])
@@ -168,8 +181,8 @@ def _link_writes_row_no_merge(dim8, caplog, probs, expected_kind) -> None:
         judge=judge,
     )
     with caplog.at_level(logging.INFO, logger="app"):
-        worker.process_pending() == 2
-        worker.process_judge_pending() == 2
+        assert worker.process_pending() == 2
+        assert worker.process_judge_pending() == 2
         assert worker.process_merge_pending() == 0
     # The texts are byte-equal, both notes alive (FR-31.5).
     after = _texts(dim8)
@@ -186,21 +199,25 @@ def _link_writes_row_no_merge(dim8, caplog, probs, expected_kind) -> None:
     assert links[0]["kind"] == expected_kind
     # No merge job: the summarizer was never asked (the queue is empty).
     assert summarizer.merge_calls == []
-    # ONE dedup_action record with the four probabilities (FR-31.10).
+    # ONE dedup_action record with the four probabilities (FR-31.10) - for
+    # the conflict pair ZERO: its record is dedup_conflict (LSBN-F-28, OQ-6).
     actions = [
         record
         for record in caplog.records
         if getattr(record, "event", None) == "dedup_action"
     ]
-    assert len(actions) == 1
-    assert actions[0].action == "link"
-    assert actions[0].link_kind == expected_kind
-    assert actions[0].mode == "multilabel"
-    assert actions[0].fallback is False
-    assert set(actions[0].answers) == set(QUESTION_NAMES)
-    assert actions[0].answers["same_entity"]["probability"] == pytest.approx(
-        probs["same_entity"]
-    )
+    if expect_dedup_action:
+        assert len(actions) == 1
+        assert actions[0].action == "link"
+        assert actions[0].link_kind == expected_kind
+        assert actions[0].mode == "multilabel"
+        assert actions[0].fallback is False
+        assert set(actions[0].answers) == set(QUESTION_NAMES)
+        assert actions[0].answers["same_entity"]["probability"] == pytest.approx(
+            probs["same_entity"]
+        )
+    else:
+        assert actions == []
 
 
 class RecordingDedupLocal:
@@ -224,8 +241,13 @@ def test_link_related_writes_row_no_merge(dim8, caplog) -> None:
 
 
 def test_link_conflict_writes_row_no_merge(dim8, caplog) -> None:
-    """(T,T,T,*): the conflict priority - `link kind='conflict'`, no merge (FR-31.4)."""
-    _link_writes_row_no_merge(dim8, caplog, PROBS_CONFLICT, "conflict")
+    """(T,T,T,*): the conflict priority - `link kind='conflict'`, no merge (FR-31.4).
+
+    LSBN-F-28 (OQ-6): the conflict pair's journal record is `dedup_conflict`
+    only - no `dedup_action` duplicate."""
+    _link_writes_row_no_merge(
+        dim8, caplog, PROBS_CONFLICT, "conflict", expect_dedup_action=False
+    )
 
 
 def test_merge_creates_job_no_link(dim8) -> None:

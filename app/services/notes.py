@@ -95,6 +95,7 @@ from app.services.jobs import queue_snapshot
 from app.services.listing import page_fields
 from app.services.namespaces import NamespaceService
 from app.services.splitter import split_text
+from app.services.warnings import KIND_NOTE_CONFLICT
 from app.storage import chunks, expirations, vectors
 from app.storage.db import (
     DEFAULT_NAMESPACE,
@@ -1093,8 +1094,14 @@ class NoteService:
                 )
                 # #12 (FR-4.4): a note edit invalidates its warnings
                 # — in THE SAME transaction (a warning would not survive a rollback).
+                # LSBN-F-28 (UC-5/OQ-1): `note_conflict` is the verdict of a PAIR -
+                # an edit of one side (even its text) does not resolve the
+                # conflict; the resolution is the owner's manual call. A MERGE
+                # keeps the full resolution (the pair is gone, the warning too).
                 if self._warnings_resolver is not None:
-                    self._warnings_resolver("note", note_id, conn=conn)
+                    self._warnings_resolver(
+                        "note", note_id, conn=conn, keep_kinds=(KIND_NOTE_CONFLICT,)
+                    )
         if not updated:
             return self._not_found(note_id)
         if text_changed:
@@ -1493,13 +1500,21 @@ class NoteService:
             # links keeps ONE row per pair (PK note_a<note_b) — the canon
             # "the highest priority mention > entities > cosine": a pair conflict
             # is resolved by a priority upsert (as in LinksService), not IGNORE.
+            # LSBN-F-28 (FR-28.1): the judged kind `conflict` (5) outranks every
+            # mechanical kind in BOTH CASE arms - without it a conflict row in
+            # either operand falls into ELSE 1 and a mechanical candidate would
+            # DOWNGRADE it (the judged kinds are not inherited by the parts,
+            # so today the arm is defense in depth - the split must never be
+            # the place that smooths a conflict away).
             _kind_upsert = (
                 "INSERT INTO links (note_a, note_b, kind, score) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(note_a, note_b) DO UPDATE SET "
                 "kind = excluded.kind, score = excluded.score "
-                "WHERE (CASE excluded.kind WHEN 'mention' THEN 3 "
+                "WHERE (CASE excluded.kind WHEN 'conflict' THEN 5 "
+                "WHEN 'mention' THEN 3 "
                 "WHEN 'entities' THEN 2 ELSE 1 END) "
-                "> (CASE links.kind WHEN 'mention' THEN 3 "
+                "> (CASE links.kind WHEN 'conflict' THEN 5 "
+                "WHEN 'mention' THEN 3 "
                 "WHEN 'entities' THEN 2 ELSE 1 END)"
             )
             for part in created:

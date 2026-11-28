@@ -170,7 +170,7 @@ from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
 from app.services.classifier import Classification, ClassificationError, Classifier
 from app.services.decision import SLOT_DECISION, DecisionService
 from app.services.dedup import DeduplicationService
-from app.services.dedup_actions import LINK, MERGE, NOTHING
+from app.services.dedup_actions import CONTRADICTS, LINK, LINK_CONFLICT, MERGE, NOTHING
 from app.services import dedup_stats
 from app.services.embedding import Embedder, EmbeddingError
 # The back-off and its ceiling moved into the job framework (lsb-0014, arch §3.3):
@@ -278,6 +278,13 @@ NODES_RECLASS_KIND = "reclass"
 #: The deferred merge pair's warning kind (LSBN-F-23, p. 6): within 2 rounds
 #: the model gave no full coverage — both notes are alive; the pair awaits attention.
 MERGE_DEFERRED_WARNING = "merge_deferred"
+
+#: The conflict pair's warning kind (LSBN-F-28, FR-28.8): the human's review
+#: candidate — two notes about the same thing whose facts diverge; lives until
+#: a manual resolution. The canonical constant is `warnings.KIND_NOTE_CONFLICT`;
+#: the value is duplicated here (the MERGE_DEFERRED_WARNING precedent): the
+#: worker keeps its warnings surface annotation-only — no runtime import.
+NOTE_CONFLICT_WARNING = "note_conflict"
 
 # The pair attempt counter and the "needs attention" state (#39, arch §6.8):
 # non-transient outcomes freeze the pair — the task stops being taken
@@ -4474,7 +4481,15 @@ class BackgroundWorker:
                         break
                     continue  # the work stays pending — a retry on back-off
                 if best is not None:
-                    older_id, cosine_value, action, link_kind, pair_rank, _ = best
+                    (
+                        older_id,
+                        cosine_value,
+                        action,
+                        link_kind,
+                        pair_rank,
+                        pair_answers,
+                        pair_source,
+                    ) = best
                     if action == LINK:
                         # LSBN-F-31: the `link` action writes the judged pair -
                         # no merge job, no text touched (a contradiction and a
@@ -4483,6 +4498,49 @@ class BackgroundWorker:
                         self._links.store_judged_pair(
                             note_id, older_id, str(link_kind), pair_rank
                         )
+                        if str(link_kind) == LINK_CONFLICT:
+                            # LSBN-F-28 (FR-28.7 + the review fix): the
+                            # conflict pair's SINGLE journal record (OQ-6 - no
+                            # `dedup_action` duplicate): the pair, the cosine,
+                            # the class, the four answers with their
+                            # probabilities (the whole verdict travels with the
+                            # record - the P(contradicts) alone would lose the
+                            # rest when the gate revisits OQ-6), the "contradicts"
+                            # probability if the source gave one, the rank, the
+                            # initiator and the answer source. No note texts
+                            # here - id fields only.
+                            logging.getLogger("app").info(
+                                "dedup: conflict pair - both notes kept, "
+                                "a manual review is needed",
+                                extra={
+                                    "event": "dedup_conflict",
+                                    "job": JUDGE_JOB,
+                                    "note_id": note_id,
+                                    "candidate_id": older_id,
+                                    "cosine": cosine_value,
+                                    "class": "conflict",
+                                    "answers": dict(pair_answers),
+                                    "probability": (
+                                        self._contradicts_probability(pair_answers)
+                                    ),
+                                    "rank": pair_rank,
+                                    "initiator": "background",
+                                    "source": pair_source,
+                                },
+                            )
+                            # LSBN-F-28 (FR-28.8): the human's review candidate
+                            # - one open warning per pair (the upsert key is
+                            # the smaller id), the failure never breaks the
+                            # dedup loop (the merge_deferred precedent).
+                            self._open_conflict_warning(
+                                note_id,
+                                older_id,
+                                cosine=cosine_value,
+                                probability=(
+                                    self._contradicts_probability(pair_answers)
+                                ),
+                                rank=pair_rank,
+                            )
                     else:
                         # A merge job into the summary slot's queue (decision #10).
                         # LSBN-F-29 (FR-10): the verdict of the pair travels
@@ -4883,7 +4941,88 @@ class BackgroundWorker:
                 },
             )
 
+    def _open_conflict_warning(
+        self,
+        note_id: int,
+        candidate_id: int,
+        *,
+        cosine: float,
+        probability: float | None,
+        rank: float,
+    ) -> None:
+        """Open the pair's `note_conflict` warning (LSBN-F-28, FR-28.8).
+
+                    One open warning per pair (OQ-4): the subject is the SMALLER id -
+                    the upsert key `(subject_type, subject_id, kind)` stays stable
+                    whichever side re-judges the pair (a repeat updates the row,
+                    never multiplies it); `payload.other_id` carries the other
+                    side. The payload is id/number fields only - no note texts
+                    (FR-28.7's rule, the same for the human channel). The message
+                    is a human-facing review request (OQ-1: the resolution is
+                    manual). With the warnings service unavailable (test DI
+                    builds) the conflict stays a journal event only; a failure
+                    here never breaks the dedup loop (the merge_deferred
+                    precedent) - the loop logs `warning_open_failed` and the pair
+                    stays processed.
+        """
+        if self._warnings is None:
+            return
+        subject_id = min(note_id, candidate_id)
+        other_id = max(note_id, candidate_id)
+        payload = {
+            "other_id": other_id,
+            "cosine": cosine,
+            "class": "conflict",
+            "probability": probability,
+            "rank": rank,
+        }
+        try:
+            self._warnings.open(
+                NOTE_CONFLICT_WARNING,
+                "note",
+                subject_id,
+                "в памяти конфликт: две заметки об одном, факты расходятся — "
+                "нужен разбор",
+                payload,
+            )
+        except Exception:  # noqa: BLE001 — a warning does not break the loop
+            logging.getLogger("app").warning(
+                "dedup: failed to record note_conflict warning",
+                extra={
+                    "event": "warning_open_failed",
+                    "job": JUDGE_JOB,
+                    "kind": NOTE_CONFLICT_WARNING,
+                    # The same field semantics as the merge_deferred event:
+                    # older_id - the pair's earlier side (the smaller id, the
+                    # warning's subject), note_id - the later one.
+                    "older_id": subject_id,
+                    "note_id": other_id,
+                },
+            )
+
     # --- background dedup (Phase 8, Stages 2–3) -------------------------------
+
+    @staticmethod
+    def _answer_source(result: JudgeResult) -> str:
+        """Who answered the pair for the journal (LSBN-F-28, FR-28.7):
+        `decision` - the decision slot, `generative` - the generative fallback
+        (`JudgeResult.fallback`). The conflict branch of the real generative
+        path is unreachable (FR-28.11): a `dedup_conflict` record's source is
+        `decision` on the live wiring."""
+        return "generative" if result.fallback else "decision"
+
+    @staticmethod
+    def _contradicts_probability(answers: dict) -> float | None:
+        """The pair's "contradicts" probability for the conflict journal
+        (LSBN-F-28, FR-28.7): the multilabel answers carry it per question
+        (`{label, probability}`); None - the source did not give one (a
+        verdict-only binary seam, FR-28.7's null case)."""
+        answer = answers.get(CONTRADICTS)
+        if isinstance(answer, dict):
+            probability = answer.get("probability")
+            if probability is not None:
+                return float(probability)
+        return None
 
     def _find_dedup_candidates(
         self, note_id: int, vector: list[float], namespace: str = "default"
@@ -4924,30 +5063,37 @@ class BackgroundWorker:
         note_id: int,
         candidates: list[tuple[int, float]],
         by_id: dict,
-    ) -> tuple[int, float, str, str | None, float, dict] | None:
+    ) -> tuple[int, float, str, str | None, float, dict, str | None] | None:
         """Pick a candidate and the pair's action: the judge (Stage 3.2) or the fallback.
 
                     The judge (Judge): asked per each live candidate in closeness
                     descending order (the find_candidates output order). The return -
-                    `(candidate_id, cosine, action, link_kind, rank, answers)` of the
-                    FIRST candidate with a non-`nothing` action, or None: no action,
-                    the note counts as processed (repeating the question over an
-                    unchanged text is pointless: dedup waits for the next
+                    `(candidate_id, cosine, action, link_kind, rank, answers, source)`
+                    of the FIRST candidate with a non-`nothing` action, or None: no
+                    action, the note counts as processed (repeating the question over
+                    an unchanged text is pointless: dedup waits for the next
                     vectorization, and that happens only after a text change). The
                     walk stops at the first non-`nothing` action (LSBN-F-31, OQ-7:
                     the candidates go by descending cosine, the closest is the
                     likeliest merge; a second action on the same note would multiply
-                    connectivity without a request).
+                    connectivity without a request). `source` - who answered the pair
+                    (LSBN-F-28, FR-28.7): `decision`/`generative` by
+                    `JudgeResult.fallback`; None - no judge at all (the cosine
+                    fallback answered nothing).
 
                     LSBN-F-31 (`multilabel`): the four-question judge; the action
                     comes on the JudgeResult (derived by the code rules in
-                    JudgeService). EVERY judged pair is journaled (`dedup_action`,
-                    spec 6.3 - one record per pair; an inconsistent set also gets
-                    `dedup_uncertain`). The probabilities live in the journal only.
+                    JudgeService). Every judged pair is journaled (`dedup_action`,
+                    spec 6.3) EXCEPT the conflict pair (LSBN-F-28, OQ-6): its single
+                    record is `dedup_conflict`, written when the action is APPLIED
+                    (process_judge_pending) - a second event on the same pair would
+                    break the "how many conflicts" count.
 
                     The `binary` mode: the single question, the former
                     `dedup_judge` event (no new fields), the first "DUPLICATE"
-                    verdict is a `merge` action - the outcome bit-in-bit.
+                    verdict is a `merge` action - the outcome bit-in-bit. The
+                    conflict branch is unreachable here: no four answers exist to
+                    derive it from (LSBN-F-28, FR-28.11).
 
                     The fallback without a judge (DI None, the Stage-2.2 test mode): the
                     first candidate with cosine ≥ DEDUP_SIMILARITY (the output is
@@ -4975,7 +5121,7 @@ class BackgroundWorker:
             )
             if found is None:
                 return None
-            return (found[0], found[1], MERGE, None, 0.0, {})
+            return (found[0], found[1], MERGE, None, 0.0, {}, None)
         multilabel = self._settings.dedup_action_mode == "multilabel"
         for candidate_id, cosine_value in candidates:
             result = self._judge.judge(
@@ -4997,14 +5143,23 @@ class BackgroundWorker:
                     # "duplicate" is a merge.
                     action = MERGE
                 limit = self._settings.dedup_action_daily_limit
-                self._log_dedup_action(
-                    note_id,
-                    candidate_id,
-                    cosine_value,
-                    result,
-                    action=action,
-                    quota_left=dedup_stats.quota_left(limit),
-                )
+                if action == LINK and result.link_kind == LINK_CONFLICT:
+                    # LSBN-F-28 (OQ-6): the conflict pair's single journal
+                    # record is `dedup_conflict`, written when the action is
+                    # APPLIED (process_judge_pending). No `dedup_action`
+                    # duplicate here - two records on one pair would break
+                    # the "how many conflicts" count. The quota deferral
+                    # below keeps its own `dedup_deferred` event.
+                    pass
+                else:
+                    self._log_dedup_action(
+                        note_id,
+                        candidate_id,
+                        cosine_value,
+                        result,
+                        action=action,
+                        quota_left=dedup_stats.quota_left(limit),
+                    )
                 if action != NOTHING:
                     # FR-31.8: the day quota of the auto-actions. A spent
                     # quota defers the pair: the journal gets `dedup_deferred`,
@@ -5024,6 +5179,13 @@ class BackgroundWorker:
                                 "job": JUDGE_JOB,
                                 "note_id": note_id,
                                 "candidate_id": candidate_id,
+                                # LSBN-F-28 (the review fix): the DEFERRED
+                                # action is named too - an unapplied conflict
+                                # leaves its class in the journal even though
+                                # no `dedup_conflict` record exists (nothing
+                                # was applied).
+                                "action": action,
+                                "link_kind": result.link_kind,
                                 "rank": result.rank,
                                 "quota_left": dedup_stats.quota_left(limit),
                             },
@@ -5037,6 +5199,7 @@ class BackgroundWorker:
                         result.link_kind,
                         result.rank,
                         dict(result.answers),
+                        self._answer_source(result),
                     )
                 dedup_stats.note_action("uncertain" if result.uncertain else NOTHING)
                 continue
@@ -5052,7 +5215,11 @@ class BackgroundWorker:
                 },
             )
             if result.verdict:
-                return (candidate_id, cosine_value, MERGE, None, 0.0, {})
+                # The binary path's answer source is never consumed (the
+                # conflict branch - the only reader of the source - is
+                # unreachable in this mode, FR-28.11): None, the value is
+                # not computed (the review nit).
+                return (candidate_id, cosine_value, MERGE, None, 0.0, {}, None)
         return None
 
     def _log_dedup_action(

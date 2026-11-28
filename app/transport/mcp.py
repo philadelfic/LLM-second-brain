@@ -140,6 +140,15 @@
     top-level `chars` (the sum of served chunks) — two different answer levels
     (FR-3.5). No hints about links: an empty list is a normal answer.
 
+    LSBN-F-28 (release 3.10.0): on a single `memory_get` read — including chunk
+    mode — the answer may carry `conflict`: `{id, title, hint}` of the other
+    side of a `kind='conflict'` link (the judge's contradiction verdict, the
+    dedup pair is same-namespace — `links` never shows it). The key is absent
+    without a conflict; a batch read and `map=true` have no `conflict` key (the
+    map rows carry the kind themselves). The `hint` key of the chunk mode keeps
+    its soft-failure marker role — the conflict text rides the separate
+    `conflict` key only.
+
     #41 (release 3.2.0, §7.1/§13.14): the surface 21 → 23 — exactly TWO SHARED
     history reading tools added (`history_list`/`history_get` with an `entity`
     parameter) instead of handles per area (the F-11 budget). History is read
@@ -681,13 +690,13 @@ def tool_descriptions(note_limit: int) -> dict[str, str]:
             "only fresh notes."
         ),
         "memory_get": (
-            "Read notes. Single id (or one-item ids): FULL text plus `links` — "
-            "related notes from OTHER namespaces. `map=true`: a neighbor map, "
-            "line per neighbor {id, title, namespace, kind, direction (mention "
-            "only)}; reply: `map_level_used`, `total`. Longer batch: headers "
-            "{id, title, namespace, chars} within `budget_chars` (default 2000) "
-            "— read point-wise by id. Long notes: `query` (chunks by meaning), "
-            "`chunk=N` (navigate N±1), `limit` — chunks per row."
+            "Read notes. Single id: FULL text plus `links` (other namespaces); "
+            "`conflict` — a contradicting note exists: compare both sources, do "
+            "not merge (single id and chunk mode only). `map=true`: neighbor map "
+            "{id, title, namespace, kind, direction}, `map_level_used`, `total`. "
+            "Longer batch: headers {id, title, namespace, chars} within "
+            "`budget_chars` (default 2000), read point-wise. Long notes: `query` "
+            "(chunks by meaning), `chunk=N`, `limit` — chunks per row."
         ),
     "memory_save": (
         "Save atomic durable facts: one self-contained note — name the subject "
@@ -952,6 +961,15 @@ _LINK_ITEM = ("id", "title", "namespace", "chars")
 _MAP_ITEM = ("id", "title", "namespace", "kind")
 _NS_ITEM = ("path", "description", "status", "notes_count", "subtree_count", "updated_at")
 
+# LSBN-F-28 (FR-28.10): the agent-facing hint of a conflict pair. Short (the
+# NFR §8.4 ceiling is 160 characters), no note text - the object carries
+# only the other side's id/title; the body the agent reads itself
+# (point-wise, both sources).
+CONFLICT_HINT_TEXT = (
+    "в памяти есть заметка с противоречащим фактом; "
+    "сверь оба источника, не сшивай"
+)
+
 # The environment map parameters' ranges and defaults (LSBN-F-16): code constants,
 # not env (following the F-13 budgets precedent). map_limit 1..20 — the map's own ceiling,
 # not LIMIT_TOP: the map is an overview; a pointwise-reading page is no longer needed.
@@ -995,6 +1013,36 @@ async def _links_of(services: Services, note_id: int) -> list[dict[str, Any]]:
         return []
     links = await asyncio.to_thread(services.links.related, note_id)
     return [_pick(item, _LINK_ITEM) for item in links]
+
+
+async def _conflict_of(services: Services, note_id: int) -> dict[str, Any] | None:
+    """The conflict-pair hint object for the MCP output (LSBN-F-28, FR-28.10).
+
+            `{id, title, hint}` of the OTHER side of the note's conflict link; None
+            when there is no conflict (the key is absent from the answer - the
+            absence is a normal answer, FR-3.3). The source is
+            `LinksService.conflicts` (the first row: freshness, then the smaller
+            id; the full list is the environment map). The synchronous SQL goes
+            into a thread; a failure degrades to None - the hint never breaks the
+            read (NFR §8.5). `Services.links` can be None in test DI builds - we
+            degrade to None, like `_links_of`.
+    """
+    if services.links is None:
+        return None
+    try:
+        conflicts = await asyncio.to_thread(services.links.conflicts, note_id)
+    except Exception:  # noqa: BLE001 — a hint does not break the read
+        return None
+    if not conflicts:
+        return None
+    other = conflicts[0]
+    return {
+        "id": other["id"],
+        # A titleless note (the legacy path before title generation) - an
+        # empty string, never null: the hint object's shape is stable.
+        "title": other["title"] or "",
+        "hint": CONFLICT_HINT_TEXT,
+    }
 
 
 def _map_row(item: dict[str, Any]) -> dict[str, Any]:
@@ -2413,6 +2461,12 @@ def build_mcp(
                 # Links — on a single read only (FR-3.2): batch saves
                 # context; the `links` field is absent from it entirely.
                 out["links"] = await _links_of(services, ids[0])
+                # LSBN-F-28 (FR-28.10): the conflict hint rides the single
+                # read (the same level-2 answer as `links`; at `map=true` the
+                # map rows already carry kind='conflict' — no duplicate key).
+                conflict = await _conflict_of(services, ids[0])
+                if conflict is not None:
+                    out["conflict"] = conflict
                 return out
             return _compact_get_headers(result, budget)
         # Chunk mode (lsb-0003, #16): chunk reading — one id at a time.
@@ -2453,6 +2507,13 @@ def build_mcp(
             # `hint` — the chunk mode's soft-failure marker: a successful answer serves
             # an empty string (the lsb-0003 contract); on a failure we add no links.
             result["links"] = await _links_of(services, note_id)
+            # LSBN-F-28 (FR-28.10): the conflict hint rides the chunk read too.
+            # The SEPARATE key `conflict` — the `hint` key stays the chunk
+            # mode's soft-failure marker (empty string = success), it is never
+            # reused for the hint text.
+            conflict = await _conflict_of(services, note_id)
+            if conflict is not None:
+                result["conflict"] = conflict
         return result
 
     @mcp.tool(name="memory_save", description=descriptions["memory_save"])
