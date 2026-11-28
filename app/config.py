@@ -397,6 +397,10 @@ class Settings(BaseSettings):
     # nothing) derived by the code rules. The flip is env + restart; the
     # recorded conflict/related links stay data after a flip back.
     dedup_action_mode: str = "binary"
+    # LSBN-F-31 (OQ-1, to the gate): the day quota of the AUTO-actions
+    # (merge + link) per calendar UTC day. Above it - `dedup_deferred`, no
+    # data change. ~10 notes/day and top-3 candidates: 20 does not bind.
+    dedup_action_daily_limit: int = 20
     # --- LLM dedup judge (Phase 8, step 3.1; Phase 11 renamed the block to judge_*):
     # ornith-1.5:35b, think:false ---
     judge_think: bool = False  # when false the call carries "think": false
@@ -948,6 +952,14 @@ class Settings(BaseSettings):
         )
         # The 50 cap protects brute-force KNN from a crazy window (NFR-5).
         need_range("dedup_candidate_top_n", self.dedup_candidate_top_n, 1, 50)
+        # LSBN-F-31: the judge mode (two values only) and the day quota of
+        # the auto-actions (>= 1; a zero quota would defer everything).
+        if self.dedup_action_mode not in ("binary", "multilabel"):
+            errors.append(
+                "  - dedup_action_mode: только binary или multilabel, "
+                f"получено {self.dedup_action_mode!r}"
+            )
+        need_low("dedup_action_daily_limit", self.dedup_action_daily_limit, 1)
         if self.dedup_candidate_similarity > self.dedup_similarity:
             errors.append(
                 "  - dedup_candidate_similarity: порог кандидата выше порога "

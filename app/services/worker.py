@@ -171,6 +171,7 @@ from app.services.classifier import Classification, ClassificationError, Classif
 from app.services.decision import SLOT_DECISION, DecisionService
 from app.services.dedup import DeduplicationService
 from app.services.dedup_actions import LINK, MERGE, NOTHING
+from app.services import dedup_stats
 from app.services.embedding import Embedder, EmbeddingError
 # The back-off and its ceiling moved into the job framework (lsb-0014, arch §3.3):
 # the framework owns the reliability contract; the worker's loops reuse the names.
@@ -4868,8 +4869,38 @@ class BackgroundWorker:
                     # action explicitly) or a binary test double - its
                     # "duplicate" is a merge.
                     action = MERGE
-                self._log_dedup_action(note_id, candidate_id, cosine_value, result)
+                limit = self._settings.dedup_action_daily_limit
+                self._log_dedup_action(
+                    note_id,
+                    candidate_id,
+                    cosine_value,
+                    result,
+                    quota_left=dedup_stats.quota_left(limit),
+                )
                 if action != NOTHING:
+                    # FR-31.8: the day quota of the auto-actions. A spent
+                    # quota defers the pair: the journal gets `dedup_deferred`,
+                    # NO data changes, the job closes as processed (the action
+                    # is NOT carried over); the remaining candidates are not
+                    # judged - there is no point paying for an answer that
+                    # will not apply (spec 7, the edge cases).
+                    if not dedup_stats.try_consume(limit):
+                        logging.getLogger("app").info(
+                            "dedup: day quota spent - the action deferred",
+                            extra={
+                                "event": "dedup_deferred",
+                                "job": JUDGE_JOB,
+                                "note_id": note_id,
+                                "candidate_id": candidate_id,
+                                "rank": result.rank,
+                                "quota_left": dedup_stats.quota_left(limit),
+                            },
+                        )
+                        dedup_stats.note_action("deferred")
+                        return None
+                    dedup_stats.note_action(
+                        MERGE if action == MERGE else str(result.link_kind)
+                    )
                     return (
                         candidate_id,
                         cosine_value,
@@ -4878,6 +4909,7 @@ class BackgroundWorker:
                         result.rank,
                         dict(result.answers),
                     )
+                dedup_stats.note_action("uncertain" if result.uncertain else NOTHING)
                 continue
             logging.getLogger("app").info(
                 "dedup: judge verdict for cosine candidate",
