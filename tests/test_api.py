@@ -249,7 +249,17 @@ class TestHealth:
         # LSBN-D-33: the decision channel is in the operations block - the
         # reserve slot (F-12) with its own env and its own gate.
         decision = body["operations"]["decision"]
-        assert set(decision) == {"model", "provider", "source", "paused"}
+        # LSBN-F-31 (OQ-4): the action counters and the day quota joined the
+        # D-33 channel.
+        assert set(decision) == {
+            "model",
+            "provider",
+            "source",
+            "paused",
+            "actions",
+            "daily_limit",
+            "used_today",
+        }
         assert decision["source"] in ("op", "default")
         # №40 (FR-4.3): /health.areas — for all the areas {enabled, pending}.
         assert set(body["areas"]) == {"skills", "terms", "user", "logs"}

@@ -37,7 +37,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from app.services import repair_stats
+from app.services import dedup_stats, repair_stats
 from app.services.slot_budget import resolve_budgets
 
 if TYPE_CHECKING:  # annotations only - the module stays pure
@@ -628,14 +628,25 @@ def _decision_channel(
 
     The pause is the state of the breaker of the decision service (the F-12
     mechanics) - the caller reads it from the slot block (`/health.slots`).
+
+    LSBN-F-31 (OQ-4, to the gate): the process counters of the dedup actions
+    (`actions`), the day quota of the auto-actions and the used slots are
+    added ALONGSIDE (`update`) - the existing four fields keep their shape.
+    The counters come from `dedup_stats` (the leaf module of D-7): no SQL, no
+    model calls, process-local (a restart resets them, the journal keeps the
+    history).
     """
     values, sources = resolve_operation("decision", settings)
-    return {
+    channel: dict[str, object] = {
         "model": str(values.get("model") or ""),
         "provider": str(values.get("provider") or DEFAULT_PROVIDER),
         "source": sources["model"],
         "paused": decision_paused,
     }
+    channel.update(
+        dedup_stats.snapshot(settings.dedup_action_daily_limit)
+    )
+    return channel
 
 
 def _last_repair_reason(last: dict[str, object] | None) -> str | None:

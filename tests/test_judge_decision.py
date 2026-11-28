@@ -316,3 +316,127 @@ def test_decision_disabled_same_as_before(monkeypatch, caplog) -> None:
     assert body["messages"][1]["content"] == f"TEXT 1:\n{TEXT_NEW}\n\nTEXT 2:\n{TEXT_CANDIDATE}"
     assert events(caplog, "decision_answer") == []
     assert events(caplog, "decision_fallback") == []
+
+
+# --- LSBN-F-31 (P-6): the multilabel fallback ---------------------------------
+
+
+from app.services.decision import THRESHOLD_MODE_LOG  # noqa: E402
+from app.services.dedup_actions import (  # noqa: E402
+    JUDGE_ACTIONS_GROUP,
+    QUESTION_NAMES,
+)
+
+
+def four_noul(probabilities: dict[str, float]) -> httpx.Response:
+    """The four answers of the judge_actions group (one call)."""
+    return systemone(
+        {
+            name: {"type": "noul", "noul": probability}
+            for name, probability in probabilities.items()
+        }
+    )
+
+
+MERGE_PROBS = {
+    "same_entity": 0.95,
+    "facts_match": 0.9,
+    "contradicts": 0.1,
+    "complements": 0.2,
+}
+
+
+def multilabel_settings(monkeypatch: pytest.MonkeyPatch, **env: str):
+    return decision_settings(monkeypatch, DEDUP_ACTION_MODE="multilabel", **env)
+
+
+def test_multilabel_success_no_fallback(monkeypatch, caplog) -> None:
+    """The four log-mode answers: one call, the derived action, no fallback."""
+    settings = multilabel_settings(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="app"):
+        judge, _decider, decision, generative = make_judge(
+            settings, [four_noul(MERGE_PROBS)], [chat_body()]
+        )
+        result = judge.judge(TEXT_NEW, TEXT_CANDIDATE)
+    assert result.verdict is True
+    assert result.action == "merge"
+    assert result.fallback is False
+    assert generative.calls == 0
+    assert decision.calls == 1
+    # The request carried the four questions of the group.
+    body = json.loads(decision.requests[0].read().decode())
+    # The server contract: `questions` is an OBJECT name -> question.
+    assert list(body["questions"].keys()) == list(QUESTION_NAMES)
+    assert events(caplog, "decision_fallback") == []
+
+
+def test_multilabel_low_confidence_unreachable_with_log(monkeypatch) -> None:
+    """The AC: in multilabel with threshold_mode="log" low_confidence never
+    fires - an "uncertain" answer (~0.02 / ~0.5) still passes decide()."""
+    registry = PromptRegistry(None)
+    for question in registry.decision_questions[JUDGE_ACTIONS_GROUP]:
+        assert question.threshold_mode == THRESHOLD_MODE_LOG
+    settings = multilabel_settings(monkeypatch)
+    uncertain = {name: probability for name, probability in MERGE_PROBS.items()}
+    uncertain["same_entity"] = 0.02  # would be low_confidence under `gate`
+    uncertain["facts_match"] = 0.5  # exactly on the transport cut -> "true"
+    judge, _decider, decision, generative = make_judge(
+        settings, [four_noul(uncertain)], [chat_body()]
+    )
+    result = judge.judge(TEXT_NEW, TEXT_CANDIDATE)
+    # a=F with b=T: the inconsistent set - nothing + uncertain (FR-31.9),
+    # NOT a switch to the generative path.
+    assert result.action == "nothing"
+    assert result.uncertain is True
+    assert result.fallback is False
+    assert generative.calls == 0
+
+
+def test_multilabel_fallback_unavailable_gives_merge(monkeypatch, caplog) -> None:
+    """The decision slot is down: `unavailable` -> the generative path; the
+    duplicate verdict becomes a `merge` action, `fallback=True`."""
+    settings = multilabel_settings(monkeypatch)
+    with caplog.at_level(logging.INFO, logger="app"):
+        judge, _decider, decision, generative = make_judge(
+            settings, [httpx.Response(500, text="boom")], [chat_body()]
+        )
+        result = judge.judge(TEXT_NEW, TEXT_CANDIDATE)
+    assert decision.calls == 1
+    assert generative.calls == 1
+    assert result.verdict is True
+    assert result.action == "merge"
+    assert result.link_kind is None  # no `link` in the fallback
+    assert result.fallback is True
+    reasons = [record.reason for record in events(caplog, "decision_fallback")]
+    assert reasons == ["unavailable"]
+
+
+def test_multilabel_fallback_unsupported_gives_nothing(monkeypatch, caplog) -> None:
+    """An incomplete decision answer (`unsupported`) -> the generative path;
+    NOT DUPLICATE - `nothing`."""
+    settings = multilabel_settings(monkeypatch)
+    incomplete = {name: probability for name, probability in MERGE_PROBS.items()}
+    del incomplete["complements"]  # the server omitted the fourth answer
+    with caplog.at_level(logging.INFO, logger="app"):
+        judge, _decider, decision, generative = make_judge(
+            settings, [four_noul(incomplete)], [chat_body("**NOT DUPLICATE**")]
+        )
+        result = judge.judge(TEXT_NEW, TEXT_CANDIDATE)
+    assert result.verdict is False
+    assert result.action == "nothing"
+    assert result.fallback is True
+    reasons = [record.reason for record in events(caplog, "decision_fallback")]
+    assert reasons == ["unsupported"]
+
+
+def test_multilabel_fallback_false_waits(monkeypatch, caplog) -> None:
+    """DECISION_FALLBACK=false: no generative verdict - JudgeError, the pair
+    waits (back-off); NO dedup-action fields were produced at all."""
+    settings = multilabel_settings(monkeypatch, DECISION_FALLBACK="false")
+    judge, _decider, decision, generative = make_judge(
+        settings, [httpx.Response(500, text="boom")], [chat_body()]
+    )
+    with pytest.raises(JudgeError) as excinfo:
+        judge.judge(TEXT_NEW, TEXT_CANDIDATE)
+    assert excinfo.value.outcome == SlotOutcome.UNAVAILABLE
+    assert generative.calls == 0

@@ -26,7 +26,8 @@ def write_questions(tmp_path: pathlib.Path, data: dict) -> pathlib.Path:
 def test_builtin_questions_valid() -> None:
     registry = PromptRegistry(None)
     groups = registry.decision_questions
-    assert set(groups) == {"judge", "classify"}
+    # LSBN-F-31: the multilabel `judge_actions` group joined the registry.
+    assert set(groups) == {"judge", "judge_actions", "classify"}
     assert all(question.kind in ("choice", "noul", "score") for items in groups.values() for question in items)
     judge = groups["judge"][0]
     assert judge.name == "is_text_duplicate"

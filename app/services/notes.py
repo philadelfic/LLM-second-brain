@@ -87,6 +87,7 @@ from typing import Any
 from app.config import TITLE_MAX_WORDS, Settings
 from app.services import history
 from app.services.dedup import DeduplicationService, duplicate_response
+from app.services.dedup_actions import LINK_CONFLICT, LINK_RELATED
 from app.services.embedding import Embedder, EmbeddingService
 from app.services.emit import summary_of
 from app.services.freshness import parse_updated_after
@@ -1320,11 +1321,21 @@ class NoteService:
                 }
             source_ids = (older_id, newer_id)
             # The originals' inheritable links — a snapshot BEFORE the parts are inserted.
-            inherited = conn.execute(
-                "SELECT note_a, note_b, kind, score FROM links "
-                "WHERE note_a IN (?, ?) OR note_b IN (?, ?)",
-                (*source_ids, *source_ids),
-            ).fetchall()
+            # LSBN-F-31 (fix cycle 1, the review major): the judge's kinds
+            # (`conflict`/`related`) are NOT inherited. They are the verdict about
+            # THIS pair of texts; a part is a new note, and a copied `conflict`
+            # would be STICKY in `_resolve_pairs` (the F-28 contract) - an eternal
+            # false conflict. The judged pair keeps its row with the original;
+            # the parts re-earn their own links by their own rules.
+            inherited = [
+                row
+                for row in conn.execute(
+                    "SELECT note_a, note_b, kind, score FROM links "
+                    "WHERE note_a IN (?, ?) OR note_b IN (?, ?)",
+                    (*source_ids, *source_ids),
+                ).fetchall()
+                if row["kind"] not in (LINK_CONFLICT, LINK_RELATED)
+            ]
             # 1) The parts — new notes (vector/summary — pending, their own queues).
             created: list[dict[str, Any]] = []
             for title, text, chunks_data in prepared:
