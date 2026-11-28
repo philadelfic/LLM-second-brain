@@ -170,6 +170,7 @@ from app.services.areas import AreaSpec, ALL_AREAS, enabled_areas
 from app.services.classifier import Classification, ClassificationError, Classifier
 from app.services.decision import SLOT_DECISION, DecisionService
 from app.services.dedup import DeduplicationService
+from app.services.dedup_actions import LINK, MERGE, NOTHING
 from app.services.embedding import Embedder, EmbeddingError
 # The back-off and its ceiling moved into the job framework (lsb-0014, arch §3.3):
 # the framework owns the reliability contract; the worker's loops reuse the names.
@@ -185,9 +186,11 @@ from app.services.jobs import (
     run_loop,
 )
 from app.services.jobs import next_interval  # noqa: F401  - re-export kept for the queue-contract test (tests/test_jobs.py)
-from app.services.judge import Judge, JudgeError
+from app.services.judge import Judge, JudgeError, JudgeResult
+from app.services.links import LinksService
 from app.services.llm_client import CHECK_AUTH_FAILED, CHECK_OK, ChatMeta
 from app.services.namespaces import NamespaceService
+from app.services.search import SearchService
 from app.services.notes import NoteService
 from app.services.operations import (
     GENERATIVE_OPERATIONS,
@@ -1097,6 +1100,14 @@ class BackgroundWorker:
         # it needs no summarization notifier — after the merge the worker wakes
         # its own loops (notify_summary_pending/notify_embedding_pending).
         self._notes = NoteService(settings, embedding=embedding)
+        # LSBN-F-31: the writer of the judged pairs (`link` action). The same
+        # deps as `self._notes` (the shared embedder - the service is
+        # assembled here, like NoteService); the worker uses ONLY
+        # `store_judged_pair` (pure SQL) - the recompute of the links goes on
+        # its own `links` job with the shared instance of build_services.
+        self._links = LinksService(
+            settings, search=SearchService(settings, embedding=embedding)
+        )
         # Grooming (Phase 10, Step 4): the default-note classifier after
         # summarization; None — a test mode without classification.
         self._classifier = classifier
@@ -4367,16 +4378,25 @@ class BackgroundWorker:
                         break
                     continue  # the work stays pending — a retry on back-off
                 if best is not None:
-                    older_id, cosine_value = best
-                    # A merge job into the summary slot's queue (decision #10).
-                    self._create_job(
-                        "summary",
-                        "merge",
-                        note_id,
-                        payload=json.dumps(
-                            {"older_id": older_id, "cosine": cosine_value}
-                        ),
-                    )
+                    older_id, cosine_value, action, link_kind, pair_rank, _ = best
+                    if action == LINK:
+                        # LSBN-F-31: the `link` action writes the judged pair -
+                        # no merge job, no text touched (a contradiction and a
+                        # "complements" pair stay two live notes; the 1500-note
+                        # limit is not spent). `link_kind` is conflict|related.
+                        self._links.store_judged_pair(
+                            note_id, older_id, str(link_kind), pair_rank
+                        )
+                    else:
+                        # A merge job into the summary slot's queue (decision #10).
+                        self._create_job(
+                            "summary",
+                            "merge",
+                            note_id,
+                            payload=json.dumps(
+                                {"older_id": older_id, "cosine": cosine_value}
+                            ),
+                        )
             self._mark_job_done(job["id"])
             done += 1
         return done
@@ -4776,21 +4796,34 @@ class BackgroundWorker:
         note_id: int,
         candidates: list[tuple[int, float]],
         by_id: dict,
-    ) -> tuple[int, float] | None:
-        """Pick a candidate for merging: the judge (Stage 3.2) or the fallback.
+    ) -> tuple[int, float, str, str | None, float, dict] | None:
+        """Pick a candidate and the pair's action: the judge (Stage 3.2) or the fallback.
 
                     The judge (Judge): asked per each live candidate in closeness
-                    descending order (the find_candidates output order); the first
-                    "DUPLICATE" verdict — the sentence (candidate_id, cosine). "NOT
-                    DUPLICATE" for all — None: no merge, the note counts as processed
-                    (repeating the question over an unchanged text is pointless: dedup
-                    waits for the next vectorization, and that happens only after a text
-                    change). Each pair is logged (event=dedup_judge) — the prefilter
-                    verdicts' observability.
+                    descending order (the find_candidates output order). The return -
+                    `(candidate_id, cosine, action, link_kind, rank, answers)` of the
+                    FIRST candidate with a non-`nothing` action, or None: no action,
+                    the note counts as processed (repeating the question over an
+                    unchanged text is pointless: dedup waits for the next
+                    vectorization, and that happens only after a text change). The
+                    walk stops at the first non-`nothing` action (LSBN-F-31, OQ-7:
+                    the candidates go by descending cosine, the closest is the
+                    likeliest merge; a second action on the same note would multiply
+                    connectivity without a request).
+
+                    LSBN-F-31 (`multilabel`): the four-question judge; the action
+                    comes on the JudgeResult (derived by the code rules in
+                    JudgeService). EVERY judged pair is journaled (`dedup_action`,
+                    spec 6.3 - one record per pair; an inconsistent set also gets
+                    `dedup_uncertain`). The probabilities live in the journal only.
+
+                    The `binary` mode: the single question, the former
+                    `dedup_judge` event (no new fields), the first "DUPLICATE"
+                    verdict is a `merge` action - the outcome bit-in-bit.
 
                     The fallback without a judge (DI None, the Stage-2.2 test mode): the
                     first candidate with cosine ≥ DEDUP_SIMILARITY (the output is
-                    sorted).
+                    sorted) - a `merge` action.
 
                     JudgeError is propagated — process_judge_pending treats a judge
                     failure as a merge failure: the work stays pending (NFR-3) or, for
@@ -4804,7 +4837,7 @@ class BackgroundWorker:
         """
         if self._judge is None:
             # The Stage-2.2 fallback (a test mode): the output is sorted.
-            return next(
+            found = next(
                 (
                     pair
                     for pair in candidates
@@ -4812,6 +4845,10 @@ class BackgroundWorker:
                 ),
                 None,
             )
+            if found is None:
+                return None
+            return (found[0], found[1], MERGE, None, 0.0, {})
+        multilabel = self._settings.dedup_action_mode == "multilabel"
         for candidate_id, cosine_value in candidates:
             result = self._judge.judge(
                 by_id[note_id]["text"], by_id[candidate_id]["text"]
@@ -4823,6 +4860,25 @@ class BackgroundWorker:
                 note_id=note_id,
                 candidate_id=candidate_id,
             )
+            if multilabel:
+                action = result.action
+                if action == NOTHING and result.verdict:
+                    # A verdict-only result in the multilabel mode: the
+                    # generative fallback (P-6 maps the verdict into the
+                    # action explicitly) or a binary test double - its
+                    # "duplicate" is a merge.
+                    action = MERGE
+                self._log_dedup_action(note_id, candidate_id, cosine_value, result)
+                if action != NOTHING:
+                    return (
+                        candidate_id,
+                        cosine_value,
+                        action,
+                        result.link_kind,
+                        result.rank,
+                        dict(result.answers),
+                    )
+                continue
             logging.getLogger("app").info(
                 "dedup: judge verdict for cosine candidate",
                 extra={
@@ -4835,8 +4891,58 @@ class BackgroundWorker:
                 },
             )
             if result.verdict:
-                return (candidate_id, cosine_value)
+                return (candidate_id, cosine_value, MERGE, None, 0.0, {})
         return None
+
+    def _log_dedup_action(
+        self,
+        note_id: int,
+        candidate_id: int,
+        cosine_value: float,
+        result: JudgeResult,
+        *,
+        quota_left: int | None = None,
+    ) -> None:
+        """The `dedup_action` journal event (LSBN-F-31, spec 6.3): ONE record
+        per judged pair in the `multilabel` mode - the four answers with their
+        probabilities and the derived action. Probabilities NEVER go to the DB
+        (the owner decision of 08.10.2026) - the journal is their only store.
+
+                    An inconsistent label set (`uncertain`) additionally gets
+                    `dedup_uncertain` (FR-31.9): the action is `nothing`, the data
+                    is not touched. `quota_left` - the P-5 counter's remainder
+                    (None - the quota is not wired, the key is not written).
+        """
+        fields: dict[str, object] = {
+            "event": "dedup_action",
+            "job": JUDGE_JOB,
+            "note_id": note_id,
+            "candidate_id": candidate_id,
+            "cosine": cosine_value,
+            "answers": dict(result.answers),
+            "action": result.action,
+            "link_kind": result.link_kind,
+            "rank": result.rank,
+            "mode": self._settings.dedup_action_mode,
+            "fallback": result.fallback,
+        }
+        if quota_left is not None:
+            fields["quota_left"] = quota_left
+        logging.getLogger("app").info(
+            "dedup: judge action for cosine candidate", extra=fields
+        )
+        if result.uncertain:
+            logging.getLogger("app").info(
+                "dedup: inconsistent judge answers - no action",
+                extra={
+                    "event": "dedup_uncertain",
+                    "job": JUDGE_JOB,
+                    "note_id": note_id,
+                    "candidate_id": candidate_id,
+                    "cosine": cosine_value,
+                    "answers": dict(result.answers),
+                },
+            )
 
     # --- the summary loop: title generation (decision #9) ---------------------
 

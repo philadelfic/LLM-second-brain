@@ -390,6 +390,13 @@ class Settings(BaseSettings):
     # --- background dedup (Phase 8, step 2.1): candidate pre-filter before the summary ---
     dedup_candidate_top_n: int = 3  # top-N candidates (the judge verifies, step 3)
     dedup_candidate_similarity: float = 0.80  # paraphrase-candidate lower threshold
+    # LSBN-F-31: the judge mode. `binary` (the default until the gate) - the
+    # current behavior bit-in-bit: the single `is_text_duplicate` question,
+    # the dedup_judge event, merge/nothing. `multilabel` - the four questions
+    # of the `judge_actions` group in one call, the action (merge/link/
+    # nothing) derived by the code rules. The flip is env + restart; the
+    # recorded conflict/related links stay data after a flip back.
+    dedup_action_mode: str = "binary"
     # --- LLM dedup judge (Phase 8, step 3.1; Phase 11 renamed the block to judge_*):
     # ornith-1.5:35b, think:false ---
     judge_think: bool = False  # when false the call carries "think": false

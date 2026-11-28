@@ -514,3 +514,236 @@ def test_verify_split_complete_stop_answer_is_none(monkeypatch) -> None:
     assert service.verify_split("s" * 5000, ["p1"]) is None
     assert service.last_attempt_ok is True
     service.close()
+
+
+# --- LSBN-F-31 (P-3): the multilabel judge -------------------------------------
+
+from app.services.decision import (  # noqa: E402 - the multilabel section
+    DecisionAnswer,
+    DecisionQuestion,
+    DecisionResult,
+    DecisionService,
+)
+from app.services.dedup_actions import QUESTION_NAMES  # noqa: E402
+from app.services.llm_client import LLMClient, SlotSpec  # noqa: E402
+
+
+class StubDecision:
+    """A decider stand-in: the `judge_actions` group + scripted P(true) sets.
+
+    The label follows the transport's cut (`noul >= 0.5` → "true",
+    llm_client) - the same contract the live DecisionService client honors.
+    """
+
+    def __init__(
+        self,
+        groups: dict[str, tuple[DecisionQuestion, ...]],
+        answers: list[dict[str, float]],
+    ) -> None:
+        self._groups = groups
+        self._answers = list(answers)
+        self.calls: list[tuple[str, list[str]]] = []
+
+    def questions_for(self, group: str) -> tuple[DecisionQuestion, ...]:
+        return self._groups.get(group, ())
+
+    def decide(self, state, questions, operation):
+        self.calls.append((state, [question.name for question in questions]))
+        probs = self._answers.pop(0) if self._answers else {}
+        answers = {}
+        for question in questions:
+            if question.name not in probs:
+                # The server omitted the answer: the real DecisionService
+                # refuses such a reply with `unsupported`; the stub skips it
+                # so the judge's own completeness check is exercised.
+                continue
+            probability = probs[question.name]
+            answers[question.name] = DecisionAnswer(
+                question=question.name,
+                kind=question.kind,
+                label="true" if probability >= 0.5 else "false",
+                probability=probability,
+                confidence=None,
+                probabilities={},
+                score=None,
+                raw={},
+            )
+        from fakes import fake_meta
+
+        return DecisionResult(answers=answers, meta=fake_meta("decision", "judge"))
+
+
+def _questions(names) -> tuple:
+    return tuple(
+        DecisionQuestion(name=name, text=f"{name}?", kind="noul") for name in names
+    )
+
+
+def _multilabel_judge(monkeypatch, probs: list[dict[str, float]]):
+    """A JudgeService in the multilabel mode on a stub decider (no network)."""
+    monkeypatch.setenv("DEDUP_ACTION_MODE", "multilabel")
+    settings = make_settings(monkeypatch)
+    registry = PromptRegistry(None)
+    group = registry.decision_questions["judge_actions"]
+    decider = StubDecision(
+        {"judge_actions": group},
+        probs,
+    )
+    # The generative path is never reached in these tests (the stub answers).
+    service = JudgeService(
+        settings,
+        transport=httpx.MockTransport(lambda request: httpx.Response(500, text="x")),
+        registry=registry,
+        decider=decider,
+    )
+    return service, decider
+
+
+PROBS_MERGE = {
+    "same_entity": 0.9,
+    "facts_match": 0.9,
+    "contradicts": 0.1,
+    "complements": 0.2,
+}
+PROBS_CONFLICT = {
+    "same_entity": 0.9,
+    "facts_match": 0.9,
+    "contradicts": 0.9,
+    "complements": 0.1,
+}
+PROBS_RELATED = {
+    "same_entity": 0.9,
+    "facts_match": 0.2,
+    "contradicts": 0.1,
+    "complements": 0.9,
+}
+PROBS_UNCERTAIN = {
+    "same_entity": 0.2,
+    "facts_match": 0.9,
+    "contradicts": 0.1,
+    "complements": 0.1,
+}
+
+
+def test_multilabel_four_answers_become_the_action(monkeypatch) -> None:
+    """One decide() call with the four questions; the action per the table."""
+    cases = [
+        (PROBS_MERGE, "merge", None),
+        (PROBS_CONFLICT, "link", "conflict"),
+        (PROBS_RELATED, "link", "related"),
+    ]
+    for probs, action, link_kind in cases:
+        service, decider = _multilabel_judge(monkeypatch, [probs])
+        result = service.judge("text one", "text two")
+        assert result.action == action
+        assert result.link_kind == link_kind
+        assert result.verdict == (action == "merge")
+        assert not result.uncertain
+        assert result.fallback is False
+        # One call - all four questions of the group in one state.
+        assert len(decider.calls) == 1
+        assert decider.calls[0][1] == list(QUESTION_NAMES)
+        # The answers travel as {label, probability} - journal-only data.
+        assert set(result.answers) == set(QUESTION_NAMES)
+        for name, probability in probs.items():
+            assert result.answers[name]["probability"] == pytest.approx(probability)
+            assert result.answers[name]["label"] == (
+                "true" if probability >= 0.5 else "false"
+            )
+        service.close()
+
+
+def test_multilabel_conflict_is_never_a_merge(monkeypatch) -> None:
+    """(T,T,T,*) - the conflict priority: verdict=False, no merge flag."""
+    for complements in (0.1, 0.9):
+        probs = {**PROBS_CONFLICT, "complements": complements}
+        service, _ = _multilabel_judge(monkeypatch, [probs])
+        result = service.judge("text one", "text two")
+        assert result.action == "link"
+        assert result.link_kind == "conflict"
+        assert result.verdict is False
+        service.close()
+
+
+def test_multilabel_uncertain_set(monkeypatch) -> None:
+    """a=F with b=T: nothing + uncertain, rank 0."""
+    service, _ = _multilabel_judge(monkeypatch, [PROBS_UNCERTAIN])
+    result = service.judge("text one", "text two")
+    assert result.action == "nothing"
+    assert result.uncertain is True
+    assert result.rank == 0.0
+    assert result.verdict is False
+    service.close()
+
+
+def test_multilabel_missing_group_is_unsupported(monkeypatch) -> None:
+    """No `judge_actions` group in the registry - `unsupported` (the binary
+    precedent); the generative fallback takes over (`judge()` catches)."""
+    monkeypatch.setenv("DEDUP_ACTION_MODE", "multilabel")
+    monkeypatch.setenv("DECISION_FALLBACK", "false")
+    settings = make_settings(monkeypatch)
+    registry = PromptRegistry(None)
+    decider = StubDecision({}, [])  # no groups at all
+    service = JudgeService(
+        settings,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=ok_body("**NOT DUPLICATE**"))
+        ),
+        registry=registry,
+        decider=decider,
+    )
+    # DecisionUnavailable(unsupported) -> DECISION_FALLBACK=false -> JudgeError.
+    with pytest.raises(JudgeError):
+        service.judge("text one", "text two")
+    assert service.last_attempt_ok is False
+    service.close()
+
+
+def test_multilabel_incomplete_answers_value_error(monkeypatch) -> None:
+    """An answer missing from the (stubbed) result - a loud error."""
+    probs = {**PROBS_MERGE, "complements": 0.1}
+    service, _ = _multilabel_judge(monkeypatch, [probs])
+    # The stub drops the `complements` answer: labels_of must refuse.
+    service._decider._answers.clear()
+    service._decider._answers.append(
+        {name: probability for name, probability in probs.items() if name != "complements"}
+    )
+    with pytest.raises(ValueError, match="complements"):
+        service.judge("text one", "text two")
+    service.close()
+
+
+def test_binary_mode_keeps_verdict_only_result(monkeypatch) -> None:
+    """The binary mode: the defaults stay - no action fields set."""
+    monkeypatch.setenv("DEDUP_ACTION_MODE", "binary")
+    monkeypatch.setenv("DECISION_ENABLED", "true")
+    monkeypatch.setenv("DECISION_BASE_URL", "http://127.0.0.1:11434")
+    monkeypatch.setenv("DECISION_MODEL", "decision-test")
+    settings = make_settings(monkeypatch)
+    registry = PromptRegistry(None)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"answers": {"is_text_duplicate": {"noul": 0.9}}}
+        )
+
+    decider = DecisionService(
+        settings, llm=LLMClient(SlotSpec.for_decision(settings), transport=handler),
+        registry=registry,
+    )
+    service = JudgeService(
+        settings,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json=ok_body("**NOT DUPLICATE**"))
+        ),
+        registry=registry,
+        decider=decider,
+    )
+    result = service.judge("text one", "text two")
+    # noul 0.9 -> the DUPLICATE verdict; the multilabel fields stay defaults.
+    assert result.verdict is True
+    assert result.action == "nothing"
+    assert result.answers == {}
+    assert result.link_kind is None
+    assert result.fallback is False
+    service.close()

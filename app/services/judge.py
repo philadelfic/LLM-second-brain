@@ -63,13 +63,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
 
 from app.config import Settings
 from app.services.decision import DecisionService, DecisionUnavailable
+from app.services.dedup_actions import (
+    JUDGE_ACTIONS_GROUP,
+    MERGE,
+    derive,
+    labels_of,
+    rank,
+)
 from app.services.llm_client import ChatMeta, LLMClient, LLMError, SlotSpec
 from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
@@ -154,10 +161,27 @@ class JudgeError(RuntimeError):
 
 @dataclass(frozen=True)
 class JudgeResult:
-    """The judge's result together with the call metadata (#49, §6.3)."""
+    """The judge's result together with the call metadata (#49, §6.3).
+
+        LSBN-F-31: the multilabel fields carry the pair's ACTION (merge/link/
+        nothing) derived by the CODE rules from the four answers of the
+        `judge_actions` group; `answers` - per question `{label, probability}`
+        (journal-only data, never written to the DB); `rank` - the pair's
+        ordering score (never a gate); `uncertain` - an inconsistent label
+        set (action is always `nothing` then); `fallback` - the generative
+        path answered instead of the decision slot (the #39 contract). The
+        binary path and the old fakes leave the defaults: the worker reads
+        `verdict` there, the behavior is bit-in-bit.
+    """
 
     verdict: bool
     meta: ChatMeta
+    action: str = "nothing"
+    link_kind: str | None = None
+    answers: dict[str, dict] = field(default_factory=dict)
+    uncertain: bool = False
+    rank: float = 0.0
+    fallback: bool = False
 
 
 class Judge(Protocol):
@@ -345,8 +369,15 @@ class JudgeService:
                     The journal (`decision_answer`/`decision_fallback`) lives inside
                     `DecisionService` (arch §7.2/§13.6): the consumer does not know by which
                     slot type the decision was obtained (FR-5.3).
+
+                    LSBN-F-31: in the `multilabel` mode the four questions of the
+                    `judge_actions` group go in ONE call and the action is derived by
+                    the code rules (`_judge_multilabel`); the binary mode keeps the
+                    single question.
         """
         assert self._decider is not None
+        if self._settings.dedup_action_mode == "multilabel":
+            return self._judge_multilabel(text_new, text_candidate)
         questions = self._decider.questions_for("judge")
         if not questions:
             raise DecisionUnavailable(
@@ -365,6 +396,55 @@ class JudgeService:
         self.last_attempt_ok = True
         self.last_meta = result.meta
         return JudgeResult(verdict=answer.label == "true", meta=result.meta)
+
+    def _judge_multilabel(
+        self, text_new: str, text_candidate: str
+    ) -> JudgeResult:
+        """The multilabel verdict (LSBN-F-31): four answers → the pair action.
+
+                    The questions of the `judge_actions` group go in ONE `decide()`
+                    call (one state - all four answers); a missing group is
+                    `unsupported` (the binary precedent). The labels feed the code
+                    rules (`dedup_actions`): the conflict has priority over the
+                    duplicate, an inconsistent set is `nothing` + uncertain, the
+                    probabilities NEVER gate - they only rank (`rank`). The pair-level
+                    `dedup_action` journal event is the worker's.
+        """
+        assert self._decider is not None
+        questions = self._decider.questions_for(JUDGE_ACTIONS_GROUP)
+        if not questions:
+            raise DecisionUnavailable(
+                "в реестре нет группы вопросов судьи judge_actions",
+                reason="unsupported",
+            )
+        state = self._prompts.judge_user.format(
+            text_new=text_new, text_candidate=text_candidate
+        )
+        result = self._decider.decide(state, questions, operation="judge")
+        probabilities = {
+            name: float(answer.probability or 0.0)
+            for name, answer in result.answers.items()
+        }
+        labels = labels_of(result.answers)
+        action = derive(labels, probabilities)
+        pair_rank = rank(action, probabilities)
+        answers_payload = {
+            name: {"label": answer.label, "probability": answer.probability}
+            for name, answer in result.answers.items()
+        }
+        self.last_attempt_ok = True
+        self.last_meta = result.meta
+        return JudgeResult(
+            # `verdict` stays the merge flag: the binary readers (and the
+            # merge-job path of the worker) keep one contract.
+            verdict=(action.kind == MERGE),
+            meta=result.meta,
+            action=action.kind,
+            link_kind=action.link_kind,
+            answers=answers_payload,
+            uncertain=action.uncertain,
+            rank=pair_rank,
+        )
 
     def _judge_generative(
         self, text_new: str, text_candidate: str
