@@ -59,6 +59,7 @@ docker build \
     --build-arg "GIT_COMMIT=${COMMIT}${DIRTY}" \
     --build-arg "APP_VERSION=${VERSION}" \
     --build-arg "INSTALL_DEV=${DEV_EXTRA}" \
+    ${PIP_INDEX_URL:+--build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}"} \
     -t "$IMAGE" "$ROOT"
 
 echo "built $IMAGE — revision ${COMMIT}${DIRTY}, version ${VERSION}"

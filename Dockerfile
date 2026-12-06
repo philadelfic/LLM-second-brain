@@ -35,7 +35,13 @@ COPY app ./app
 # Пусто (по умолчанию) — прежняя установка; `--build-arg INSTALL_DEV=dev`
 # (см. scripts/build_image.sh) добавляет extra из pyproject.
 ARG INSTALL_DEV=""
-RUN pip install --no-cache-dir ".${INSTALL_DEV:+[${INSTALL_DEV}]}"
+# Optional mirror for offline-safe builds: a non-empty PIP_INDEX_URL build-arg
+# lands in /etc/pip.conf for the build only (unset = the upstream index).
+ARG PIP_INDEX_URL=""
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+        printf '[global]\nindex-url = %s\n' "$PIP_INDEX_URL" > /etc/pip.conf; \
+    fi \
+    && pip install --no-cache-dir ".${INSTALL_DEV:+[${INSTALL_DEV}]}"
 
 # Prebuild the tiktoken BPE dictionary (cl100k_base) into the image layer:
 # without a cache the first get_encoding call at runtime downloads the
