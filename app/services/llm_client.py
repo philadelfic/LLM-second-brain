@@ -6,8 +6,9 @@
     address/model/key AND provider - `EMBEDDING_PROVIDER` / `SUMMARY_PROVIDER` /
     `JUDGE_PROVIDER` in {ollama, openai}. Here one `LLMClient` class with a
     four-operation API: `chat`, `embed`, `check`, `close`; the slot configuration
-    is a frozen `SlotSpec` with the `SlotSpec.for_embedding/for_summary/for_judge`
-    factories (built from Settings fields).
+    is a frozen `SlotSpec` — built by the single factory `SlotSpec.for_operation`
+    (the env of the operation; LSBN-S-21, 3.10.0: the factories of the slot
+    GROUPS are gone — the group layer is out of the chain).
 
     Who consumes it (pools 4 and 6):
     - `embed` - EmbeddingService (the single encoding point). The response-contract
@@ -39,10 +40,9 @@
     - 429/5xx/transport/timeout - `LLMError.transient = True`: the embedder
       retries (429 is transient), chat does not. The client itself never retries -
       the repeat decision belongs to the caller reading the flag.
-    - Timeouts: connect - ollama 2 s (LAN), openai 10 s (cloud); read - per-slot
-      from Settings: summary_timeout_sec / judge_timeout_sec; the embedder has a
-      fixed 720 s (SS8 does not set the embedding timeout; it was sized for CPU
-      inference of long texts).
+    - Timeouts: connect - ollama 2 s (LAN), openai 10 s (cloud); read - per
+      operation from Settings (`<OP>_TIMEOUT_SEC`; the code default of an
+      operation is 900 s).
     - check(): one attempt, about 5 s; ollama - GET /api/tags with the slot model
       checked against the list; openai - GET /v1/models (+Bearer). Outcomes:
       ok | auth_failed | unreachable | model_missing. 401/403 -> auth_failed;
@@ -64,8 +64,11 @@
 
 from __future__ import annotations
 
+import statistics
+import threading
 import time
-from collections.abc import Callable, Mapping
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -74,33 +77,175 @@ import httpx
 from app.config import Settings
 from app.services.operations import (
     DEFAULT_PROVIDER,
-    OPERATIONS,
+    GENERATIVE_OPERATIONS,
     OPERATION_FIELD_DEFAULTS,
     OPERATION_REGISTRY,
     SPEC_FIELDS,
-    operation_mode,
+    operation_think,
     resolve_operation,
 )
 from app.services.ollama_gate import ollama_slot
-from app.services.slot_budget import Budgets, resolve_budgets, resolve_output_budget
+from app.services.slot_budget import (
+    DEFAULT_CONTEXT_TOKENS,
+    Budgets,
+    resolve_budgets,
+    resolve_output_budget,
+)
 from app.services.splitter import count_tokens
 
 # The LLM slot providers (Phase 11).
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_OPENAI = "openai"
 
-# Timeouts (s): connect per provider; read - per slot from Settings,
-# except the embedder - SS8 sets no timeout for it, a fixed 720 s (sized
-# for CPU inference of long texts: qwen3-embedding:8b on a CPU host, long
-# texts must finish, not tear).
+# The code defaults of the budget knobs of an operation (release 3.10.0,
+# LSBN-E-2, P-01): three rounds of the repair cycle; no base of the soft
+# deadline (0 - the median of the operation decides).
+OPERATION_MAX_ROUNDS = 3
+OPERATION_WATCHDOG_SEC = 0.0
+
+# The operations degraded to the capped budget mode for the lifetime of the
+# process (release 3.10.0, LSBN-E-2, P-05): the provider rejected a request
+# without a limit (HTTP 400). The breaker of the operation is not touched -
+# the degradation is a property of the provider, not of the job.
+_CAPPED_OPERATIONS: set[str] = set()
+
+
+def capped_operations() -> frozenset[str]:
+    """The operations degraded to `capped` for the lifetime of the process."""
+    return frozenset(_CAPPED_OPERATIONS)
+
+
+def reset_budget_degradation() -> None:
+    """Forget the degradation of the budget mode (a restart, the tests)."""
+    _CAPPED_OPERATIONS.clear()
+
+
+# --- the soft watchdog (release 3.10.0, LSBN-E-2, P-13b; spec 6.7, design 4.6) ---
+
+#: The soft deadline: `min(hard, max(base * 3, 30))` (spec 6.7).
+WATCHDOG_FACTOR = 3.0
+WATCHDOG_MIN_SEC = 30.0
+#: The window of the median: the last successful (`stop`) calls of an operation.
+WATCHDOG_WINDOW = 20
+#: Fewer successful calls than this and no explicit base - the soft wall is off.
+WATCHDOG_MIN_SAMPLES = 3
+
+#: The signatures of the deadline in the record (spec 6.7/6.8, the sign OQ-9).
+WATCHDOG_SOFT_WALL = "soft_wall"
+WATCHDOG_LENGTH_UNLIMITED = "length_unlimited"
+
+_WATCHDOG_SAMPLES: dict[str, deque[float]] = {}
+#: The explicit `<OP>_WATCHDOG_SEC` bases seen (M-5): with one the soft wall IS
+#: active even before three successful calls, and the snapshot must say so.
+_WATCHDOG_BASES: dict[str, float] = {}
+_WATCHDOG_LOCK = threading.Lock()
+
+
+def _watchdog_median(operation: str) -> float | None:
+    """The median duration of the last successful calls of the operation."""
+    with _WATCHDOG_LOCK:
+        samples = _WATCHDOG_SAMPLES.get(operation)
+        if not samples:
+            return None
+        return float(statistics.median(samples))
+
+
+def _record_watchdog_sample(operation: str, seconds: float) -> None:
+    """Remember one successful (`stop`) call of the operation (the median window)."""
+    if seconds < 0:
+        return
+    with _WATCHDOG_LOCK:
+        window = _WATCHDOG_SAMPLES.setdefault(operation, deque(maxlen=WATCHDOG_WINDOW))
+        window.append(float(seconds))
+
+
+def watchdog_deadline(
+    operation: str,
+    hard_sec: float,
+    base_sec: float | None = None,
+    *,
+    register_base: bool = True,
+) -> tuple[float, str | None]:
+    """The read timeout of ONE call and the kind of the deadline (`soft` | None).
+
+    The hard deadline is `<OP>_TIMEOUT_SEC`; the base of the soft one is
+    `<OP>_WATCHDOG_SEC` when the operator set it, otherwise the median of the
+    last successful calls of the operation (fewer than three - the soft wall is
+    inactive). The soft deadline is `min(hard, max(base * 3, 30))`; when it is
+    not below the hard one, the hard one acts (the kind is None - `timeout`).
+
+    `register_base=False` - the pure READ (M-5, release 3.10.0): the deadline is
+    computed from the explicit base, but the base is not written into the
+    process state. The read path (`/health`) must not mutate the watchdog -
+    only a real call (the default) registers the base.
+    """
+    hard = float(hard_sec)
+    if base_sec and base_sec > 0:
+        base = float(base_sec)
+        if register_base:
+            with _WATCHDOG_LOCK:
+                _WATCHDOG_BASES[operation] = base
+    else:
+        # N-2: the sample count IS the activity guard (the median itself is
+        # returned from one sample too); the second read was unreachable.
+        if _watchdog_sample_count(operation) < WATCHDOG_MIN_SAMPLES:
+            return hard, None
+        base = _watchdog_median(operation)
+    if base is None or base <= 0:
+        return hard, None
+    soft = min(hard, max(base * WATCHDOG_FACTOR, WATCHDOG_MIN_SEC))
+    if soft >= hard:
+        return hard, None
+    return soft, "soft"
+
+
+def _watchdog_sample_count(operation: str) -> int:
+    with _WATCHDOG_LOCK:
+        return len(_WATCHDOG_SAMPLES.get(operation) or ())
+
+
+def watchdog_snapshot() -> dict[str, dict[str, object]]:
+    """The snapshot for `/health` (design 4.7): the window of every operation.
+
+    M-5: `active` is true also when the operator set an explicit
+    `<OP>_WATCHDOG_SEC` - the soft wall works before three successful calls,
+    and the snapshot must not say otherwise.
+    """
+    snapshot: dict[str, dict[str, object]] = {}
+    with _WATCHDOG_LOCK:
+        for operation in sorted(set(_WATCHDOG_SAMPLES) | set(_WATCHDOG_BASES)):
+            values = list(_WATCHDOG_SAMPLES.get(operation) or ())
+            base = _WATCHDOG_BASES.get(operation)
+            snapshot[operation] = {
+                "samples": len(values),
+                "median_sec": (
+                    round(float(statistics.median(values)), 3) if values else None
+                ),
+                "base_sec": base,
+                "active": base is not None or len(values) >= WATCHDOG_MIN_SAMPLES,
+            }
+    return snapshot
+
+
+def reset_watchdog() -> None:
+    """Forget the windows of the soft watchdog (a restart, the tests)."""
+    with _WATCHDOG_LOCK:
+        _WATCHDOG_SAMPLES.clear()
+        _WATCHDOG_BASES.clear()
+
+# Timeouts (s): connect per provider; read - per operation from Settings
+# (`<OP>_TIMEOUT_SEC`; the code default of an operation -
+# OPERATION_READ_TIMEOUT_SEC). LSBN-S-21 (3.10.0): the fixed 720 s of the
+# removed embedding-slot factory is gone with it - the read timeout of the
+# `embed` operation is its own env (`EMBED_TIMEOUT_SEC`), as it has been in the
+# `operation` mode.
 CONNECT_TIMEOUT_SEC_OLLAMA = 2.0
 CONNECT_TIMEOUT_SEC_OPENAI = 10.0
-EMBEDDING_READ_TIMEOUT_SEC = 720.0
 
-# The read timeout of an operation in the `operation` mode (release 3.9.0,
-# LSBN-S-5): the code default of a generative operation - the operator sets
-# `<OP>_TIMEOUT_SEC` for a different one. The slot groups keep their own
-# timeouts in the `legacy` mode (the slot factories).
+# The read timeout of an operation (release 3.9.0, LSBN-S-5): the code default
+# of a generative operation - the operator sets `<OP>_TIMEOUT_SEC` for a
+# different one. LSBN-S-21 (3.10.0): the mode of the slot layer is gone - the
+# operation owns its timeout.
 OPERATION_READ_TIMEOUT_SEC = 900.0
 
 # The startup check: one attempt, ~5 s - a liveness probe, not generation.
@@ -226,6 +371,43 @@ class LLMAuthError(LLMError):
         super().__init__(message, status=status, transient=False, auth=True)
 
 
+def _budget_mode_and_reason(
+    operation: str,
+    settings: Settings,
+    values: dict[str, object],
+    sources: dict[str, str],
+) -> tuple[str, str | None]:
+    """The budget mode of the operation and the reason of a degradation (spec 6.6).
+
+            The chain: the mode of the operation (`<OP>_BUDGET_MODE`; the code
+            default `unlimited` for the eight generative operations, `capped`
+            for the rest); the degradations of the matrix 6.6:
+            `operator_flag` (the operator set `capped`), `operator_num_predict`
+            (the operator set `<OP>_NUM_PREDICT` above zero - the code default
+            of describe (512) is not an operator's value), `legacy_flag` (the
+            flag `JUDGE_NO_OUTPUT_LIMITS` of the judge - the legacy behaviour
+            of the judge: the limit is not sent).
+
+    """
+    mode = "unlimited" if operation in GENERATIVE_OPERATIONS else "capped"
+    reason: str | None = None
+    explicit_mode = str(values.get("budget_mode") or "").strip().lower()
+    if explicit_mode == "capped":
+        mode, reason = "capped", "operator_flag"
+    if sources.get("num_predict") == "op" and int(values.get("num_predict") or 0) > 0:
+        mode, reason = "capped", "operator_num_predict"
+    if (
+        operation == "judge"
+        and settings.judge_no_output_limits
+        and sources.get("budget_mode") != "op"
+        and sources.get("num_predict") != "op"
+    ):
+        # LSBN-F-41 (M-2): the legacy flag acts only when the operator
+        # declared nothing - an explicit config is older than the flag.
+        mode, reason = "unlimited", "legacy_flag"
+    return mode, reason
+
+
 @dataclass(frozen=True)
 class SlotSpec:
     """The configuration of one LLM slot: address, model, provider, key.
@@ -268,67 +450,28 @@ class SlotSpec:
     # SLOT_REASONING_NUM_PREDICT and overridden by the flat operation env.
     reasoning_num_predict: int = 0
     min_timeout_sec: int = 300
-    # LSBN-F-34: the source of this spec's MODEL (`op` | `slot` | `default`) -
-    # the flat operation env, the slot env, or the default. Filled by for_operation;
-    # the slot factories leave "slot" (their model is the slot env). Goes into
-    # ChatMeta (the journal) and /health.operations; the address/key are not duplicated here.
-    model_source: str = "slot"
-
-    @classmethod
-    def for_embedding(cls, settings: Settings) -> SlotSpec:
-        """The vectorization slot: a fixed 720 s timeout, no think."""
-        return cls(
-            name="embedding",
-            provider=settings.embedding_provider,
-            base_url=settings.embedding_base_url,
-            model=settings.embedding_model,
-            api_key=settings.embedding_api_key,
-            read_timeout=EMBEDDING_READ_TIMEOUT_SEC,
-        )
-
-    @classmethod
-    def for_summary(cls, settings: Settings) -> SlotSpec:
-        """The summarization slot (and classification/descriptions - the same model)."""
-        return cls(
-            name="summary",
-            provider=settings.summary_provider,
-            base_url=settings.summary_base_url,
-            model=settings.summary_model,
-            api_key=settings.summary_api_key,
-            read_timeout=float(settings.summary_timeout_sec),
-            think=settings.summary_think,
-            model_type=settings.summary_model_type,
-            no_output_limits=settings.summary_no_output_limits,
-            context_tokens=settings.summary_context_tokens,
-            max_output_tokens=settings.slot_max_output_tokens,
-            prompt_reserve_tokens=settings.slot_prompt_reserve_tokens,
-            reasoning_min_output_tokens=settings.slot_reasoning_min_output_tokens,
-            num_predict=settings.summary_num_predict,
-            reasoning_num_predict=settings.slot_reasoning_num_predict,
-            min_timeout_sec=settings.slot_min_timeout_sec,
-        )
-
-    @classmethod
-    def for_judge(cls, settings: Settings) -> SlotSpec:
-        """The judge slot (dedup + the structure judge - the same model)."""
-        return cls(
-            name="judge",
-            provider=settings.judge_provider,
-            base_url=settings.judge_base_url,
-            model=settings.judge_model,
-            api_key=settings.judge_api_key,
-            read_timeout=float(settings.judge_timeout_sec),
-            think=settings.judge_think,
-            model_type=settings.judge_model_type,
-            no_output_limits=settings.judge_no_output_limits,
-            context_tokens=settings.judge_context_tokens,
-            max_output_tokens=settings.slot_max_output_tokens,
-            prompt_reserve_tokens=settings.slot_prompt_reserve_tokens,
-            reasoning_min_output_tokens=settings.slot_reasoning_min_output_tokens,
-            num_predict=settings.judge_num_predict,
-            reasoning_num_predict=settings.slot_reasoning_num_predict,
-            min_timeout_sec=settings.slot_min_timeout_sec,
-        )
+    # LSBN-F-34: the source of this spec's MODEL (`op` | `default`) - the flat
+    # operation env or the code default. Filled by `for_operation` (the source
+    # of every field); the specs that are not built from an operation env carry
+    # "default". Goes into ChatMeta (the journal) and /health.operations; the
+    # address/key are not duplicated here.
+    model_source: str = "default"
+    # Release 3.10.0 (LSBN-E-2): the budget knobs of the operation (P-01) and
+    # the effective window (P-04).
+    max_rounds: int = OPERATION_MAX_ROUNDS
+    # LSBN-F-41 (I-1): the default of the field is `capped` - the mode of an
+    # operation is the resolution of its env (`_budget_mode_and_reason`), not
+    # a flip of this default.
+    budget_mode: str = "capped"
+    budget_mode_reason: str | None = None
+    watchdog_sec: float = OPERATION_WATCHDOG_SEC
+    # The effective context window: the declared context of the operation, or
+    # DEFAULT_CONTEXT_TOKENS when the operator did not declare one. 0 - the
+    # window is not managed (embed, decision - their requests stay as they are).
+    window_tokens: int = 0
+    # The source of the effective window: `op` (the operator declared
+    # `<OP>_CONTEXT_TOKENS`) | `default` (the code default).
+    context_source: str = "default"
 
     @classmethod
     def for_operation(
@@ -337,44 +480,28 @@ class SlotSpec:
         """The effective spec of an OPERATION (LSBN-F-34) + the source of every field.
 
                 The resolution chain per field: the flat operation env
-                (`<OP>_<FIELD>`) -> the slot-group env -> the default (the slot-factory
-                values above). Returns `(SlotSpec, sources)` where `sources` fully covers
-                `OPERATION_FIELDS` with `op` | `slot` | `default`; the `op`-layer fields in
-                the values dict contain ONLY the overridden ones. An operation whose name
-                equals the slot group (`judge`) has no separate layer - its env IS the
-                slot env. The code defaults of operations (`OPERATION_FIELD_DEFAULTS`,
-                e.g. the 128 describe budget) apply when neither the operation nor the
-                slot sets anything. The reserve slot (decision, the F-12 mechanics) takes
-                no part here: an operation override acts on the primary path only.
+                (`<OP>_<FIELD>`) -> the code default of the operation. Returns
+                `(SlotSpec, sources)` where `sources` fully covers
+                `OPERATION_FIELDS` with `op` | `default`; the `op`-layer fields in
+                the values dict contain ONLY the overridden ones. The code defaults
+                of operations (`OPERATION_FIELD_DEFAULTS`, e.g. the 128 describe
+                budget) apply when the operation sets nothing. The reserve slot
+                (decision, the F-12 mechanics) takes no part here: an operation
+                override acts on the primary path only.
 
-                Release 3.9.0 (LSBN-S-5): in the `operation` mode the slot layer does
-                NOT take part - the base of the spec is the code default of the
-                operation (`_operation_base`) and the chain is "operation env ->
-                default". The `legacy` mode is unchanged.
+                LSBN-S-21 (3.10.0): the mode of the slot layer is gone — there is
+                ONE mode. The base of the spec is the code default of the
+                operation (`_operation_base`); the layer of the slot GROUPS does
+                not take part (the group factories are gone with it).
 
         """
-        if operation_mode(settings):
-            if operation not in OPERATION_REGISTRY:
-                raise ValueError(
-                    f"неизвестная операция: {operation} (реестр: "
-                    + ", ".join(sorted(OPERATION_REGISTRY))
-                    + ")"
-                )
-            base = cls._operation_base(operation, settings)
-        else:
-            slot = OPERATIONS.get(operation)
-            if slot is None:
-                raise ValueError(
-                    f"неизвестная операция: {operation} (реестр: "
-                    + ", ".join(sorted(OPERATIONS))
-                    + ")"
-                )
-            factory = {
-                "embedding": cls.for_embedding,
-                "summary": cls.for_summary,
-                "judge": cls.for_judge,
-            }[slot]
-            base = factory(settings)
+        if operation not in OPERATION_REGISTRY:
+            raise ValueError(
+                f"неизвестная операция: {operation} (реестр: "
+                + ", ".join(sorted(OPERATION_REGISTRY))
+                + ")"
+            )
+        base = cls._operation_base(operation, settings)
         values, sources = resolve_operation(operation, settings)
         updates: dict[str, object] = {}
         for field, value in values.items():
@@ -385,18 +512,42 @@ class SlotSpec:
             op_name, op_field = field
             if op_name == operation and op_field not in values and sources.get(op_field) == "default":  # noqa: E501
                 updates[SPEC_FIELDS[op_field]] = default
+        if operation == "structure_judge" and "think" not in values:
+            # LSBN-S-21 (3.10.0, S-19d9): the chain of the canon is
+            # restored - STRUCTURE_JUDGE_THINK -> JUDGE_THINK -> None.
+            updates["think"] = operation_think(operation, settings)
+        # Release 3.10.0 (LSBN-E-2, P-01/P-05): the budget mode of the
+        # operation and the reason of a degradation to `capped` (spec 6.6).
+        mode, reason = _budget_mode_and_reason(operation, settings, values, sources)
+        updates["budget_mode"] = mode
+        updates["budget_mode_reason"] = reason
+        if (
+            sources.get("budget_mode") == "op"
+            and str(values.get("budget_mode") or "") == "capped"
+        ):
+            # LSBN-F-41 (M-2): an explicit `<OP>_BUDGET_MODE=capped` is older
+            # than the legacy flag - the limit of the generation is sent.
+            updates["no_output_limits"] = False
+        # P-04: the effective window of the operation - the declared context or
+        # the code default (the warning at startup says so).
+        declared = int(values.get("context_tokens") or 0)
+        if operation in GENERATIVE_OPERATIONS:
+            updates["window_tokens"] = (
+                declared if declared > 0 else DEFAULT_CONTEXT_TOKENS
+            )
+            updates["context_source"] = "op" if declared > 0 else "default"
         spec = replace(base, **updates, model_source=sources["model"])
         return spec, sources
 
     @classmethod
     def _operation_base(cls, operation: str, settings: Settings) -> SlotSpec:
-        """The code-default base of an operation in the `operation` mode.
+        """The code-default base of an operation (the only mode, 3.10.0).
 
                 The slot group does not take part (the design, B1): the model,
                 the address and the key of the operation come from its own env
                 (`<OP>_*`). The global `SLOT_*` safeguards - the budget cap, the
                 prompt reserve, the reasoning threshold, the minimal timeout -
-                apply as they do in the `legacy` mode (the owner's decision Q4:
+                apply as they do in every mode (the owner's decision Q4:
                 the global knobs are not bound to an operation).
 
         """
@@ -407,6 +558,12 @@ class SlotSpec:
             model="",
             api_key="",
             read_timeout=OPERATION_READ_TIMEOUT_SEC,
+            # LSBN-S-21 (3.10.0, S-19d9): the knob of the legacy judge
+            # slot (`JUDGE_NO_OUTPUT_LIMITS`) acts on the operation
+            # `judge` - the slot layer is gone.
+            no_output_limits=(
+                settings.judge_no_output_limits if operation == "judge" else False
+            ),
             think=None,
             model_type="generation",
             context_tokens=0,
@@ -417,6 +574,16 @@ class SlotSpec:
             reasoning_num_predict=settings.slot_reasoning_num_predict,
             min_timeout_sec=settings.slot_min_timeout_sec,
             model_source="default",
+            # Release 3.10.0 (LSBN-E-2, P-01): the budget knobs of the
+            # operation - the mode is the code default of the chain (the eight
+            # generative operations - `unlimited`; the rest - `capped`).
+            max_rounds=OPERATION_MAX_ROUNDS,
+            # LSBN-F-41 (I-1): the base does not decide the mode - the default
+            # of the field is `capped`; the mode of the operation comes from
+            # the resolution of its env (`_budget_mode_and_reason`).
+            budget_mode="capped",
+            budget_mode_reason=None,
+            watchdog_sec=OPERATION_WATCHDOG_SEC,
         )
 
     @classmethod
@@ -438,6 +605,9 @@ class SlotSpec:
             read_timeout=float(settings.decision_timeout_sec),
             think=None,
             model_type=SLOT_KIND_DECISION,
+            # LSBN-F-41 (I-1): the decision is not generative - its budget is
+            # capped.
+            budget_mode="capped",
         )
 
 
@@ -485,6 +655,23 @@ class ChatMeta:
     answer_source: str = ""
     reasoning_source: str = ""
     escalated_from: int | None = None
+    # Release 3.10.0 (LSBN-E-2, P-03/P-05): the budget mode of the call, the
+    # reason of a degradation to `capped` (spec 6.6) and the limit that went
+    # to the provider (None - no limit was sent).
+    budget_mode: str = "capped"
+    budget_mode_reason: str | None = None
+    num_predict_sent: int | None = None
+    # Release 3.10.0 (LSBN-E-2, P-13, spec 6.8): the round of the repair cycle
+    # (1 - the first call), the total of the rounds (filled in the outcome), the
+    # kinds the claims were sent for, the reason of the stop
+    # (`no_progress`/`rounds_exhausted`/`runaway`/`timeout`/
+    # `budget_eaten_by_reasoning`) and the sign of the deadline
+    # (`soft_wall`/`length_unlimited`).
+    round: int = 1
+    rounds: int = 0
+    repair_reasons: tuple[str, ...] = ()
+    stop_reason: str | None = None
+    watchdog: str | None = None
 
 
 @dataclass(frozen=True)
@@ -556,6 +743,7 @@ class LLMClient:
         num_predict: int | None = None,
         think: bool | None = None,
         operation: str | None = None,
+        followups: Sequence[tuple[str, str]] = (),
     ) -> ChatResult:
         """One generation: system+user, non-stream; returns content + metadata.
 
@@ -576,24 +764,29 @@ class LLMClient:
                 untouched); when a retry is impossible (the window exhausted, the context
                 unknown) - the refusal goes up. Any failure - LLMError/LLMAuthError.
 
+                Release 3.10.0 (LSBN-E-2, P-12): `followups` - the pairs
+                (answer, claim) of the previous rounds. They are added after the
+                original user message as assistant/user messages (an empty answer
+                gets the stub of `prompts.EMPTY_ANSWER_STUB`: an empty assistant
+                message can break a provider template); `prompt_tokens` counts
+                EVERY message, the round number is `len(followups) + 1`; without
+                `followups` the request is byte-for-byte the old one.
+
         """
         think_flag = self.spec.think if think is None else think
         # The default operation is the slot name: the client is also called without an
         # explicit operation (units, simple calls), and the budget degradation needs a key.
         operation = operation or self.spec.name
-        prompt_tokens = count_tokens(system_prompt) + count_tokens(user_text)
+        prompt_tokens = _messages_tokens(system_prompt, user_text, followups)
+        round_number = len(followups) + 1
         # The caller's explicit budget wins; when unset, the operation ceiling of the
         # spec applies (LSBN-F-34: the flat operation env -> the slot env -> 0/auto).
         if num_predict is None:
             num_predict = self.spec.num_predict or None
-        budgets = resolve_budgets(
-            operation=operation,
-            prompt_tokens=prompt_tokens,
-            explicit_answer=num_predict,
-            explicit_reasoning=self.spec.reasoning_num_predict or None,
-            context_tokens=self.spec.context_tokens,
-            reserve_tokens=self.spec.prompt_reserve_tokens,
-            defensive_cap=self.spec.max_output_tokens,
+        budgets = self._budgets(
+            operation,
+            prompt_tokens,
+            num_predict,
             think_enabled=think_flag is not False,
         )
         try:
@@ -606,8 +799,16 @@ class LLMClient:
                 think_flag=think_flag,
                 prompt_tokens=prompt_tokens,
                 escalated_from=None,
+                followups=followups,
+                round_number=round_number,
             )
         except LLMReasoningBudgetError:
+            if budgets.budget_mode != "capped":
+                # Release 3.10.0 (LSBN-E-2, P-03): the auto-retry with the
+                # doubled budget belongs to the capped mode only - in unlimited
+                # there is no limit to double (the runaway is classified by the
+                # watchdog surface, P-13).
+                raise
             escalation = self._escalation_budget(budgets, prompt_tokens)
             if escalation is None:
                 raise
@@ -623,7 +824,83 @@ class LLMClient:
                 think_flag=think_flag,
                 prompt_tokens=prompt_tokens,
                 escalated_from=budgets.sent_budget,
+                followups=followups,
+                round_number=round_number,
             )
+        except LLMError as exc:
+            if budgets.budget_mode != "unlimited" or exc.status != 400:
+                raise
+            # Release 3.10.0 (LSBN-E-2, P-05): the provider rejected the request
+            # without a limit - one immediate retry of the same call in capped;
+            # the operation stays capped for the lifetime of the process (the
+            # breaker of the operation is not touched).
+            _CAPPED_OPERATIONS.add(operation)
+            # LSBN-F-41 (M-1): the retry in capped must carry the limit; if the
+            # limit is not sent at all (the legacy flag of the judge), the
+            # label stays the legacy one - `provider_rejected_unlimited` would
+            # be a lie.
+            retry_reason = "provider_rejected_unlimited"
+            if self.spec.no_output_limits:
+                retry_reason = self.spec.budget_mode_reason or "legacy_flag"
+            capped = self._budgets(
+                operation,
+                prompt_tokens,
+                num_predict,
+                think_enabled=think_flag is not False,
+                mode="capped",
+                reason=retry_reason,
+            )
+            return self._chat_once(
+                system_prompt,
+                user_text,
+                operation=operation,
+                budgets=capped,
+                sent_budget=capped.sent_budget,
+                think_flag=think_flag,
+                prompt_tokens=prompt_tokens,
+                escalated_from=None,
+                followups=followups,
+                round_number=round_number,
+            )
+
+    def _budgets(
+        self,
+        operation: str,
+        prompt_tokens: int,
+        num_predict: int | None,
+        *,
+        think_enabled: bool,
+        mode: str | None = None,
+        reason: str | None = None,
+    ) -> Budgets:
+        """The budgets of the call in the effective mode of the operation.
+
+                The mode of the operation (`self.spec.budget_mode`) with the
+                process-level degradation (P-05): an operation whose provider
+                rejected a request without a limit stays capped for the
+                lifetime of the process.
+
+        """
+        effective_mode = mode or self.spec.budget_mode
+        effective_reason = (
+            reason if reason is not None else self.spec.budget_mode_reason
+        )
+        if mode is None and operation in _CAPPED_OPERATIONS:
+            effective_mode = "capped"
+            effective_reason = reason or "provider_rejected_unlimited"
+        return resolve_budgets(
+            operation=operation,
+            prompt_tokens=prompt_tokens,
+            explicit_answer=num_predict,
+            explicit_reasoning=self.spec.reasoning_num_predict or None,
+            context_tokens=self.spec.context_tokens,
+            reserve_tokens=self.spec.prompt_reserve_tokens,
+            defensive_cap=self.spec.max_output_tokens,
+            think_enabled=think_enabled,
+            budget_mode=effective_mode,
+            budget_mode_reason=effective_reason,
+            window_tokens=self.spec.window_tokens or None,
+        )
 
     def _escalation_budget(self, budgets: Budgets, prompt_tokens: int) -> int | None:
         """The bigger sent_budget for the retry after "eaten by reasoning".
@@ -652,6 +929,8 @@ class LLMClient:
         think_flag: bool | None,
         prompt_tokens: int,
         escalated_from: int | None,
+        followups: Sequence[tuple[str, str]] = (),
+        round_number: int = 1,
     ) -> ChatResult:
         """One HTTP call with the given sent_budget + the response parse.
 
@@ -660,27 +939,73 @@ class LLMClient:
                 reasoning" - with a bigger one. The metadata always describes the ACTUAL
                 call (`sent_budget`, and `escalated_from` on a retry).
 
+                Release 3.10.0 (LSBN-E-2, P-12/P-13): the deadline of the call is
+                the read timeout of THIS request (soft watchdog or the hard
+                `<OP>_TIMEOUT_SEC`, spec 6.7); the completion is classified into
+                `ChatMeta.stop_reason`/`watchdog`: `length` without a sent limit -
+                `runaway`/`length_unlimited` (the answer is not checked), the eaten
+                output budget - `budget_eaten_by_reasoning`, the expired deadline -
+                `runaway`/`soft_wall` or `timeout`. The metadata of a deadline
+                failure leaves ON the exception.
+
         """
         budget = sent_budget
+        messages = _chat_messages(system_prompt, user_text, followups)
         if self.spec.provider == PROVIDER_OPENAI:
             path = "/v1/chat/completions"
             payload = {
                 "model": self.spec.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_text},
-                ],
+                "messages": messages,
                 "temperature": TEMPERATURE,
             }
-            if not self.spec.no_output_limits:
+            if not self.spec.no_output_limits and budgets.budget_mode != "unlimited":
                 payload["max_tokens"] = budget
         else:
             path = "/api/chat"
             payload = self._ollama_chat_payload(
-                system_prompt, user_text, budget, think_flag
+                system_prompt,
+                user_text,
+                budget,
+                think_flag,
+                unlimited=budgets.budget_mode == "unlimited",
+                followups=followups,
             )
+        deadline_sec, deadline_kind = watchdog_deadline(
+            operation, self.spec.read_timeout, self.spec.watchdog_sec
+        )
+        # The limit that actually goes to the provider (None - no limit was sent).
+        num_predict_sent = (
+            None
+            if budgets.budget_mode == "unlimited" or self.spec.no_output_limits
+            else budget
+        )
+        base_meta = self._base_meta(
+            operation=operation,
+            budgets=budgets,
+            sent_budget=sent_budget,
+            escalated_from=escalated_from,
+            round_number=round_number,
+            num_predict_sent=num_predict_sent,
+        )
         started = time.monotonic()
-        data = self._request_json("POST", path, payload)
+        try:
+            data = self._request_json(
+                "POST", path, payload, read_timeout=deadline_sec
+            )
+        except LLMError as exc:
+            if exc.timeout:
+                # Spec 6.7: the reason depends on WHICH deadline was installed.
+                if deadline_kind == "soft":
+                    stop_reason, watchdog = "runaway", WATCHDOG_SOFT_WALL
+                else:
+                    stop_reason, watchdog = "timeout", None
+                exc.meta = replace(
+                    base_meta,
+                    duration_ms=int((time.monotonic() - started) * 1000),
+                    stop_reason=stop_reason,
+                    watchdog=watchdog,
+                )
+            raise
         duration_ms = int((time.monotonic() - started) * 1000)
         # No49/No50 (§13.8): the finish reason and the counters are read BEFORE
         # parsing the content - with an empty cut answer the call metadata already
@@ -693,14 +1018,8 @@ class LLMClient:
             had_thinking,
             thinking_chars,
         ) = self._read_usage(data, self.spec.provider)
-        meta = ChatMeta(
-            slot=self.spec.name,
-            provider=self.spec.provider,
-            model=self.spec.model,
-            operation=operation,
-            model_type=self.spec.model_type,
-            budget=budget,
-            budget_source=budgets.answer_source,
+        meta = replace(
+            base_meta,
             prompt_tokens=prompt_count,
             completion_tokens=completion_count,
             reasoning_tokens=reasoning_count,
@@ -709,6 +1028,84 @@ class LLMClient:
             finish_reason=finish_reason,
             truncated=truncated,
             duration_ms=duration_ms,
+        )
+        if truncated and num_predict_sent is None:
+            # Spec 6.7: `length` without a sent limit - a runaway. The answer is
+            # NOT checked and not saved (OQ-11); the sign is `length_unlimited`.
+            # Design D-3 / invariant I-13: an EMPTY content stays a client
+            # refusal - the not-yet-migrated callers keep the base contract (an
+            # exception, not an empty result that `cap_summary` would save as a
+            # summary). The cycle recognises the stop by `meta.stop_reason` and
+            # never repairs it (spec 6.7: one round, quarantine).
+            runaway_meta = replace(
+                meta,
+                stop_reason="runaway",
+                watchdog=WATCHDOG_LENGTH_UNLIMITED,
+            )
+            content = _raw_content(data, self.spec.provider).strip()
+            if content:
+                return ChatResult(content=content, meta=runaway_meta)
+            raise LLMError(
+                f"пустой content при причине завершения 'length' "
+                f"(обрезано по лимиту вывода; провайдер {self.spec.provider}, "
+                f"слот {self.spec.name}, {path})",
+                truncated=True,
+                meta=runaway_meta,
+            )
+        try:
+            content = self._parse_chat_content(
+                data,
+                path,
+                truncated=truncated,
+                had_thinking=had_thinking,
+                unlimited=budgets.budget_mode == "unlimited",
+            )
+        except LLMReasoningBudgetError as exc:
+            exc.meta = replace(meta, stop_reason="budget_eaten_by_reasoning")
+            raise
+        except LLMError as exc:
+            if exc.truncated:
+                exc.meta = replace(meta, stop_reason="budget_eaten_by_reasoning")
+            else:
+                exc.meta = meta
+            raise
+        if finish_reason == "stop" and meta.stop_reason is None:
+            # The median window of the soft watchdog (spec 6.7): successful only.
+            _record_watchdog_sample(operation, duration_ms / 1000.0)
+        return ChatResult(content=content, meta=meta)
+
+    def _base_meta(
+        self,
+        *,
+        operation: str,
+        budgets: Budgets,
+        sent_budget: int,
+        escalated_from: int | None,
+        round_number: int,
+        num_predict_sent: int | None,
+    ) -> ChatMeta:
+        """The metadata of the call BEFORE the response: the request facts only.
+
+        The counters, the finish reason and the duration are filled by
+        `replace` after the response; a deadline failure leaves with the same
+        base plus its `stop_reason` (P-13).
+        """
+        return ChatMeta(
+            slot=self.spec.name,
+            provider=self.spec.provider,
+            model=self.spec.model,
+            operation=operation,
+            model_type=self.spec.model_type,
+            budget=sent_budget,
+            budget_source=budgets.answer_source,
+            prompt_tokens=None,
+            completion_tokens=None,
+            reasoning_tokens=None,
+            had_thinking=False,
+            thinking_chars=0,
+            finish_reason=None,
+            truncated=False,
+            duration_ms=0,
             base_url=self.spec.base_url,
             config_source=self.spec.model_source,
             answer_budget=budgets.answer_budget,
@@ -717,15 +1114,14 @@ class LLMClient:
             answer_source=budgets.answer_source,
             reasoning_source=budgets.reasoning_source,
             escalated_from=escalated_from,
+            # Release 3.10.0 (LSBN-E-2): the mode of the budget, the reason of a
+            # degradation and the limit that actually went to the provider
+            # (None - no limit was sent).
+            budget_mode=budgets.budget_mode,
+            budget_mode_reason=budgets.budget_mode_reason,
+            num_predict_sent=num_predict_sent,
+            round=round_number,
         )
-        try:
-            content = self._parse_chat_content(
-                data, path, truncated=truncated, had_thinking=had_thinking
-            )
-        except LLMError as exc:
-            exc.meta = meta  # a failure after the model answered - the call metadata
-            raise
-        return ChatResult(content=content, meta=meta)
 
     def chat(
         self,
@@ -767,11 +1163,15 @@ class LLMClient:
         warnings: list[tuple[str, str]] = []
         prefix = f"slot {spec.name}"
         upper = spec.name.upper()
+        # LSBN-F-41 (M-3): the effective budget comes from the effective
+        # window - the declared context or the code default (the declared one
+        # is unknown, the window is not).
+        effective_context = spec.context_tokens or spec.window_tokens
         budget, _source = resolve_output_budget(
             operation=spec.name,
             prompt_tokens=0,
             explicit=spec.num_predict or None,
-            context_tokens=spec.context_tokens,
+            context_tokens=effective_context,
             reserve_tokens=spec.prompt_reserve_tokens,
             defensive_cap=spec.max_output_tokens,
         )
@@ -807,7 +1207,10 @@ class LLMClient:
                     f"or reject; lower the budget or fix {upper}_CONTEXT_TOKENS.",
                 )
             )
-        if spec.context_tokens == 0:
+        if spec.context_tokens == 0 and spec.window_tokens <= 0:
+            # LSBN-F-41 (M-3): the window is managed - the warning about the
+            # default window (`context_default`) is the only one; two warnings
+            # about the same unknown contradicted each other.
             warnings.append(
                 (
                     "context_unknown",
@@ -815,6 +1218,17 @@ class LLMClient:
                     "back to the previous per-operation caps; set "
                     f"{upper}_CONTEXT_TOKENS to get the \"as much as fits\" "
                     "policy.",
+                )
+            )
+        if spec.context_source == "default" and spec.window_tokens > 0:
+            # Release 3.10.0 (LSBN-E-2, P-04): the operator did not declare the
+            # window of the model - the code default is used (the D-14 guard).
+            warnings.append(
+                (
+                    "context_default",
+                    f"{prefix}: the model context is not declared — the effective "
+                    f"window is the code default ({spec.window_tokens}); set "
+                    f"{upper}_CONTEXT_TOKENS to declare the real one.",
                 )
             )
         if (
@@ -1110,6 +1524,9 @@ class LLMClient:
         user_text: str,
         num_predict: int,
         think_flag: bool | None,
+        *,
+        unlimited: bool = False,
+        followups: Sequence[tuple[str, str]] = (),
     ) -> dict[str, Any]:
         """The /api/chat body: model, messages system+user, stream:false,
                     num_predict, temperature; think per the flag (False - an explicit ban).
@@ -1117,7 +1534,13 @@ class LLMClient:
                     keep_alive is NOT sent: the server manages the model
                     (OLLAMA_KEEP_ALIVE); in v2.0 the client sent "15m" - removed.
 
+                    Release 3.10.0 (LSBN-E-2, P-12): `followups` - the pairs
+                    (answer, claim) of the previous rounds; they are added to the
+                    message list by the ONE builder `_chat_messages` shared with
+                    the openai payload.
+
         """
+        messages = _chat_messages(system_prompt, user_text, followups)
         # The generation parameters belong INSIDE `options` (LSBN-D-14, live
         # 2026-11-11): ollama ignores unknown top-level fields, so a top-level
         # `num_predict` was silently dropped - the model generated with its own
@@ -1125,40 +1548,44 @@ class LLMClient:
         # never applied. Proven on the stand: top-level num_predict=4 returned 45
         # tokens, options.num_predict=4 returned 4 (done_reason=length).
         if self.spec.no_output_limits:
-            # No answer cap at all (12.11.2026, О.: «лимиты — только в промптах»):
+            # No answer cap at all (12.11.2026, the author: "limits — only in prompts"):
             # `num_predict` is not sent, the model stops when it is done. The WINDOW
             # stays: without num_ctx the server allocates its own default (262 144
             # on the AI server), the model no longer fits the GPU and generation
             # degrades several times over.
             body: dict[str, Any] = {
                 "model": self.spec.model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_text},
-                ],
+                "messages": messages,
                 "stream": False,
             }
-            if self.spec.context_tokens and self.spec.context_tokens > 0:
-                body["options"] = {"num_ctx": int(self.spec.context_tokens)}
+            # LSBN-F-41 (M-6): the WINDOW stays in this branch too - the
+            # declared one or the code default (the D-14 invariant is older
+            # than the legacy branch).
+            window = (
+                self.spec.window_tokens
+                or self.spec.context_tokens
+                or DEFAULT_CONTEXT_TOKENS
+            )
+            body["options"] = {"num_ctx": int(window)}
             if think_flag is False:
                 body["think"] = False
             return body
-        options: dict[str, Any] = {
-            "num_predict": int(num_predict),
-            "temperature": TEMPERATURE,
-        }
-        # The declared context is also the request's num_ctx: without it the server
+        options: dict[str, Any] = {}
+        if not unlimited:
+            # The capped mode: the limit of the generation is sent, as before.
+            options["num_predict"] = int(num_predict)
+        options["temperature"] = TEMPERATURE
+        # The effective context is also the request's num_ctx: without it the server
         # allocates its own default (262 144 on the AI server), the model no longer
-        # fits the GPU and generation degrades several times (the slow "thinking"
-        # of 2026-11-11).
-        if self.spec.context_tokens and self.spec.context_tokens > 0:
-            options["num_ctx"] = int(self.spec.context_tokens)
+        # fits the GPU and generation degrades several times over (the slow "thinking"
+        # of 2026-11-11). Release 3.10.0 (LSBN-E-2, P-04): the window of a generative
+        # operation is always sent - the declared one or the code default.
+        window = self.spec.window_tokens or self.spec.context_tokens
+        if window and window > 0:
+            options["num_ctx"] = int(window)
         payload: dict[str, Any] = {
             "model": self.spec.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_text},
-            ],
+            "messages": messages,
             "stream": False,
             "options": options,
         }
@@ -1168,22 +1595,42 @@ class LLMClient:
             payload["think"] = False
         return payload
 
-    def _request_json(self, method: str, path: str, payload: dict[str, Any]) -> Any:
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        read_timeout: float | None = None,
+    ) -> Any:
         """One HTTP call (ollama - through the queue slot) + a JSON parse.
 
                 No retries: transience is marked by `LLMError.transient`; the repeat
                 decision belongs to the caller (the embedder retries, chat does not).
+                Release 3.10.0 (LSBN-E-2, P-13): `read_timeout` - the read timeout of
+                THIS request (the soft or the hard deadline, spec 6.7); None - the
+                static timeout of the client.
 
         """
+        # The per-request read timeout (P-13b): the soft watchdog acts by making
+        # the transport itself give up at `watchdog_sec`.
+        request_kwargs: dict[str, Any] = {"headers": self._headers()}
+        if read_timeout is not None:
+            connect = (
+                CONNECT_TIMEOUT_SEC_OLLAMA
+                if self.spec.provider == PROVIDER_OLLAMA
+                else CONNECT_TIMEOUT_SEC_OPENAI
+            )
+            request_kwargs["timeout"] = httpx.Timeout(float(read_timeout), connect=connect)
         try:
             if self.spec.provider == PROVIDER_OLLAMA:
                 with ollama_slot(self.spec.base_url):
                     response = self._client.request(
-                        method, path, json=payload, headers=self._headers()
+                        method, path, json=payload, **request_kwargs
                     )
             else:
                 response = self._client.request(
-                    method, path, json=payload, headers=self._headers()
+                    method, path, json=payload, **request_kwargs
                 )
         except _RETRIABLE as exc:
             # No39 §6.3: timeout and transport are no longer indistinguishable - the timeout
@@ -1319,7 +1766,13 @@ class LLMClient:
         return prompt, completion, reasoning, had_thinking, len(thinking or "")
 
     def _parse_chat_content(
-        self, data: Any, path: str, *, truncated: bool, had_thinking: bool = False
+        self,
+        data: Any,
+        path: str,
+        *,
+        truncated: bool,
+        had_thinking: bool = False,
+        unlimited: bool = False,
     ) -> str:
         """Extract the chat response content; malformation/emptiness - a refusal (SS5.5).
 
@@ -1351,6 +1804,17 @@ class LLMClient:
                 message = data.get("message")
                 content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
+            if had_thinking and not truncated:
+                # Release 3.10.0 (LSBN-E-2, P-13, spec 6.7): a `stop` with an empty
+                # content and reasoning is NOT "the budget eaten" - it is the
+                # `empty_with_thinking` violation repaired in the thread (the
+                # old capped auto-retry was a false positive here).
+                raise LLMError(
+                    f"пустой content в ответе модели при рассуждении "
+                    f"(провайдер {self.spec.provider}, слот {self.spec.name}, "
+                    f"{path})",
+                    empty=True,
+                )
             if had_thinking:
                 # No answer while thinking happened: the reasoning ate the output budget
                 # (lsbdef-0008 in its explicit form). The distinct type lets the caller
@@ -1424,3 +1888,74 @@ class LLMClient:
             if isinstance(item, dict) and isinstance(item.get("id"), str):
                 names.add(item["id"])
         return names
+
+
+# --- the thread of the repair cycle (release 3.10.0, LSBN-E-2, P-12) ---------
+
+
+def _chat_messages(
+    system_prompt: str,
+    user_text: str,
+    followups: Sequence[tuple[str, str]] = (),
+) -> list[dict[str, str]]:
+    """The message list of the call - ONE builder for both providers.
+
+    The pairs `(answer, claim)` of the previous rounds are appended after the
+    original user message as assistant/user messages; an empty answer gets the
+    stub of `prompts.EMPTY_ANSWER_STUB` (a truly empty assistant message can
+    break a provider's chat template).
+    """
+    # The lazy import (as `validators` does with `summary`): `prompts` imports
+    # `decision`, which imports this module - a module-level import is a cycle.
+    from app.services.prompts import EMPTY_ANSWER_STUB
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_text},
+    ]
+    for answer, claim in followups:
+        messages.append(
+            {"role": "assistant", "content": answer.strip() or EMPTY_ANSWER_STUB}
+        )
+        messages.append({"role": "user", "content": claim})
+    return messages
+
+
+def _messages_tokens(
+    system_prompt: str,
+    user_text: str,
+    followups: Sequence[tuple[str, str]] = (),
+) -> int:
+    """`prompt_tokens` over ALL messages of the round (P-12).
+
+    The answer and the claim of every follow-up pair count too - the second
+    round is longer than the first exactly by them.
+    """
+    return sum(
+        count_tokens(message["content"])
+        for message in _chat_messages(system_prompt, user_text, followups)
+    )
+
+
+def _raw_content(data: Any, provider: str) -> str:
+    """The content of the response WITHOUT the empty/truncated refusal.
+
+    Used by the `length`-without-a-limit runaway (spec 6.7): the answer is not
+    checked and not saved, but the journal needs its text.
+    """
+    content: Any = None
+    if isinstance(data, dict):
+        if provider == PROVIDER_OPENAI:
+            choices = data.get("choices")
+            message = (
+                choices[0].get("message")
+                if isinstance(choices, list)
+                and choices
+                and isinstance(choices[0], dict)
+                else None
+            )
+            content = message.get("content") if isinstance(message, dict) else None
+        else:
+            message = data.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else ""

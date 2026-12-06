@@ -1,17 +1,20 @@
-"""Интеграционные тесты Фаз 3–8 — живые Ollama (@pytest.mark.integration).
+"""The integration tests of Phases 3-8 — live Ollama (@pytest.mark.integration).
 
-Маркер `integration` (pyproject). Сервер векторизации берётся из env
-`LIVE_EMBEDDING_URL` (дефолт — рабочий адрес REQUIREMENTS §4); модель и
-размерность эмбеддера — `EMBEDDING_MODEL`/`EMBEDDING_DIM` (Settings),
-размерность проверок — `LIVE_EMBEDDING_DIM`; суммаризатор — из
-`LIVE_SUMMARY_URL`/`LIVE_SUMMARY_MODEL` (дефолт localhost, lfm2.5:latest).
-Запускать удобнее раннером `scripts/run_live_tests.sh` — он выставляет env
-под модели контура. При недоступности — SKIP, а не падение (ARCH §7). Проверяется: форматы живых векторов, качество на русских
-перефразах, дедуп-порог, догон pending фоновым воркером; суммаризация:
-реальная длина summary, язык, латентность, timeout, погонка фонового воркера
-(режим «Б»). Фаза 8: save мгновенный — вектора/дедуп догоняет фоновый
-воркер, поэтому перед проверками поиска и кандидатов гоняется
-notes-очередь (`process_pending`).
+The `integration` marker (pyproject). The vectorization server comes from
+the `LIVE_EMBED_URL` env (the default — the working address of REQUIREMENTS
+§4); the embedder model and dimension — `EMBEDDING_MODEL`/`EMBEDDING_DIM`
+(Settings), the dimension of the checks — `LIVE_EMBED_DIM`; the summarizer
+— from `LIVE_SUMMARIZE_URL`/`LIVE_SUMMARIZE_MODEL` (the default localhost,
+lfm2.5:latest). It is more convenient to run via the
+`scripts/run_live_tests.sh` runner — it sets the env for the contour
+models. When unreachable — SKIP, not a fall (ARCH §7). Checked: the formats
+of the live vectors, the quality on the Russian paraphrases, the dedup
+threshold, the pending catch-up by the background worker; the
+summarization: the real summary length, the language, the latency, the
+timeout, the background worker run (mode "B"). Phase 8: the save is
+instant — the vectors/the dedup are caught up by the background worker, so
+before the search and candidate checks the notes queue is run
+(`process_pending`).
 """
 
 from __future__ import annotations
@@ -43,16 +46,18 @@ from app.services.summary import SummaryError, SummaryService
 from app.services.worker import BackgroundWorker
 from app.storage import chunks, vectors
 from app.storage.db import init_db, session, transaction
+from scripts.operation_env import effective_embed
 
-# Дефолт из REQUIREMENTS §4 (операторский адрес); перебить env при другом.
-# Раннер живого яруса (scripts/run_live_tests.sh) выставляет env под модели
-# контура: qwen3-embedding:4b на .109 → dim 2560 (LIVE_EMBEDDING_DIM).
+# The default from REQUIREMENTS §4 (the operator address); override by env
+# for another one. The live tier runner (scripts/run_live_tests.sh) sets
+# the env for the contour models: qwen3-embedding:4b on .109 → dim 2560
+# (LIVE_EMBED_DIM).
 LIVE_URL_DEFAULT = "http://localhost:11434"
-DIM = int(os.environ.get("LIVE_EMBEDDING_DIM", "4096"))  # 8b: 4096, 4b: 2560
+DIM = int(os.environ.get("LIVE_EMBED_DIM", "4096"))  # 8b: 4096, 4b: 2560
 
-# Живой суммаризатор — Фаза 4 (REQUIREMENTS §4/§5.5).
-LIVE_SUMMARY_URL_DEFAULT = "http://localhost:11434"
-LIVE_SUMMARY_MODEL_DEFAULT = "lfm2.5:latest"
+# The live summarizer — Phase 4 (REQUIREMENTS §4/§5.5).
+LIVE_SUMMARIZE_URL_DEFAULT = "http://localhost:11434"
+LIVE_SUMMARIZE_MODEL_DEFAULT = "lfm2.5:latest"
 
 pytestmark = pytest.mark.integration
 
@@ -68,16 +73,48 @@ def _reachable(url: str, timeout: float = 2.0) -> bool:
         return False
 
 
+# The fields of the legacy slot GROUPS and their names in the `operation` mode:
+# the env of the group does not act there — the env of the OPERATION does
+# (`embed` / `summarize`, LSBN-S-19). The judge keeps its name in every mode
+# (`JUDGE_*` is the env of the `judge` operation).
+_OPERATION_FIELD_NAMES = {
+    "embedding_base_url": "embed_base_url",
+    "embedding_model": "embed_model",
+    "summary_base_url": "summarize_base_url",
+    "summary_model": "summarize_model",
+    "summary_model_type": "summarize_model_type",
+    "summary_think": "summarize_think",
+    "summary_num_predict": "summarize_num_predict",
+    "summary_timeout_sec": "summarize_timeout_sec",
+    "summary_context_tokens": "summarize_context_tokens",
+}
+
+
+def _acting_fields(**legacy_values) -> dict:
+    """The same fields under the names that ACT in the mode of the run."""
+    # The mode of the slot layer is ONE (release 3.10.0) — the live tier runs.
+
+
+def _live_settings(**legacy_values) -> Settings:
+    """The settings of the live tier — the names that ACT in the mode of the run.
+
+    The keys are the legacy names of the fields (the way the live tier has
+    always spelled them); in the `operation` mode they are translated into the
+    names of the operations.
+    """
+    return Settings(**_acting_fields(**legacy_values))
+
+
 @pytest.fixture(scope="session")
 def live(tmp_path_factory) -> SimpleNamespace:
-    """Живой набор сервисов на доступной Ollama; иначе — SKIP."""
-    url = os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT)
+    """A live service set on a reachable Ollama; otherwise — SKIP."""
+    url = os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT)
     if not _reachable(url):
         pytest.skip(f"живая Ollama недоступна: {url}")
     db_path = tmp_path_factory.mktemp("live") / "notes.db"
-    settings = Settings(
-        embedding_base_url=url,
-        summary_base_url=url,  # в Фазе 3 суммаризация не вызывается
+    settings = _live_settings(
+        embed_base_url=url,
+        summary_base_url=url,  # in Phase 3 the summarization is not called
         summary_model="unused-in-phase-3",
         mcp_auth_token="live-integration-token",
         db_path=str(db_path),
@@ -94,17 +131,17 @@ def live(tmp_path_factory) -> SimpleNamespace:
 
 
 def test_embedding_shape_and_determinism(live) -> None:
-    """/api/embed живой: вектор размерности LIVE_EMBEDDING_DIM; один текст — тот же вектор."""
+    """A live /api/embed: a vector of the LIVE_EMBED_DIM dimension; one text — the same vector."""
     text = "интеграционная проверка формата живых векторов"
     vector = live.embedding.embed(text)
     assert len(vector) == DIM
     similarity = sum(a * b for a, b in zip(vector, live.embedding.embed(text)))
-    assert similarity > 0.999  # модель детерминирована на одинаковых входах
+    assert similarity > 0.999  # the model is deterministic on identical inputs
 
 
 def test_hybrid_search_finds_russian_paraphrase(live) -> None:
-    """Ключевое свойство гибрида: перефраз найден вектором, чужое — не в топе."""
-    unique = f"live-{os.getpid()}-"  # устойчивость к повторным прогонам
+    """The key property of the hybrid: a paraphrase is found by the vector, a foreign one is not in the top."""
+    unique = f"live-{os.getpid()}-"  # resilience to repeated runs
     saved = []
     for text in (
         f"{unique}ставка НДС выросла до двадцати процентов с двадцать четвёртого года",
@@ -112,31 +149,33 @@ def test_hybrid_search_finds_russian_paraphrase(live) -> None:
         f"{unique}продакшен база PostgreSQL переехала на кластер pg15-prod",
     ):
         saved.append(live.notes.save(text)["id"])
-    # Фаза 8: save мгновенный — вектора создаёт фоновый воркер; перед
-    # поиском догоняем notes-очередь, иначе векторной половины гибрида нет.
+    # Phase 8: the save is instant — the vectors are made by the background
+    # worker; before the search we drain the notes queue, otherwise there is
+    # no vector half of the hybrid.
     BackgroundWorker(live.settings, live.embedding).process_pending()
     result = live.search.search(
         "команда собирается в июне на выездное мероприятие в Грузии"
     )
     assert result["results"], result
     first = result["results"][0]
-    assert first["id"] == saved[1]  # смысловая пара — заметка про ретрит
-    # векторный hit валиден: не-null и не отрезан порогом (FR-1)
+    assert first["id"] == saved[1]  # the semantic pair — the note about the retreat
+    # the vector hit is valid: not null and not cut by the threshold (FR-1)
     assert first["cosine"] is not None
     assert first["cosine"] >= live.settings.score_threshold
 
 
 def test_dedup_catches_paraphrase(live) -> None:
-    """Почти дословный перефраз ловится порогом 0.92 (REQUIREMENTS FR-4).
+    """A near-verbatim paraphrase is caught by the 0.92 threshold (REQUIREMENTS FR-4).
 
-    Фаза 8: косинус-дедуп фоновый (save ловит только дословные повторы),
-    поэтому проверяем живую близость на входе дедупа: замена «в» на «—»
-    (пунктуация) должна дать косинус-кандидата с cosine ≥ порога 0.92 —
-    такого кандидата судья (или фоллбек Этапа 2.2) сводит в фоне.
+    Phase 8: the cosine dedup is background (the save catches only verbatim
+    repeats), so we check the live closeness at the dedup input: replacing a
+    preposition with a dash (punctuation) must give a cosine candidate with
+    cosine >= the 0.92 threshold — the judge (or the Stage 2.2 fallback)
+    merges such a candidate in the background.
     """
     first = live.notes.save("Интеграция-дедуп: ретроспектива продукта в пятницу 14:00 в переговорной Браво")
     second = live.notes.save("Интеграция-дедуп: ретроспектива продукта — в пятницу 14:00 в переговорной Браво")
-    # Фаза 8: довекторизация обеих заметок notes-очередью воркера.
+    # Phase 8: the vectorization of both notes by the worker notes queue.
     BackgroundWorker(live.settings, live.embedding).process_pending()
     with session(live.settings) as conn:
         vector = vectors.get_vector(conn, second["id"])
@@ -145,8 +184,8 @@ def test_dedup_catches_paraphrase(live) -> None:
         vector, exclude_id=second["id"]
     )
     pair = {candidate_id: cosine_value for candidate_id, cosine_value in candidates}
-    assert pair[first["id"]] >= live.settings.dedup_similarity  # вход сведения
-    # NFR-3: без суммаризатора слияния нет — обе заметки целы (trash пуст).
+    assert pair[first["id"]] >= live.settings.dedup_similarity  # the merge input
+    # NFR-3: without a summarizer there are no merges — both notes are intact (the trash is empty).
     with session(live.settings) as conn:
         for note_id in (first["id"], second["id"]):
             assert conn.execute(
@@ -155,9 +194,10 @@ def test_dedup_catches_paraphrase(live) -> None:
 
 
 def test_worker_catches_pending_queue(live, tmp_path_factory) -> None:
-    """Воркер на живой машине дотягивает pending до ok (партия + вектор)."""
-    # Свежая БД: Фаза 8 делает save мгновенным, в общей сессионной БД
-    # копятся чужие pending — точность «== 1» держим на чистой базе.
+    """The worker on a live machine pulls the pending up to ok (a batch + a vector)."""
+    # A fresh DB: Phase 8 makes the save instant, a shared session DB would
+    # accumulate foreign pending — the "== 1" exactness is kept on a clean
+    # base.
     db = tmp_path_factory.mktemp("live-worker") / "notes.db"
     settings = live.settings.model_copy(update={"db_path": str(db)})
     init_db(settings)
@@ -179,10 +219,10 @@ def test_worker_catches_pending_queue(live, tmp_path_factory) -> None:
 
 
 def test_offline_save_then_worker_repairs(live) -> None:
-    """Запись мгновенная (Фаза 8): заметка сразу с vector_status=pending;
-    живой воркер доводит до ok."""
+    """The save is instant (Phase 8): the note right away with
+    vector_status=pending; the live worker brings it to ok."""
     offline_settings = live.settings.model_copy(
-        update={"embedding_base_url": "http://127.0.0.1:1"}
+        update=_acting_fields(embed_base_url="http://127.0.0.1:1")
     )
     notes_broken = NoteService(offline_settings, FailingEmbedder())
     saved = notes_broken.save(
@@ -200,7 +240,7 @@ def test_offline_save_then_worker_repairs(live) -> None:
             "SELECT vector_status FROM notes WHERE id = ?", (saved["id"],)
         ).fetchone()[0] == "ok"
 
-# --- Фаза 4: живой суммаризатор (режим «Б») ----------------------------------
+# --- Phase 4: the live summarizer (mode "B") ------------------------------------
 
 
 RU_NOTE = (
@@ -216,30 +256,31 @@ EN_NOTE = (
 
 
 def _live_summary_url() -> str:
-    return os.environ.get("LIVE_SUMMARY_URL", LIVE_SUMMARY_URL_DEFAULT)
+    return os.environ.get("LIVE_SUMMARIZE_URL", LIVE_SUMMARIZE_URL_DEFAULT)
 
 
 def _live_summary_model() -> str:
-    return os.environ.get("LIVE_SUMMARY_MODEL", LIVE_SUMMARY_MODEL_DEFAULT)
+    return os.environ.get("LIVE_SUMMARIZE_MODEL", LIVE_SUMMARIZE_MODEL_DEFAULT)
 
 
 @pytest.fixture(scope="session")
 def live_summary(tmp_path_factory) -> SimpleNamespace:
-    """Живой суммаризатор + прогрев (холодный старт может превышать 60 с).
+    """A live summarizer + a warmup (a cold start may exceed 60 s).
 
-    Пять попыток прогрева; если модель так и не ответила (например, удалённый
-    хост недостижим по модели) — SKIP, чтобы не маскировать сбои под падения.
+    Five warmup attempts; if the model never answered (for example, the
+    remote host does not serve the model) — SKIP, so as not to mask failures
+    as falls.
     """
     url = _live_summary_url()
     model = _live_summary_model()
     if not _reachable(url):
         pytest.skip(f"живая Ollama суммаризации недоступна: {url}")
-    settings = Settings(
-        embedding_base_url=os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT),
+    settings = _live_settings(
+        embed_base_url=os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT),
         summary_base_url=url,
         summary_model=model,
         mcp_auth_token="live-summary-token",
-        summary_timeout_sec=300,  # ornith:35b генерирует дольше дефолта 60 с
+        summary_timeout_sec=300,  # ornith:35b generates longer than the 60 s default
         db_path=str(tmp_path_factory.mktemp("live-summary") / "notes.db"),
     )
     init_db(settings)
@@ -263,12 +304,12 @@ def live_summary(tmp_path_factory) -> SimpleNamespace:
 
 
 def test_live_summary_quality_and_language(live_summary) -> None:
-    """Живая генерация: непустое, ≤ MAX_SUMMARY_CHARS, язык заметки сохранён.
+    """A live generation: non-empty, ≤ MAX_SUMMARY_CHARS, the note language kept.
 
-    Модель недетерминирована (temperature): язык суммари может не совпасть
-    с языком заметки с первого раза. Ретраим до 3 попыток — контракт в том,
-    что сервис УМЕЕТ выдать суммари на языке заметки; стабильно неверный
-    язык — FAIL (дефект lsbdef-0004).
+    The model is not deterministic (temperature): the summary language may
+    not match the note language on the first try. We retry up to 3 attempts
+    — the contract is that the service CAN produce a summary in the note
+    language; a persistently wrong language — FAIL (the lsbdef-0004 defect).
     """
     for text, cyrillic_expected in ((RU_NOTE, True), (EN_NOTE, False)):
         summary = ""
@@ -278,13 +319,13 @@ def test_live_summary_quality_and_language(live_summary) -> None:
             if has_cyrillic == cyrillic_expected:
                 break
         assert 0 < len(summary) <= live_summary.settings.max_summary_chars
-        assert summary.strip() == summary  # без обёрточных пробелов
+        assert summary.strip() == summary  # no wrapping spaces
         has_cyrillic = any("\u0400" <= ch <= "\u04FF" for ch in summary)
         assert has_cyrillic == cyrillic_expected, summary
 
 
 def test_live_summary_think_disabled(live_summary) -> None:
-    """SUMMARY_THINK=false: "think": false — генерация работает, content полон."""
+    """SUMMARY_THINK=false: "think": false — the generation works, the content is full."""
     settings_no_think = live_summary.settings.model_copy(
         update={"summary_think": False}
     )
@@ -297,7 +338,7 @@ def test_live_summary_think_disabled(live_summary) -> None:
 
 
 def test_live_summary_latency_report(live_summary) -> None:
-    """Латентность фоновой генерации: замер печатается (бриф Ф4 п.6)."""
+    """The background generation latency: the measurement is printed (the Phase 4 brief item 6)."""
     t0 = time.monotonic()
     summary = live_summary.summary.summarize(RU_NOTE).text
     elapsed = time.monotonic() - t0
@@ -307,11 +348,12 @@ def test_live_summary_latency_report(live_summary) -> None:
 
 
 def test_live_classifier_returns_valid_markup(live_summary) -> None:
-    """Живая классификация (Фаза 10, Шаг 4): валидная разметка §5.7.
+    """A live classification (Phase 10, Step 4): a valid §5.7 markup.
 
-    Классификатор — та же модель, что суммаризация (SUMMARY_MODEL); проверяем
-    контракт выхода: три поля, confidence 0..1, слаги валидны. Латентность
-    печатается (бриф Ф10 п.4: фон — не влияет на save).
+    The classifier is the same model as the summarization (SUMMARY_MODEL);
+    we check the output contract: three fields, confidence 0..1, the slugs
+    are valid. The latency is printed (the Phase 10 brief item 4: the
+    background does not affect the save).
     """
     known = [
         {"path": "work", "description": "Рабочие заметки. Подпроекты — в листьях."},
@@ -332,22 +374,24 @@ def test_live_classifier_returns_valid_markup(live_summary) -> None:
 def test_live_promotion_describes_judges_resolves(
     live_summary, tmp_path_factory
 ) -> None:
-    """Живой конвейер Шага 5: описание + судья структуры + вердикт.
+    """The live Step 5 pipeline: a description + the structure judge + a verdict.
 
-    Группа seeded-разметки (причёска — живой путь Шага 4, здесь не дублируем
-    флаке-классификацию): describer (модель суммаризации, think:false) пишет
-    описание по суммари группы, судья структуры (модель дедупа, §5.7 «та же
-    модель судьи дедупа, отдельный промпт») гейтит решение, косинус-предфильтр
-    кодирует живым векторизатором. Живой судья недетерминирован
-    (temperature 0.1) — тест проверяет КОНТРАКТ любого из трёх вердиктов:
-    СОЗДАТЬ (provisional-лист + полная ретро-перекладка + описание ≤2
-    предложений), СЛИТЬ (перекладка в существующий узел с канонизацией
-    hint), ОТКЛОНИТЬ (запись в promotions, заметки на месте). Латентность
-    печатается (бриф Ф10: фон — не влияет на save).
+    A seeded-markup group (the grooming is the live Step 4 path, we do not
+    duplicate the flaky classification here): the describer (the
+    summarization model, think:false) writes a description over the group
+    summary, the structure judge (the dedup model, §5.7 "the same dedup
+    judge model, a separate prompt") gates the decision, the cosine
+    prefilter encodes with the live vectorizer. The live judge is not
+    deterministic (temperature 0.1) — the test checks the CONTRACT of any of
+    the three verdicts: CREATE (a provisional node + a full retro-move + a
+    description of ≤2 sentences), MERGE (a move into an existing node with
+    the canonical hint), REJECT (a promotions record, the notes stay). The
+    latency is printed (the Phase 10 brief: the background does not affect
+    the save).
     """
     db = tmp_path_factory.mktemp("live-promo") / "notes.db"
-    # Судья структуры — модель судьи дедупа (JUDGE_*): в проде это
-    # тот же стенд 112 с lfm2.5:latest, что и суммаризация (§8).
+    # The structure judge — the dedup judge model (JUDGE_*): in prod it is
+    # the same 112 stand with lfm2.5:latest as the summarization (§8).
     settings = live_summary.settings.model_copy(
         update={
             "db_path": str(db),
@@ -359,8 +403,8 @@ def test_live_promotion_describes_judges_resolves(
     embedding = EmbeddingService(settings)
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки. Подпроекты — в листьях.")
-    # Посев группы: 15 default-заметок с готовой разметкой
-    # (confidence ≥ 0.60 — триггерная группа, §5.7).
+    # The group seed: 15 default notes with a ready markup
+    # (confidence >= 0.60 — a trigger group, §5.7).
     with session(settings) as conn, transaction(conn):
         for i in range(15):
             conn.execute(
@@ -381,25 +425,25 @@ def test_live_promotion_describes_judges_resolves(
         judge=StructureJudgeService(settings),
         namespaces=namespaces,
     )
-    # Кандидаты видны и до прогона (memory_namespaces.promotion_candidates).
+    # The candidates are visible even before the run (memory_namespaces.promotion_candidates).
     assert promotion.candidates() == [
         {"domain": "work", "subdomain": "subo", "count": 15,
          "avg_confidence": 0.8}
     ]
     t0 = time.monotonic()
     report = {}
-    # Судья структуры недетерминирован (temperature 0.1): при невалидном
-    # вердикте кандидат корректно остаётся (NFR-3) и решается на следующем
-    # прогоне. Ретраим до 3 прогонов, пока группа не решена вердиктом
-    # (дефект lsbdef-0004).
+    # The structure judge is not deterministic (temperature 0.1): at an
+    # invalid verdict the candidate correctly stays (NFR-3) and is decided
+    # on the next run. We retry up to 3 runs until the group is decided by
+    # a verdict (the lsbdef-0004 defect).
     for _ in range(3):
         report = promotion.run()
         if report["created"] or report["merged"] or report["rejected"]:
             break
     elapsed = time.monotonic() - t0
     decided = report["created"] + report["merged"] + report["rejected"]
-    assert decided == ["work/subo"], report  # группа решена ровно одним вердиктом
-    assert promotion.candidates() == []  # cooldown: решённая группа не возвращается
+    assert decided == ["work/subo"], report  # the group is decided by exactly one verdict
+    assert promotion.candidates() == []  # cooldown: a decided group does not return
     with session(settings) as conn:
         in_default = conn.execute(
             "SELECT COUNT(*) FROM notes WHERE namespace = 'default' "
@@ -411,16 +455,16 @@ def test_live_promotion_describes_judges_resolves(
     if report["created"]:
         node = namespaces.get("work/subo")
         assert node is not None and node["status"] == "provisional"
-        assert 1 <= count_sentences(node["description"]) <= 2  # контракт описаний
-        assert in_default == 0  # ретро-перекладка полная
+        assert 1 <= count_sentences(node["description"]) <= 2  # the description contract
+        assert in_default == 0  # the retro-move is full
     elif report["merged"]:
         canonical = verdicts[0]["canonical_path"]
         assert namespaces.get(canonical) is not None
-        assert in_default == 0  # все заметки переехали в канонический узел
+        assert in_default == 0  # all the notes moved into the canonical node
     else:
         assert report["rejected"] == ["work/subo"]
         assert verdicts[0]["status"] == "rejected"
-        assert in_default == 15  # отклонённая группа остаётся в default
+        assert in_default == 15  # the rejected group stays in default
     print(
         f"\n[live-promotion] вердикт судьи: "
         f"{'СОЗДАТЬ' if report['created'] else ('СЛИТЬ' if report['merged'] else 'ОТКЛОНИТЬ')}",
@@ -432,18 +476,19 @@ def test_live_promotion_describes_judges_resolves(
 
 
 def test_live_summary_timeout_fails_fast(tmp_path_factory) -> None:
-    """Клиентский таймаут SUMMARY_TIMEOUT_SEC: отказ влезает в бюджет."""
+    """The SUMMARY_TIMEOUT_SEC client timeout: the refusal fits the budget."""
     url = _live_summary_url()
     if not _reachable(url):
-        # После чистки истории (пул 13/фаза 2) дефолтный URL — localhost:
-        # без живого слота тест скипается, как остальные live-тесты.
+        # After the history cleanup (pool 13 / phase 2) the default URL is
+        # localhost: without a live slot the test skips, as the other live
+        # tests.
         pytest.skip(f"живая Ollama суммаризации недоступна: {url}")
-    short = Settings(
-        embedding_base_url=os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT),
+    short = _live_settings(
+        embed_base_url=os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT),
         summary_base_url=url,
         summary_model=_live_summary_model(),
         mcp_auth_token="live-summary-token",
-        summary_timeout_sec=1,  # read меньше любой генерации 35B-модели
+        summary_timeout_sec=1,  # the read is less than any 35B model generation
         db_path=str(tmp_path_factory.mktemp("live-timeout") / "notes.db"),
     )
     init_db(short)
@@ -457,23 +502,24 @@ def test_live_summary_timeout_fails_fast(tmp_path_factory) -> None:
 
 
 def test_live_worker_backfills_summary_mode_b(live_summary, tmp_path_factory) -> None:
-    """Полный путь режима «Б» на живых серверах: save → воркер → pending → ok.
+    """The full mode "B" path on the live servers: save → worker → pending → ok.
 
-    Векторизация живая (вектор по полному тексту — retrieval не ждёт суммари),
-    суммаризация — только из воркера; замер «up to ok» — бриф Ф4 п.6.
+    The vectorization is live (the vector over the full text — retrieval
+    does not wait for the summary), the summarization — only from the
+    worker; the "up to ok" measurement — the Phase 4 brief item 6.
     """
     db = tmp_path_factory.mktemp("live-mode-b") / "notes.db"
     settings = live_summary.settings.model_copy(update={"db_path": str(db)})
     init_db(settings)
-    embedding = EmbeddingService(settings)  # живой векторизатор (§4)
-    summary = SummaryService(settings)      # живой суммаризатор (§5.5)
+    embedding = EmbeddingService(settings)  # the live vectorizer (§4)
+    summary = SummaryService(settings)      # the live summarizer (§5.5)
     notes = NoteService(settings, embedding)
     worker = BackgroundWorker(settings, embedding, summary)
     t0 = time.monotonic()
     saved = notes.save(RU_NOTE)
     assert saved["summary_pending"] is True
-    # Фаза 8: векторизация — отдельная notes-очередь воркера (вектор по
-    # полному тексту, retrieval не ждёт суммари).
+    # Phase 8: the vectorization is a separate worker notes queue (the
+    # vector over the full text, retrieval does not wait for the summary).
     assert worker.process_pending() == 1
     assert worker.process_summary_pending() == 1
     elapsed = time.monotonic() - t0
@@ -484,7 +530,7 @@ def test_live_worker_backfills_summary_mode_b(live_summary, tmp_path_factory) ->
         ).fetchone()
         assert vectors.get_vector(conn, saved["id"]) is not None
     assert row["summary_status"] == "ok"
-    assert row["vector_status"] == "ok"  # вектор по полному тексту, не по summary
+    assert row["vector_status"] == "ok"  # the vector over the full text, not over the summary
     assert 0 < len(row["summary"]) <= settings.max_summary_chars
     print(
         f"\n[live-summary] режим «Б» до ok: {elapsed:.2f} с "
@@ -495,7 +541,7 @@ def test_live_worker_backfills_summary_mode_b(live_summary, tmp_path_factory) ->
     summary.close()
 
 
-# --- Фаза 7: чанк-индексация длинной заметки (живая Ollama) -------------------
+# --- Phase 7: the chunk indexing of a long note (a live Ollama) -----------------
 
 CHUNKS_FACT = (
     "Контрольный факт Фазы 7: счётчик подшипника конвейера B-12 заменён "
@@ -505,8 +551,8 @@ CHUNKS_QUERY = "наряд 84031 счётчик конвейера B-12"
 
 
 def _chunks_note_text() -> str:
-    """Заметка ~15k символов: контрольный факт — точно в середине текста
-    (не в первом и не в последнем чанке)."""
+    """A note of ~15k chars: the control fact is exactly in the middle of
+    the text (not in the first and not in the last chunk)."""
     para = (
         "Логбук эксплуатации: резервные копии БД сходятся по расписанию, "
         "проверка дисковой подсистемы пройдена без замечаний. "
@@ -515,44 +561,46 @@ def _chunks_note_text() -> str:
     )
     half = para * 30
     text = half + CHUNKS_FACT + half
-    # Потолок контракта LSBN-T-26 (3.4.1): диапазон max_note_chars 500..20000;
-    # ~15k влезает, заметка по-прежнему многочанковая (chunk_size 1024).
+    # The LSBN-T-26 (3.4.1) contract cap: the max_note_chars range
+    # 500..20000; ~15k fits, the note is still multi-chunk (chunk_size 1024).
     assert 14000 <= len(text) <= 20000
     return text
 
 
 @pytest.fixture(scope="session")
 def live_chunks(tmp_path_factory) -> SimpleNamespace:
-    """Живой векторизатор + дефолты §8, MAX_NOTE_CHARS=20000 (потолок T-26).
+    """A live vectorizer + the §8 defaults, MAX_NOTE_CHARS=20000 (the T-26 cap).
 
-    Отдельная БД (tmp) — живые заметки фаз 3–4 не мешают ранжированию
-    контрольного факта. Ollama недоступна — SKIP (skip расставит fixture).
+    A separate (tmp) DB — the live notes of phases 3-4 do not disturb the
+    ranking of the control fact. Ollama unavailable — SKIP (the fixture will
+    place the skip).
 
-    Прогрев обязателен: эмбеддер на CPU грузится минуты; с read-таймаутом
-    720 с (решение 2026-08-30) дефолты §8 (32×3) влезают, подъёмки идут
-    по канону как в проде.
+    A warmup is mandatory: the embedder on CPU loads for minutes; with the
+    720 s read timeout (the 2026-08-30 decision) the §8 defaults (32x3)
+    fit, the promotions go by the canon as in prod.
     """
-    url = os.environ.get("LIVE_EMBEDDING_URL", LIVE_URL_DEFAULT)
+    url = os.environ.get("LIVE_EMBED_URL", LIVE_URL_DEFAULT)
     if not _reachable(url):
         pytest.skip(f"живая Ollama недоступна: {url}")
-    settings = Settings(
-        embedding_base_url=url,
+    settings = _live_settings(
+        embed_base_url=url,
         summary_base_url=url,
         summary_model="unused-in-phase-7",
         mcp_auth_token="live-chunk-token",
         db_path=str(tmp_path_factory.mktemp("live-chunks") / "notes.db"),
         embedding_dim=DIM,
         max_note_chars=20000,
-        # Тест проверяет механику «лучшего чанка» (cosine/snippet из него),
-        # а не порог векторного попадания: порог 0.62 откалиброван под 8b,
-        # у 4b (замер 29.10.2026) косинусы перефраза ниже (замер
-        # 29.10.2026: 0.44 на контрольном факте) — занижаем в изолированной
-        # БД, чтобы векторное плечо было принято и хит шёл от чанка.
+        # The test checks the "best chunk" mechanics (the cosine/snippet
+        # from it), not the vector hit threshold: the 0.62 threshold is
+        # calibrated for 8b, the 4b (the 29.10.2026 measurement) paraphrase
+        # cosines are lower (the 29.10.2026 measurement: 0.44 on the control
+        # fact) — we lower it in the isolated DB so the vector arm is
+        # accepted and the hit comes from the chunk.
         score_threshold=0.3,
     )
     init_db(settings)
     embedding = EmbeddingService(settings)
-    for attempt in range(1, 3):  # модель 8B на CPU 113 грузится минуты
+    for attempt in range(1, 3):  # the 8B model on CPU 113 loads for minutes
         try:
             embedding.embed("прогрев живого эмбеддинга перед чанковым тестом")
             break
@@ -568,17 +616,21 @@ def live_chunks(tmp_path_factory) -> SimpleNamespace:
 
 
 def _embed_full_slow(settings: Settings, text: str) -> list[float]:
-    """Живой embed ПОЛНОГО текста с расширенным read-таймаутом.
+    """A live embed of the FULL text with an extended read timeout.
 
-    Ретро-справка для сравнения с Фазой 3: EmbeddingService держит
-    read-таймаут 20 c, а 3.7k токенов одним запросом на стенде 113
-    кодируются минуты — полный вектор в notes_vec может остаться pending.
-    Для замера это не важно: тот же текст → тот же вектор (модель
-    детерминирована), есть httpx-вызов напрямую, ollama /api/embed.
+    A retro reference for the Phase 3 comparison: EmbeddingService keeps a
+    20 s read timeout, and 3.7k tokens in one request on the 113 stand
+    encode for minutes — the full vector in notes_vec may stay pending. For
+    the measurement it does not matter: the same text → the same vector
+    (the model is deterministic), there is a direct httpx call, ollama
+    /api/embed. The model and the address are the EFFECTIVE values of the
+    `embed` operation (LSBN-S-19): in the `operation` mode these are
+    `EMBED_*`, in the `legacy` mode — the embedding group.
     """
+    model, base_url = effective_embed(settings)
     response = httpx.post(
-        str(settings.embedding_base_url).rstrip("/") + "/api/embed",
-        json={"model": settings.embedding_model, "input": text},
+        str(base_url).rstrip("/") + "/api/embed",
+        json={"model": model, "input": text},
         timeout=httpx.Timeout(2.0, read=300.0),
     )
     response.raise_for_status()
@@ -588,40 +640,43 @@ def _embed_full_slow(settings: Settings, text: str) -> list[float]:
 
 
 def test_long_note_chunk_relevance(live_chunks) -> None:
-    """Бриф §7: релевантность на длинной 15k-заметке, сравнение с Фазой 3.
+    """The §7 brief: the relevance on a long 15k note, the Phase 3 comparison.
 
-    save → заметка сразу с чанками; чанки лежат в notes_chunks БЕЗ
-    векторов (pending по анти-джойну, векторной строки нет). Этот момент —
-    поведение Фазы 3: векторная сторона — вектор ПОЛНОГО текста (fallback),
-    snippet от начала текста; его cosine печатаем как ретро-справку. Затем
-    воркер довекторизует чанки живой Ollama, и тот же запрос по
-    специфичному фрагменту из середины находит заметку через ЛУЧШИЙ чанк:
-    cosine и snippet — из него.
+    save → the note right away with chunks; the chunks lie in notes_chunks
+    WITHOUT vectors (pending by the anti-join, no vector row). This moment
+    is the Phase 3 behavior: the vector side is the vector of the FULL text
+    (the fallback), the snippet from the text start; we print its cosine as
+    a retro reference. Then the worker vectorizes the chunks with the live
+    Ollama, and the same query over a specific fragment from the middle
+    finds the note through the BEST chunk: the cosine and the snippet come
+    from it.
 
-    Замер стенда: 8B-модель на CPU кодирует полный 15k-текст ~2 мин — по
-    решению О. (2026-08-30) read-таймаут EmbeddingService поднят до 720 с,
-    поэтому полный вектор успевает прямо в sync-пути save (важно для
-    дедупа перефразов); вектора чанков добирает воркер, поиск по факту
-    из середины идёт через ЛУЧШИЙ чанк — косинус и snippet из него.
+    The stand measurement: the 8B model on CPU encodes the full 15k text in
+    ~2 min — by the 2026-08-30 decision the EmbeddingService read timeout
+    was raised to 720 s, so the full vector makes it right in the sync path
+    of the save (important for the paraphrase dedup); the chunk vectors are
+    finished by the worker, the search over the fact from the middle goes
+    through the BEST chunk — the cosine and the snippet from it.
     """
     settings = live_chunks.settings
     text = _chunks_note_text()
-    saved = live_chunks.notes.save(text)  # полный embed ~2 мин на CPU-113
+    saved = live_chunks.notes.save(text)  # the full embed ~2 min on CPU-113
     note_id = saved["id"]
     assert saved["stored"] is True
-    assert saved.get("warning") is None  # read 720 с — полный текст успевает
+    assert saved.get("warning") is None  # the 720 s read — the full text makes it
 
-    # Нейтральные заметки — чтобы «top-1» был осмысленным ранжированием.
+    # Neutral notes — so the "top-1" is a meaningful ranking.
     live_chunks.notes.save("Штатная заметка А: ретрит команды в мае, Тбилиси")
     live_chunks.notes.save("Штатная заметка Б: отчётный период Q3 закрывается")
 
     with session(settings) as conn:
         chunk_rows = chunks.get_note_chunks(conn, note_id)
-        assert len(chunk_rows) >= 2  # заметка многочанковая
-        # Все чанки длинной заметки pending (анти-джойн, статус-колонки
-        # нет); счётчик по ВСЕЙ БД не вяжем — соседние мелкие save'ы на
-        # медленном стенде могут эпизодически не успеть в read-таймаут
-        # (их добьёт тот же воркер) и не мешают сценарию.
+        assert len(chunk_rows) >= 2  # the note is multi-chunk
+        # All the chunks of the long note are pending (the anti-join, no
+        # status column); we do not tie the counter to the WHOLE DB — the
+        # neighboring small saves on the slow stand may episodically miss
+        # the read timeout (the same worker will finish them) and do not
+        # disturb the scenario.
         assert all(
             chunks.get_vector(conn, chunk_id) is None
             for chunk_id, _idx, _text, _tokens in chunk_rows
@@ -631,19 +686,21 @@ def test_long_note_chunk_relevance(live_chunks) -> None:
     query = CHUNKS_QUERY
     query_vector = live_chunks.embedding.embed(query)
 
-    # Ретро-справка Фазы 3: cosine запроса к вектору ПОЛНОГО текста,
-    # записанному при save в notes_vec; если БД его не получила — прямой
-    # живой вызов (_embed_full_slow), замер не зависит от состояний БД.
+    # The Phase 3 retro reference: the cosine of the query against the
+    # vector of the FULL text written at save into notes_vec; if the DB did
+    # not receive it — a direct live call (_embed_full_slow), the
+    # measurement does not depend on the DB states.
     with session(settings) as conn:
         full_vector = vectors.get_vector(conn, note_id)
     if full_vector is None:
         full_vector = _embed_full_slow(settings, text)
     retro_cosine = cosine(query_vector, full_vector)
 
-    # Поведение Фазы 3 до векторизации чанков: если полный вектор успел
-    # в sync-путь (быстрый стенд) — поиск даёт fallback-хит против него
-    # (snippet от начала текста); на медленном стенде заметка вектора не
-    # имеет и живёт в поиске только FTS-плечом до догонки воркером.
+    # The Phase 3 behavior before the chunk vectorization: if the full
+    # vector made it into the sync path (a fast stand) — the search gives a
+    # fallback hit against it (the snippet from the text start); on a slow
+    # stand the note has no vector and lives in the search only by the FTS
+    # arm until the worker catches up.
     retro = live_chunks.search.search(query)["results"]
     retro_hit = next((r for r in retro if r["id"] == note_id), None)
     retro_rank = (
@@ -653,11 +710,12 @@ def test_long_note_chunk_relevance(live_chunks) -> None:
         assert retro_hit["cosine"] == pytest.approx(retro_cosine, abs=1e-3)
         assert retro_hit["snippet"] == text[: settings.snippet_chars]
 
-    # Воркер довекторизует pending-чанки живой Ollama; вычитывающая
-    # партия мала (batch×concurrency), выгребаем очередь по кругу.
+    # The worker vectorizes the pending chunks with the live Ollama; the
+    # reading batch is small (batch x concurrency), we drain the queue in a
+    # loop.
     worker = BackgroundWorker(settings, live_chunks.embedding)
     vectorized = 0
-    for _ in range(30):  # защита от вечного цикла
+    for _ in range(30):  # a guard against an endless loop
         processed = asyncio.run(worker.process_pending_chunks())
         vectorized += processed
         if not processed:
@@ -665,10 +723,10 @@ def test_long_note_chunk_relevance(live_chunks) -> None:
     assert vectorized == pending_before
     with session(settings) as conn:
         assert chunks.count_pending(conn) == 0
-        # вектора у всех чанков БД (длинной заметки + shorts после reuse):
+        # the vectors of all the DB chunks (the long note + the shorts after the reuse):
         assert chunks.count_vectors(conn) == chunks.count_chunks(conn)
 
-    # Тот же запрос: заметка найдена через ЛУЧШИЙ чанк.
+    # The same query: the note is found through the BEST chunk.
     results = live_chunks.search.search(query)["results"]
     assert results and results[0]["id"] == note_id
     hit = results[0]
@@ -682,11 +740,12 @@ def test_long_note_chunk_relevance(live_chunks) -> None:
         for chunk_id, _idx, chunk_text, _tokens in chunk_rows
         if chunk_id == best_chunk_id
     )
-    # Лучший чанк — чанк факта. Дословную фразу не проверяем: tiktoken-сплиттер
-    # (TEXT_SPLITTER по канону §8) режет по токенам, граница чанка может пройти
-    # посреди слова («наряду» → «яду…») — проверяем инвариантные части факта,
-    # которые граница токенов не разрезает на разные чанки (короткие токены
-    # рядом; найдено живым прогоном 29.10.2026, релиз 3.4.1).
+    # The best chunk is the chunk of the fact. We do not check the verbatim
+    # phrase: the tiktoken splitter (TEXT_SPLITTER per the canon §8) cuts by
+    # tokens, the chunk border may pass inside a word — we check the
+    # invariant parts of the fact that the token border does not cut into
+    # different chunks (short tokens nearby; found by a live run of
+    # 29.10.2026, release 3.4.1).
     assert "84031" in best_chunk_text and "Хомяков" in best_chunk_text
     assert hit["cosine"] == pytest.approx(best_cosine, abs=1e-3)
     assert hit["snippet"] == best_chunk_text[: settings.snippet_chars]

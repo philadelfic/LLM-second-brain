@@ -27,6 +27,79 @@ repository, the GitHub release page is the one of 3.9.0:
 * **3.6.2** (2026-11-12) — Parts of one note are not duplicates
 * **3.6.3** (2026-11-12) — Short notes summarize themselves
 
+## [3.10.0] - 2026-11-27
+
+Release 3.10.0 — the answer is repaired in the thread: a model answer that breaks
+the operation's contract is claimed and retried in the same conversation instead of
+being truncated or silently deferred, and every outcome of the cycle is counted per
+operation. The legacy slot mode is cut out: an operation is the only mode, and the
+rollback from this release is a code revert, not a flag. The on-demand loops wake
+on their own signal again, so a fresh note does not wait out a grown back-off
+ladder behind a healthy channel.
+
+### Added
+
+* **The in-thread repair cycle (`LSBN-E-2`)** — the eight generative operations get
+  a validator, a Russian claim per violation and repair rounds in one thread
+  (up to `<OP>_MAX_ROUNDS`, default 3); a valid answer is written verbatim, a
+  quarantine freezes the note for attention with nothing saved and nothing cut.
+  The terminal `repair_result` names the carrier only when it was really applied
+  (a transport failure and a validator crash leave it empty).
+* **Per-operation repair counters in `/health.operations`** — each operation block
+  is the slice of the repair journal by its own slot (the nested `title` inside a
+  `split` source counts in `title`), and the blocks sum to the global snapshot;
+  `defects` are only on `summarize` (`cap_summary`). Seven outcome counters, one
+  outcome — one counter: `off_contract` is a validator refusal including the
+  legitimate coverage-contract refusal of a merge (the contract worked, the pair
+  is deferred, the retry succeeds), and `transport` is a transport failure
+  (`stop_reason = None`: auth / unreachable / HTTP 5xx) that never increments
+  `repair_quarantine` — the reasoning runaway keeps its own `runaway` counter.
+* **`verify_split` honors `stop_reason` (`V-5`)** — a quarantined judge answer is
+  not parsed: a runaway answer that merely contains "COMPLETE" can no longer pass
+  as "nothing is lost".
+* **The `decision` channel in `/health.operations`** (`LSBN-D-33`) — the decision
+  operation reports its model, provider and source like every other operation.
+* **Frozen carriers are visible in `/health.queues`** (`LSBN-D-36`) — a job sent
+  to attention after exhausted repair rounds shows up in its queue as `attention`
+  instead of vanishing from the counters while it waits for a human.
+
+### Changed
+
+* **The legacy slot mode is removed (`LSBN-S-21`)** — `operation` is the only mode
+  and the mode is a constant, not a flag: `SLOT_MODEL` is gone (a start with it
+  set fails), the group env names `SUMMARY_*`/`EMBEDDING_*` stop working, and
+  `JUDGE_*` is the env of the `judge` operation. `EMBEDDING_DIM`/`EMBEDDING_BATCH_SIZE`/
+  `EMBEDDING_CONCURRENT_REQUESTS` stay — they are vector parameters, not a model.
+  The global `SLOT_*` knobs remain as safeguards. The rollback from 3.10.0 is a
+  revert to the 3.9.0 code, not a flag switch: the operation `<OP>_*` env names
+  are mandatory (`S-19`).
+* **A timeout quarantines instead of repeating (`FR-40.14`)** — `timeout` and
+  `budget_eaten_by_reasoning` end the job in quarantine with the carrier applied
+  (one model call, the `timeout` counter grows, `repair_quarantine` does not);
+  in 3.9 the call was repeated by backoff. The operator's relief is below: the
+  carrier is released by editing the note.
+* **Quarantines are released by a note edit for all three carriers (`V-4`,
+  `FR-40.16`)** — `summarize`, `title` and `classify`; the edit baseline is the
+  note text (for `classify` not the model input `title` + `summary`, otherwise
+  the release would fire without an edit). Previously only `summarize` had it.
+
+### Fixed
+
+* **An on-demand loop wakes on its own signal (`LSBN-D-35`)** — the grown wait over
+  a non-empty queue is interruptible by the job's event with the `no39-05` rate
+  gate (at most one attempt per `PENDING_RETRY_SEC` per job whatever fired the
+  signal); a fresh note no longer waits out the back-off ladder (up to 15 min)
+  behind a healthy channel, and the operation `ok` flags recover by themselves
+  (live probe after a 600-s outage: recovered in 26.8 s against the 120 s
+  criterion). Repeats without a new signal and the dead-channel ladder are
+  untouched.
+* **The acceptance runner reads the contour dynamically (`LSBN-D-22`, `LSBN-D-23`,
+  `LSBN-D-24`, `LSBN-D-34`)** — its own data root taken from the container mount
+  (no false red about a foreign database), recovery windows derived from the slot
+  backoff instead of hard tool timeouts, the contour version read from the image
+  at runtime, and scenario 0 checks the operations instead of the removed legacy
+  slot groups — the runner exits 0 again (`PASS 174, FAIL 0`).
+
 ## [3.9.0] - 2026-11-15
 
 Release 3.9.0 — an operation is the unit: the four slot groups were a fiction that

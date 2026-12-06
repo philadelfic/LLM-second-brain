@@ -1,31 +1,34 @@
-"""Снятие партии при wait-класс отказах слота (LSBN-T-28; прецедент — миграция).
+"""The abort of a batch on the wait-class slot failures (LSBN-T-28; the precedent is the migration).
 
-Живой дефект: партии `process_summary_pending`/`process_title_pending`/
-`process_judge_pending` не прерывались при транзиентных отказах — каждый отказ
-ловился per-item и делал `continue`, поэтому «висящий» провайдер (read-таймаут
-900 с, config.py `summary_timeout_sec`/`judge_timeout_sec`) держал петлю и
-поток до 8 часов на партию из 32 позиций: петля не в back-off, событие
-`queue_waiting` не пишется, деградация невидима в журнале.
+A live defect: the batches `process_summary_pending`/`process_title_pending`/
+`process_judge_pending` were not interrupted on the transient failures — every
+failure was caught per-item and did a `continue`, so a "hanging" provider (a
+read timeout of 900 s, config.py `summary_timeout_sec`/`judge_timeout_sec`)
+held the loop and the thread for up to 8 hours on a batch of 32 positions:
+the loop was not in a back-off, the `queue_waiting` event was not written,
+the degradation was invisible in the log.
 
-Контракт после LSBN-T-28 (здесь и проверяем):
+The contract after LSBN-T-28 (this is what we check here):
 
-* wait-класс исходов (`_BATCH_ABORT_OUTCOMES`: UNAVAILABLE/TIMEOUT/AUTH) на
-  любой позиции снимает партию (`break`): модель вызвана только до отказа,
-  возврат — число обработанных ДО отказа (сделанное засчитывается, как у
-  джобы миграции `if outcome == "retry-later": break`), хвост остаётся
-  pending — работа НЕ теряется: back-off петли, пробный стук разрыва и будка
-  нотификатором добирают её после возврата сервиса;
-* EMPTY/TRUNCATED/OFF_CONTRACT остаются per-item (`continue`): «провайдер
-  лежит» они не означают — партия ПРОДОЛЖАЕТСЯ (проверяется на EMPTY);
-* при AUTH разрыв слота открывается сразу — гейт каркаса (LSBN-T-29) не
-  пустит следующую партию до снятия разрыва;
-* отказ не на первой позиции: обработанные до отказа позиции записаны и
-  засчитаны в возврат, повторным прогоном (сервис «починили») хвост
-  догоняется без потерь.
+* the wait-class of the outcomes (`_BATCH_ABORT_OUTCOMES`:
+  UNAVAILABLE/TIMEOUT/AUTH) aborts the batch at any position (`break`): the
+  model is called only up to the failure, the return value is the number of
+  the processed positions BEFORE the failure (the done work is counted, as in
+  the migration job `if outcome == "retry-later": break`), the tail stays
+  pending — the work is NOT lost: the back-off of the loop, a tentative knock
+  on the gap and the notifier box catch it up after the service returns;
+* EMPTY/TRUNCATED/OFF_CONTRACT stay per-item (`continue`): they do not mean
+  "the provider is down" — the batch CONTINUES (it is checked on EMPTY);
+* on AUTH the slot gap opens immediately — the frame gate (LSBN-T-29) will
+  not let the next batch through until the gap is closed;
+* a failure not on the first position: the positions processed before the
+  failure are written and counted in the return value, and by a repeated run
+  (the service is "fixed") the tail is caught up without losses.
 
-Юнит без сети: суммаризатор/судья — тестовые двойники, отказы доменных ошибок
-(`SummaryError`/`JudgeError`) несут исход `outcome=` нужного класса — тот же
-путь `outcome_of`, что и у живых сервисов; векторизация — `HashEmbedder`.
+A unit without the network: the summarizer/judge are the test doubles, the
+failures of the domain errors (`SummaryError`/`JudgeError`) carry the
+`outcome=` of the needed class — the same `outcome_of` path as in the live
+services; the vectorization — `HashEmbedder`.
 """
 
 from __future__ import annotations
@@ -41,7 +44,7 @@ from app.services.summary import SummaryError, SummaryResult
 from app.services.worker import BackgroundWorker
 from app.storage.db import init_db, session, transaction
 
-BATCH = 3  # размер партии джоб (`EMBEDDING_BATCH_SIZE`) во всех сценариях
+BATCH = 3  # the size of the job batches (`EMBEDDING_BATCH_SIZE`) in all the scenarios
 TEXTS = [
     "заметка партии на отказ слота №1",
     "заметка партии на отказ слота №2",
@@ -59,8 +62,8 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", "8")
     monkeypatch.setenv("EMBEDDING_BATCH_SIZE", str(BATCH))
-    # LSBN-T-37 (3.6.3): этот набор проверяет модельный путь выжимки — правило
-    # короткого текста здесь выключено; его собственный набор —
+    # LSBN-T-37 (3.6.3): this set checks the model path of the summary — the rule
+    # of the short text is off here; its own set —
     # tests/test_summary_short.py.
     monkeypatch.setenv("SUMMARY_SHORT_TEXT_CHARS", "0")
     get_settings.cache_clear()
@@ -70,12 +73,14 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 class OutcomeSummarizer:
-    """Суммаризатор-фейк: отказ нужного исхода на выбранных по счёту вызовах.
+    """A fake summarizer: a failure of the needed outcome on the chosen calls by
+    the count.
 
-    `fail_outcome` — исход `SummaryError`; `fail_at` — номера вызовов
-    (с единицы, в порядке партии), на которых фейк отказывает; остальные
-    вызовы успешны. Журнал `calls` — запрошенные тексты: тесты проверяют,
-    что партия снята ровно на отказавшей позиции (последующие не звались).
+    `fail_outcome` — the outcome of `SummaryError`; `fail_at` — the numbers
+    of the calls (from one, in the order of the batch) on which the fake
+    fails; the other calls succeed. The `calls` log — the requested texts:
+    the tests check that the batch is aborted exactly at the failed position
+    (the next ones are not called).
     """
 
     def __init__(
@@ -90,7 +95,7 @@ class OutcomeSummarizer:
         self.last_attempt_ok: bool | None = None
 
     def _fail_or_result(self, text: str, operation: str) -> SummaryResult:
-        position = len(self.calls)  # вызов уже залогирован — счёт с единицы
+        position = len(self.calls)  # the call is already logged — the count starts from one
         if self.fail_outcome is not None and position in self.fail_at:
             self.last_attempt_ok = False
             raise SummaryError("слот недоступен", outcome=self.fail_outcome)
@@ -99,24 +104,26 @@ class OutcomeSummarizer:
             text="Фикс-суммари одной строкой.", meta=fake_meta("summary", operation)
         )
 
-    def summarize(self, text: str) -> SummaryResult:
+    def summarize(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         self.calls.append(text)
         return self._fail_or_result(text, "summary")
 
-    def title(self, text: str) -> SummaryResult:
+    def title(self, text: str, *, note_id: int | None = None) -> SummaryResult:
         self.calls.append(text)
         return self._fail_or_result(text, "title")
 
-    def close(self) -> None:  # интерфейс-совместимость с SummaryService
+    def close(self) -> None:  # the interface compatibility with SummaryService
         return None
 
 
 class OutcomeJudge:
-    """Судья-фейк: отказ нужного исхода на выбранных по счёту вызовах.
+    """A fake judge: a failure of the needed outcome on the chosen calls by the
+    count.
 
-    Интерфейс Judge (как `FlakyJudge` из test_worker_queue_unavailable_models,
-    но с точкой отказа по номеру вызова): живой ответ — «НЕ ДУБЛЬ» (слияний
-    нет, judge-работа снимается), отказ — `JudgeError` с исходом `fail_outcome`.
+    The Judge interface (like `FlakyJudge` from
+    test_worker_queue_unavailable_models, but with the failure point by the
+    call number): a live answer — "not a duplicate" (no merges, the judge job
+    is dropped), a failure — `JudgeError` with the `fail_outcome` outcome.
     """
 
     def __init__(
@@ -135,10 +142,10 @@ class OutcomeJudge:
             raise JudgeError("судья недоступен", outcome=self.fail_outcome)
         return JudgeResult(verdict=False, meta=fake_meta("judge", "judge"))
 
-    def probe(self) -> str:  # интерфейс-совместимость с JudgeService
+    def probe(self) -> str:  # the interface compatibility with JudgeService
         return "ok"
 
-    def close(self) -> None:  # интерфейс-совместимость с JudgeService
+    def close(self) -> None:  # the interface compatibility with JudgeService
         return None
 
 
@@ -155,10 +162,10 @@ def _make_worker(settings, summarizer, judge=None) -> BackgroundWorker:
 
 
 def _save_notes(settings, count: int = BATCH) -> None:
-    """Партия заметок без выжимки (summary_status='pending') и без названия."""
+    """A batch of notes without a summary (summary_status='pending') and without a title."""
     notes = NoteService(settings, FailingEmbedder())
     for text in TEXTS[:count]:
-        notes.save(text)  # без title — легаси-путь: title IS NULL
+        notes.save(text)  # without a title — the legacy path: title IS NULL
 
 
 def _summary_statuses(settings) -> list[str]:
@@ -175,34 +182,36 @@ def _titles(settings) -> list[str | None]:
     return [row["title"] for row in rows]
 
 
-# --- (а)/(б): wait-класс на первой позиции — партия снята -------------------
+# --- (a)/(b): the wait-class on the first position — the batch is aborted ------
 
 
 @pytest.mark.parametrize("outcome", WAIT_OUTCOMES, ids=lambda o: o.value)
 def test_summary_abort_on_first_position(settings, outcome) -> None:
-    """TIMEOUT/UNAVAILABLE/AUTH на первой позиции: партия снята, хвост цел.
+    """TIMEOUT/UNAVAILABLE/AUTH on the first position: the batch is aborted, the tail is intact.
 
-    Модель (фейк-суммаризатор со счётчиком) вызвана ровно 1 раз — вторая и
-    третья позиции партии не жгутся; все позиции остались pending (работа не
-    потеряна), функция вернула 0 (ни одной обработанной).
+    The model (the fake summarizer with a counter) is called exactly once —
+    the second and third positions of the batch are not burned; all the
+    positions stay pending (the work is not lost), the function returned 0
+    (not a single processed position).
     """
     summarizer = OutcomeSummarizer(outcome, fail_at=frozenset({1}))
     worker = _make_worker(settings, summarizer)
     _save_notes(settings)
 
     assert worker.process_summary_pending() == 0
-    assert len(summarizer.calls) == 1  # партия снята на первой же позиции
-    assert _summary_statuses(settings) == ["pending"] * BATCH  # ничего не потеряно
+    assert len(summarizer.calls) == 1  # the batch is aborted at the very first position
+    assert _summary_statuses(settings) == ["pending"] * BATCH  # nothing is lost
 
 
 @pytest.mark.parametrize("outcome", WAIT_OUTCOMES, ids=lambda o: o.value)
 def test_judge_abort_on_first_position(settings, outcome) -> None:
-    """Judge, wait-класс на первой позиции партии: снятие, работы целы.
+    """Judge, the wait-class on the first position of the batch: the abort, the jobs are intact.
 
-    Пять judge-работ (кандидат — заметка 1), отказ на первом вызове судьи:
-    остальные позиции не звались, возврат 0, все работы остались pending.
-    AUTH вдобавок открывает разрыв слота сразу — гейт каркаса (LSBN-T-29)
-    не пустит следующую партию, пока разрыв не снят (стук/возврат сервиса).
+    Five judge jobs (the candidate is note 1), a failure on the first call of
+    the judge: the other positions are not called, the return value is 0, all
+    the jobs stay pending. AUTH additionally opens the slot gap immediately —
+    the frame gate (LSBN-T-29) will not let the next batch through while the
+    gap is not closed (a knock/the return of the service).
     """
     notes = NoteService(settings, FailingEmbedder())
     for index in range(1, 7):
@@ -216,7 +225,7 @@ def test_judge_abort_on_first_position(settings, outcome) -> None:
         judge=judge,
     )
     vectorized = 0
-    while (portion := worker.process_pending()) > 0:  # батч 3: две партии
+    while (portion := worker.process_pending()) > 0:  # batch 3: two batches
         vectorized += portion
     assert vectorized == 6
     with session(settings) as conn, transaction(conn):
@@ -225,75 +234,76 @@ def test_judge_abort_on_first_position(settings, outcome) -> None:
     assert len(jobs) == 5
 
     assert worker.process_judge_pending() == 0
-    assert judge.calls == 1  # партия снята на первой же отказавшей паре
+    assert judge.calls == 1  # the batch is aborted at the very first failed pair
     remaining = worker._pending_jobs("judge", "dedup", 10)
     assert [job["id"] for job in remaining] == [job["id"] for job in jobs]
     if outcome is SlotOutcome.AUTH:
-        assert worker._breakers["judge"].is_paused() is True  # гейт закроет партию
+        assert worker._breakers["judge"].is_paused() is True  # the gate will close the batch
 
 
 @pytest.mark.parametrize("outcome", WAIT_OUTCOMES, ids=lambda o: o.value)
 def test_title_abort_on_first_position(settings, outcome) -> None:
-    """Title-доген, wait-класс на первой позиции: снятие, названия целы (NULL)."""
+    """The title domain, the wait-class on the first position: the abort, the titles are intact (NULL)."""
     summarizer = OutcomeSummarizer(outcome, fail_at=frozenset({1}))
     worker = _make_worker(settings, summarizer)
     _save_notes(settings)
 
     assert worker.process_title_pending() == 0
-    assert len(summarizer.calls) == 1  # партия снята на первой же позиции
-    assert _titles(settings) == [None] * BATCH  # названия не потеряны — догонит back-off
+    assert len(summarizer.calls) == 1  # the batch is aborted at the very first position
+    assert _titles(settings) == [None] * BATCH  # the titles are not lost — the back-off will catch up
 
 
-# --- (в): EMPTY — партия ПРОДОЛЖАЕТСЯ ----------------------------------------
+# --- (c): EMPTY — the batch CONTINUES ------------------------------------------
 
 
 def test_summary_empty_outcome_continues_batch(settings) -> None:
-    """EMPTY не снимает партию (не wait-класс): позиция пропускается, партия идёт.
+    """EMPTY does not abort the batch (it is not a wait-class): the position is skipped, the batch goes on.
 
-    Фейк отказывает EMPTY на всех позициях: вызовов — по числу партии (все
-    позиции отработаны), каждая осталась pending по семантике EMPTY
-    (per-item `continue`; покрытие — разрыв слота после трёх отказов),
-    возврат 0.
+    The fake fails with EMPTY on all the positions: the number of the calls —
+    per the size of the batch (all the positions are processed), each stays
+    pending by the EMPTY semantics (the per-item `continue`; the coverage —
+    the slot gap after three failures), the return value is 0.
     """
     summarizer = OutcomeSummarizer(SlotOutcome.EMPTY, fail_at=frozenset({1, 2, 3}))
     worker = _make_worker(settings, summarizer)
     _save_notes(settings)
 
     assert worker.process_summary_pending() == 0
-    assert len(summarizer.calls) == BATCH  # партия НЕ снята — все позиции звались
-    assert _summary_statuses(settings) == ["pending"] * BATCH  # семантика EMPTY: pending
+    assert len(summarizer.calls) == BATCH  # the batch is NOT aborted — all the positions were called
+    assert _summary_statuses(settings) == ["pending"] * BATCH  # the EMPTY semantics: pending
 
 
-# --- (г): отказ не на первой позиции — сделанное засчитывается ---------------
+# --- (d): a failure not on the first position — the done work is counted -------
 
 
 def test_summary_abort_mid_batch_counts_done_then_drains(settings) -> None:
-    """TIMEOUT на третьей позиции: первые две записаны, возврат 2, хвост pending.
+    """TIMEOUT on the third position: the first two are written, the return value is 2, the tail is pending.
 
-    Сделанное засчитывается (как у миграции): возврат 2 — прогресс петли,
-    интервал сбрасывается. Хвост остаётся pending; «починили» сервис —
-    следующий прогон догоняет его без потерь (работа не теряется).
+    The done work is counted (as in the migration): the return value 2 — the
+    progress of the loop, the interval is reset. The tail stays pending; the
+    service is "fixed" — the next run catches it up without losses (the work
+    is not lost).
     """
     summarizer = OutcomeSummarizer(SlotOutcome.TIMEOUT, fail_at=frozenset({3}))
     worker = _make_worker(settings, summarizer)
     _save_notes(settings)
 
-    assert worker.process_summary_pending() == 2  # обработанные до отказа
-    assert len(summarizer.calls) == 3  # отказ — на последней позиции партии
+    assert worker.process_summary_pending() == 2  # the positions processed before the failure
+    assert len(summarizer.calls) == 3  # the failure — at the last position of the batch
     assert _summary_statuses(settings) == ["ok", "ok", "pending"]
 
-    summarizer.fail_outcome = None  # сервис вернулся
+    summarizer.fail_outcome = None  # the service returned
     summarizer.fail_at = frozenset()
-    assert worker.process_summary_pending() == 1  # хвост добран
-    assert _summary_statuses(settings) == ["ok"] * BATCH  # работа не потеряна
+    assert worker.process_summary_pending() == 1  # the tail is caught up
+    assert _summary_statuses(settings) == ["ok"] * BATCH  # the work is not lost
 
 
 def test_judge_abort_mid_batch_counts_done(settings) -> None:
-    """Judge, TIMEOUT на второй позиции партии: первая снята (done), возврат 1.
+    """Judge, TIMEOUT on the second position of the batch: the first is dropped (done), the return value is 1.
 
-    Верdict «НЕ ДУБЛЬ» по первой паре — работа снята и засчитана; вторая
-    пара отказала TIMEOUT — партия снята, хвост (в партии и за ней)
-    остался pending.
+    The "not a duplicate" verdict on the first pair — the job is dropped and
+    counted; the second pair failed with TIMEOUT — the batch is aborted, the
+    tail (in the batch and behind it) stayed pending.
     """
     notes = NoteService(settings, FailingEmbedder())
     for index in range(1, 7):
@@ -307,13 +317,13 @@ def test_judge_abort_mid_batch_counts_done(settings) -> None:
         judge=judge,
     )
     vectorized = 0
-    while (portion := worker.process_pending()) > 0:  # батч 3: две партии
+    while (portion := worker.process_pending()) > 0:  # batch 3: two batches
         vectorized += portion
     assert vectorized == 6
     with session(settings) as conn, transaction(conn):
         conn.execute("DELETE FROM worker_jobs WHERE note_id = 1")
 
-    assert worker.process_judge_pending() == 1  # первая работа снята, вторая отказала
+    assert worker.process_judge_pending() == 1  # the first job is dropped, the second failed
     assert judge.calls == 2
     with session(settings) as conn:
         rows = conn.execute(
@@ -321,9 +331,9 @@ def test_judge_abort_mid_batch_counts_done(settings) -> None:
             "AND kind = 'dedup' ORDER BY id"
         ).fetchall()
     assert [(row["note_id"], row["status"]) for row in rows] == [
-        (2, "done"),  # вердикт получен до отказа
-        (3, "pending"),  # TIMEOUT — партия снята
-        (4, "pending"),  # хвост партии не звался
-        (5, "pending"),  # за партией — следующий прогон
-        (6, "pending"),  # за партией — следующий прогон
+        (2, "done"),  # the verdict is received before the failure
+        (3, "pending"),  # TIMEOUT — the batch is aborted
+        (4, "pending"),  # the tail of the batch was not called
+        (5, "pending"),  # behind the batch — the next run
+        (6, "pending"),  # behind the batch — the next run
     ]

@@ -1,14 +1,14 @@
-"""История записей областей (№41, постановка no41-03).
+"""The history of the area records (№41, statement no41-03).
 
-Версии навыков (включая поля класса `extra`), глобального шаблона навыков
-(`skills_meta.instruction_template`, сущность `skill_template`, id 0), терминов
-и фактов о пользователе пишутся ТЕМ ЖЕ слоем истории, что и заметки
-(`record_initial`/`record_change`/`record_event`), и в ТОЙ ЖЕ транзакции, что
-и сама правка (FR-3.2…FR-3.6, FR-2.4, §13.5). `skills.version` — зеркало
-головной версии, его ведёт слой истории (§13.7). Служебные поля областей
-(`vector_status`, `term_norm`, `context_norm`) версий не создают (FR-4.2),
-авто-векторизация воркером — тем более. Вторая механика версионирования
-(`skill_versions`) снята: код её не наполняет, таблица оставлена legacy-слепком
+The versions of the skills (including the class fields `extra`), the global skill template
+(`skills_meta.instruction_template`, the entity `skill_template`, id 0), the terms
+and the user facts are written by the SAME history layer as the notes
+(`record_initial`/`record_change`/`record_event`), and in the SAME transaction as
+the edit itself (FR-3.2…FR-3.6, FR-2.4, §13.5). `skills.version` — the mirror
+of the head version, it is kept by the history layer (§13.7). The service fields of the areas
+(`vector_status`, `term_norm`, `context_norm`) create no versions (FR-4.2),
+and the auto-vectorization by the worker even less. The second versioning mechanics
+(`skill_versions`) is removed: the code does not fill it, the table is left as a legacy snapshot
 (§13.7).
 """
 
@@ -39,10 +39,10 @@ from app.storage.db import init_db, session
 
 @pytest.fixture
 def services() -> tuple[SkillsService, TermsService, UserFactsService]:
-    """Три сервиса областей над чистой БД и детерминированным кодировщиком."""
+    """Three area services over a clean DB and a deterministic encoder."""
     settings = get_settings()
     init_db(settings)
-    clear_seeded_skills(settings)  # пустой реестр навыков (id первого = 1)
+    clear_seeded_skills(settings)  # an empty skill registry (the first id = 1)
     return (
         SkillsService(settings, HashEmbedder(settings.embedding_dim)),
         TermsService(settings, HashEmbedder(settings.embedding_dim)),
@@ -51,7 +51,7 @@ def services() -> tuple[SkillsService, TermsService, UserFactsService]:
 
 
 def _skill_form(**overrides: Any) -> dict[str, Any]:
-    """Валидная форма навыка (как в tests/test_skills_service)."""
+    """A valid skill form (as in tests/test_skills_service)."""
     payload: dict[str, Any] = {
         "name": "Deploy the service",
         "description": "How to deploy this service",
@@ -63,7 +63,7 @@ def _skill_form(**overrides: Any) -> dict[str, Any]:
 
 
 def _versions(entity: str, entity_id: int) -> list[sqlite3.Row]:
-    """Все версии записи по возрастанию номера."""
+    """All the versions of a record in the ascending order of the number."""
     with session(get_settings()) as conn:
         return list(
             conn.execute(
@@ -75,7 +75,7 @@ def _versions(entity: str, entity_id: int) -> list[sqlite3.Row]:
 
 
 def _fields(entity: str, entity_id: int, version: int) -> dict[str, Any] | None:
-    """Реконструкция содержимого версии (цепочка дельт, §5.2)."""
+    """The reconstruction of the content of the version (the delta chain, §5.2)."""
     with session(get_settings()) as conn:
         return reconstruct(
             conn,
@@ -87,7 +87,7 @@ def _fields(entity: str, entity_id: int, version: int) -> dict[str, Any] | None:
 
 
 def _live(entity: str, entity_id: int) -> dict[str, Any]:
-    """Проекция живой строки области — эталон инварианта `current == last version`."""
+    """The projection of the live row of the area — the reference of the invariant `current == last version`."""
     with session(get_settings()) as conn:
         if entity == ENTITY_SKILL:
             row = conn.execute(
@@ -109,7 +109,7 @@ def _live(entity: str, entity_id: int) -> dict[str, Any]:
 
 
 def _skill_version(skill_id: int) -> int:
-    """`skills.version` — зеркало головной версии (§13.7)."""
+    """`skills.version` — the mirror of the head version (§13.7)."""
     with session(get_settings()) as conn:
         return int(
             conn.execute(
@@ -119,7 +119,7 @@ def _skill_version(skill_id: int) -> int:
 
 
 def _legacy_archive_count(skill_id: int) -> int:
-    """Строк в legacy-таблице `skill_versions` по навыку (ждём 0)."""
+    """The number of rows in the legacy table `skill_versions` for the skill (we expect 0)."""
     with session(get_settings()) as conn:
         return int(
             conn.execute(
@@ -129,13 +129,13 @@ def _legacy_archive_count(skill_id: int) -> int:
         )
 
 
-# --- навыки -----------------------------------------------------------------
+# --- skills -----------------------------------------------------------------
 
 
 def test_skill_create_baseline(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Создание навыка → v1 `baseline` с полной проекцией (включая `extra`)."""
+    """The creation of a skill → v1 `baseline` with the full projection (including `extra`)."""
     skills, _, _ = services
     extra = {"mode": "collaborative", "trigger": "on release"}
     created = skills.save(**_skill_form(extra=extra))
@@ -152,14 +152,14 @@ def test_skill_create_baseline(
         "example": None,
         "steps": "1) build; 2) ship; 3) verify",
         "text": "Run make deploy, then check /health.",
-        "extra": extra,  # поля класса — распарсенным объектом (§13.3)
+        "extra": extra,  # the class fields — as a parsed object (§13.3)
     }
 
 
 def test_skill_update_delta_and_version_mirror(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Правка навыка → дельта; `skills.version` == head; `changed` — реальные поля."""
+    """An edit of a skill → a delta; `skills.version` == head; `changed` — the real fields."""
     skills, _, _ = services
     skill_id = int(skills.save(**_skill_form())["id"])
     result = skills.save(**_skill_form(id=skill_id, name="Deploy the service v2"))
@@ -167,21 +167,21 @@ def test_skill_update_delta_and_version_mirror(
     rows = _versions(ENTITY_SKILL, skill_id)
     assert [int(row["version"]) for row in rows] == [1, 2]
     assert rows[1]["event"] == "content"
-    assert json.loads(rows[1]["changed"]) == ["name"]  # только реально изменившееся
+    assert json.loads(rows[1]["changed"]) == ["name"]  # only what really changed
     assert rows[1]["snapshot"] is None and rows[1]["delta"] is not None
     head = int(rows[-1]["version"])
-    assert _skill_version(skill_id) == head == 2  # зеркало головной версии
+    assert _skill_version(skill_id) == head == 2  # the mirror of the head version
     assert _fields(ENTITY_SKILL, skill_id, head) == _live(ENTITY_SKILL, skill_id)
 
 
 def test_skill_extra_removed_is_null(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Очистка `extra` → в дельте `null`; восстановление даёт `None`."""
+    """The cleanup of `extra` → `null` in the delta; the restore gives `None`."""
     skills, _, _ = services
     extra = {"mode": "autonomous", "fallbacks": "stop and report"}
     skill_id = int(skills.save(**_skill_form(extra=extra))["id"])
-    skills.save(**_skill_form(id=skill_id))  # extra не передан → поле снято
+    skills.save(**_skill_form(id=skill_id))  # extra is not passed → the field is removed
     rows = _versions(ENTITY_SKILL, skill_id)
     assert json.loads(rows[1]["changed"]) == ["extra"]
     assert json.loads(rows[1]["delta"]) == {"extra": None}
@@ -192,7 +192,7 @@ def test_skill_extra_removed_is_null(
 def test_skill_delete_event(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Мягкое удаление навыка → версия-событие `delete` (повтор — без версии)."""
+    """A soft deletion of the skill → a `delete` version-event (a repeat — no version)."""
     skills, _, _ = services
     skill_id = int(skills.save(**_skill_form())["id"])
     assert skills.delete(skill_id)["deleted"] is True
@@ -206,10 +206,10 @@ def test_skill_delete_event(
 def test_instruction_template_history(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Две правки шаблона → baseline + дельты; прошлая формулировка восстановима."""
+    """Two edits of the template → baseline + deltas; the former wording is restorable."""
     skills, _, _ = services
     before = _versions(ENTITY_SKILL_TEMPLATE, 0)
-    assert len(before) == 1 and before[0]["event"] == "baseline"  # сид init_db
+    assert len(before) == 1 and before[0]["event"] == "baseline"  # the init_db seed
     skills.set_instruction_template("First wording of the template.")
     skills.set_instruction_template("Second wording of the template.")
     rows = _versions(ENTITY_SKILL_TEMPLATE, 0)
@@ -225,13 +225,13 @@ def test_instruction_template_history(
     )
 
 
-# --- термины ----------------------------------------------------------------
+# --- terms ----------------------------------------------------------------
 
 
 def test_term_create_update_delete(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Термин: baseline при INSERT, дельта при «ключ совпал», событие при удалении."""
+    """A term: baseline on INSERT, a delta on "the key matched", an event on the deletion."""
     _, terms, _ = services
     created = terms.save("LSB", "проект", "LLM Second Brain — проект памяти.")
     term_id = int(created["id"])
@@ -243,7 +243,7 @@ def test_term_create_update_delete(
         "context": "проект",
         "definition": "LLM Second Brain — проект памяти.",
     }
-    # Ключ совпал: это правка смысла, не дубль → дельта.
+    # The key matched: this is an edit of the meaning, not a duplicate → a delta.
     updated = terms.save("LSB", "проект", "LLM Second Brain, редакция 2.")
     assert updated["updated"] is True and updated["id"] == term_id
     rows = _versions(ENTITY_TERM, term_id)
@@ -259,22 +259,22 @@ def test_term_create_update_delete(
 def test_term_near_context_refusal_no_version(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Мягкий отказ «близкий контекст» версий не создаёт (записи нет)."""
+    """A soft refusal "too close context" creates no versions (there is no record)."""
     _, terms, _ = services
     term_id = int(terms.save("МГУ", "студенты", "Университет.")["id"])
     assert len(_versions(ENTITY_TERM, term_id)) == 1
     refused = terms.save("МГУ", "студентам", "Другое определение.")
     assert refused["created"] is False and "too close" in refused["hint"]
-    assert len(_versions(ENTITY_TERM, term_id)) == 1  # версий не прибавилось
+    assert len(_versions(ENTITY_TERM, term_id)) == 1  # the versions did not grow
 
 
-# --- факты о пользователе ---------------------------------------------------
+# --- user facts ---------------------------------------------------
 
 
 def test_user_fact_create_update_delete(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Факт: baseline/дельта/событие; пустой PUT версии не создаёт."""
+    """A fact: baseline/delta/event; an empty PUT creates no version."""
     _, _, facts = services
     created = facts.save(
         name="Олег любит краткость", body="Краткие ответы без воды."
@@ -294,19 +294,19 @@ def test_user_fact_create_update_delete(
     assert _fields(ENTITY_USER_FACT, fact_id, 2) == _live(
         ENTITY_USER_FACT, fact_id
     )
-    facts.update(fact_id)  # пустой PUT (оба параметра «не передано»)
+    facts.update(fact_id)  # an empty PUT (both params "not passed")
     assert len(_versions(ENTITY_USER_FACT, fact_id)) == 2
     assert facts.delete(fact_id)["deleted"] is True
     assert _versions(ENTITY_USER_FACT, fact_id)[-1]["event"] == "delete"
 
 
-# --- служебные поля и общий инвариант ---------------------------------------
+# --- the service fields and the common invariant ---------------------------------------
 
 
 def test_area_service_fields_do_not_create_versions(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """`vector_status='pending'` и довекторизация воркером версий не создают (§13.3)."""
+    """`vector_status='pending'` and the vectorization by the worker create no versions (§13.3)."""
     skills, terms, facts = services
     settings = get_settings()
     skill_id = int(skills.save(**_skill_form())["id"])
@@ -319,9 +319,9 @@ def test_area_service_fields_do_not_create_versions(
         len(_versions(ENTITY_TERM, term_id)),
         len(_versions(ENTITY_USER_FACT, fact_id)),
     )
-    assert before == (1, 1, 1)  # только baseline
+    assert before == (1, 1, 1)  # only the baseline
     worker = BackgroundWorker(settings, HashEmbedder(settings.embedding_dim))
-    assert worker.process_pending_areas() >= 3  # все три записи довекторизованы
+    assert worker.process_pending_areas() >= 3  # all three records are vectorized
     with session(settings) as conn:
         for table, row_id in (
             ("skills", skill_id),
@@ -337,13 +337,13 @@ def test_area_service_fields_do_not_create_versions(
         len(_versions(ENTITY_TERM, term_id)),
         len(_versions(ENTITY_USER_FACT, fact_id)),
     )
-    assert after == before  # служебные изменения версий не создают
+    assert after == before  # the service changes create no versions
 
 
 def test_areas_chain_equals_live(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """Инвариант §13.3: `reconstruct(head)` == проекция живой строки (≥3 правки)."""
+    """The invariant §13.3: `reconstruct(head)` == the projection of the live row (≥3 edits)."""
     skills, terms, facts = services
     skill_id = int(skills.save(**_skill_form())["id"])
     for attempt in range(3):
@@ -362,7 +362,7 @@ def test_areas_chain_equals_live(
         (ENTITY_USER_FACT, fact_id),
     ):
         rows = _versions(entity, entity_id)
-        assert len(rows) == 4  # baseline + три дельты
+        assert len(rows) == 4  # the baseline + three deltas
         head = int(rows[-1]["version"])
         assert _fields(entity, entity_id, head) == _live(entity, entity_id)
 
@@ -370,10 +370,10 @@ def test_areas_chain_equals_live(
 def test_old_skill_versions_not_written(
     services: tuple[SkillsService, TermsService, UserFactsService]
 ) -> None:
-    """§13.7: вторая механика версионирования снята — `skill_versions` не пишется.
+    """§13.7: the second versioning mechanics is removed — `skill_versions` is not written.
 
-    Таблица оставлена legacy-слепком (решение владельца — в этом релизе её не
-    удалять), но код её не наполняет: правки навыка пишут только общую историю.
+    The table is left as a legacy snapshot (the owner's decision — it is not
+    deleted in this release), but the code does not fill it: a skill edit writes only the common history.
     """
     skills, _, _ = services
     skill_id = int(skills.save(**_skill_form())["id"])
@@ -381,4 +381,4 @@ def test_old_skill_versions_not_written(
     skills.save(**_skill_form(id=skill_id, name="Deploy the service v3"))
     skills.delete(skill_id)
     assert _legacy_archive_count(skill_id) == 0
-    assert len(_versions(ENTITY_SKILL, skill_id)) == 4  # baseline + 2 дельты + delete
+    assert len(_versions(ENTITY_SKILL, skill_id)) == 4  # the baseline + 2 deltas + delete

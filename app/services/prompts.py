@@ -34,7 +34,7 @@
 
     The contract guard: the final `judge_system` (built-in or from a file) MUST
     contain the "DUPLICATE" and "NOT DUPLICATE" markers - the dedup verdicts are
-    parsed by them (app/services/judge.py::_verdict), and a file without the
+    parsed by them (app/services/validators.py::validate_judge), and a file without the
     markers would silently kill dedup with parser failures. A violation - a fatal
     `ConfigError` at registry construction (the service start aborts with a
     readable message).
@@ -50,11 +50,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 
 from app.config import MAX_NOTE_CHARS_DEFAULT, ConfigError
-from app.services.decision import DECISION_KINDS, DecisionQuestion
+from app.services.decision import (
+    DECISION_KINDS,
+    THRESHOLD_MODES,
+    THRESHOLD_MODE_GATE,
+    DecisionQuestion,
+)
+from app.services.dedup_actions import JUDGE_ACTIONS_GROUP, QUESTION_NAMES
 
 
 def _build_decision_questions(
@@ -65,7 +72,11 @@ def _build_decision_questions(
             The validation is fatal (`ConfigError`, the `judge_system` markers
             precedent): an unknown `kind`, an empty name/text, a `choice` without
             labels or criteria, a name duplicate in a group, more questions in a group
-            than `DECISION_MAX_QUESTIONS`, a `threshold` outside 0..1. Returns
+            than `DECISION_MAX_QUESTIONS`, a `threshold` outside 0..1, an unknown
+            `threshold_mode` (LSBN-F-31: `gate` | `log`; a `threshold` on a `log`
+            question is legal and ignored by the gate). The `judge_actions` group
+            must carry exactly the four fixed questions (LSBN-F-31: the code rules
+            read the answers by name - a renamed subset breaks them). Returns
             `group -> tuple[DecisionQuestion]`.
 
     """
@@ -125,6 +136,15 @@ def _build_decision_questions(
                     raise ConfigError(
                         f"decision question «{name}»: threshold {value} is out of 0..1"
                     )
+            # LSBN-F-31: `gate` | `log`; an unknown value is a fatal wiring
+            # error (the `kind` precedent). A `threshold` next to `log` is
+            # legal and never applied (the gate short-circuits earlier).
+            threshold_mode = item.get("threshold_mode", THRESHOLD_MODE_GATE)
+            if threshold_mode not in THRESHOLD_MODES:
+                raise ConfigError(
+                    f"decision question «{name}»: unknown threshold_mode "
+                    f"«{threshold_mode}» — one of " + ", ".join(THRESHOLD_MODES)
+                )
             built.append(
                 DecisionQuestion(
                     name=name,
@@ -133,7 +153,19 @@ def _build_decision_questions(
                     labels=labels,
                     criteria=dict(criteria) if criteria else None,
                     threshold=float(threshold) if threshold is not None else None,
+                    threshold_mode=threshold_mode,
                 )
+            )
+        # LSBN-F-31: the multilabel judge group's composition is fixed by the
+        # code (dedup_actions.QUESTION_NAMES) - the built-in and a file
+        # override alike. A group without `complements` (a renamed/dropped
+        # question) cannot serve the action rules.
+        if str(group) == JUDGE_ACTIONS_GROUP and {
+            question.name for question in built
+        } != set(QUESTION_NAMES):
+            raise ConfigError(
+                f"decision questions group «{group}»: must contain exactly "
+                "the questions " + ", ".join(QUESTION_NAMES) + " (LSBN-F-31)"
             )
         result[str(group)] = tuple(built)
     return result
@@ -426,26 +458,33 @@ BUILTIN_PROMPTS: dict[str, str] = {
 # Editable: only these names are written to files (the hardwired - never).
 EDITABLE_PROMPTS: tuple[str, ...] = (
     "summary_system",
-    "summary_merge_system",
-    # The merge of the `operation` mode (release 3.9.0, LSBN-S-12): the prompt
-    # of the `parts-by-delimiter` contract - the operator's own file, like the
-    # other editable prompts (the legacy `summary_merge_system` belongs to the
-    # legacy JSON contract and is not reused here).
+    # The merge of the `operation` mode (release 3.9.0, LSBN-S-12): the
+    # prompt of the `parts-by-delimiter` contract - the operator's own
+    # file, like the other editable prompts.
     "summary_merge_system_delimiter",
-    "summary_split_system",
-    # The split of the `operation` mode (release 3.9.0, LSBN-S-11): the prompt
-    # of the `parts-by-delimiter` contract - the operator's own file, like the
-    # other editable prompts (the legacy `summary_split_system` belongs to the
-    # legacy JSON contract and is not reused here).
+    # The split of the `operation` mode (release 3.9.0, LSBN-S-11): the
+    # prompt of the `parts-by-delimiter` contract - the operator's own
+    # file, like the other editable prompts.
     "summary_split_system_delimiter",
     "judge_system",
+)
+
+# The legacy JSON-contract prompts (LSBN-S-21, 3.10.0, S-19d9): they left
+# the registry of the editable prompts - the contract of the operations of
+# the parts is ONE (`parts-by-delimiter`). The file that may lie in the
+# prompts dir is not read and not deleted (the live base keeps it) - the
+# operator gets a WARN.
+LEGACY_JSON_PROMPTS: tuple[str, ...] = (
+    "summary_merge_system",
+    "summary_split_system",
 )
 
 _PROMPT_FILE_SUFFIX = ".txt"
 
 # Version of the current prompt canon (seed stamp). Bumped on every canon
 # change of the editable prompts; used for auto-migration of untouched
-# legacy seeds (lsbdef-0006). The current canon is 3.9.0 (LSBN-S-11: the
+# legacy seeds (lsbdef-0006). The current canon is 3.10.0 (LSBN-S-21, S-19d9: the legacy JSON-contract
+# prompts left the registry of the editable prompts; LSBN-S-11: the
 # editable `summary_split_system_delimiter` — the split prompt of the
 # `parts-by-delimiter` contract; the earlier canon is 3.4.1 (LSBN-F-22 M2: the
 # editable `summary_split_system` - splitting a long note into a list of
@@ -455,7 +494,7 @@ _PROMPT_FILE_SUFFIX = ".txt"
 # seeds goes through the current-canon comparison (_should_migrate) - the
 # in-text limit number now comes from settings, and a MAX_NOTE_CHARS change
 # rewrites the seed without a stamp bump (LSBN-T-26).
-SEED_VERSION = "3.9.0"
+SEED_VERSION = "3.10.0"
 
 # Name of the seed-stamp sidecar file in prompts_dir: version + SHA-256 of
 # the seeded content per editable prompt.
@@ -526,6 +565,68 @@ BUILTIN_DECISION_QUESTIONS: dict[str, tuple[dict, ...]] = {
             "criteria": {
                 "true": "both texts carry the same fact with matching details",
                 "false": "the texts differ in facts, details or intent",
+            },
+        },
+    ),
+    # LSBN-F-31: the multilabel judge - four `noul` questions about a pair,
+    # ALL in the `log` threshold mode (the probabilities rank the day's pairs;
+    # no gate - an "uncertain" answer must not kill the call). The composition
+    # is validated against dedup_actions.QUESTION_NAMES; the file
+    # `decision_questions.json` overrides the group WHOLE (like `judge`),
+    # keeping the same four names. The texts are EN, impersonal.
+    "judge_actions": (
+        {
+            "name": "same_entity",
+            "text": (
+                "Are TEXT 1 and TEXT 2 about the same entity or topic - the "
+                "same subject matter, not merely a related one?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "both texts are about the same entity or topic",
+                "false": "the texts are about different entities or topics",
+            },
+        },
+        {
+            "name": "facts_match",
+            "text": (
+                "Do the two texts state the same facts - matching details, "
+                "numbers, dates, statuses or configs restated in other words "
+                "rather than new ones?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "both texts carry the same facts with matching details",
+                "false": "each text carries facts the other does not",
+            },
+        },
+        {
+            "name": "contradicts",
+            "text": (
+                "Do the two texts contradict each other - does one state a "
+                "fact the other denies (a different value, status, date or "
+                "outcome)?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "a fact stated by one text is denied by the other",
+                "false": "no fact of one text is denied by the other",
+            },
+        },
+        {
+            "name": "complements",
+            "text": (
+                "Does one text add essential facts the other lacks, so that "
+                "together they cover more than either does alone?"
+            ),
+            "kind": "noul",
+            "threshold_mode": "log",
+            "criteria": {
+                "true": "one text adds essential facts absent from the other",
+                "false": "neither text adds essential facts to the other",
             },
         },
     ),
@@ -763,6 +864,18 @@ class PromptRegistry:
         assert directory is not None
         directory.mkdir(parents=True, exist_ok=True)
         meta = self._read_meta()
+        # LSBN-S-21 (3.10.0, S-19d9): the legacy JSON-contract prompts left
+        # the registry - the file that may lie in the prompts dir is NOT
+        # read and NOT deleted; the operator is told that its edit has no
+        # effect any more.
+        for legacy_name in LEGACY_JSON_PROMPTS:
+            legacy_path = self._file_path(legacy_name)
+            if legacy_path.exists():
+                logging.getLogger("app").warning(
+                    f"the prompt file {legacy_name}.txt is not used any more "
+                    "(the JSON contract is gone) - its edit has no effect",
+                    extra={"prompt": legacy_name},
+                )
         for name in EDITABLE_PROMPTS:
             path = self._file_path(name)
             if not path.exists():
@@ -784,6 +897,12 @@ class PromptRegistry:
             # Operator-edited / current file wins.
             self._texts[name] = content
             self._file_overrides.add(name)
+        # LSBN-S-21 (3.10.0, S-19d9): the names that left the registry are
+        # dropped from the stamp - the legacy JSON-contract prompts are not
+        # editable any more (the file on the live base stays untouched).
+        for stale in list(meta["files"]):
+            if stale not in EDITABLE_PROMPTS:
+                meta["files"].pop(stale, None)
         meta["seed_version"] = SEED_VERSION
         self._write_meta(meta)
 
@@ -844,7 +963,7 @@ class PromptRegistry:
     def _validate_judge_markers(self) -> None:
         """The final judge_system must contain the "DUPLICATE" and "NOT DUPLICATE" markers.
 
-                    The dedup verdicts are parsed by these markers (judge._verdict: first
+                    The dedup verdicts are parsed by these markers (validators.validate_judge: first
                     "NOT DUPLICATE", then "DUPLICATE"). A prompt without the markers would
                     give the parser no verdict at all - dedup would silently stall on
                     refusals. Fatal.
@@ -867,7 +986,7 @@ class PromptRegistry:
                 "judge_system prompt is missing verdict marker(s): "
                 + " and ".join(missing)
                 + f" (source: {origin}). Dedup verdicts are parsed by these "
-                "markers (judge._verdict); without them dedup would silently "
+                "markers (validators.validate_judge); without them dedup would silently "
                 "stall on parser failures. Restore both markers — DUPLICATE "
                 "and NOT DUPLICATE — in the text. To re-seed from the built-in "
                 "default, delete the file and restart; or edit it to add both "
@@ -883,9 +1002,108 @@ class PromptRegistry:
                     bundle.
 
         """
+        negative, positive = JUDGE_MARKERS
         missing: list[str] = []
-        if "NOT DUPLICATE" not in text:
-            missing.append("NOT DUPLICATE")
-        if "DUPLICATE" not in text.replace("NOT DUPLICATE", ""):
-            missing.append("DUPLICATE")
+        if negative not in text:
+            missing.append(negative)
+        if positive not in text.replace(negative, ""):
+            missing.append(positive)
         return missing
+
+
+# --- Repair claim templates (release 3.10.0, LSBN-F-39 / E-2, spec 6.3) ------
+#
+# The Russian user-facing texts of the repair claims live ONLY here, as string
+# constants (the language checker reads comments and docstrings, not string
+# constants). The numbers are substituted by validators.format_claim at claim
+# time; one claim per repair round - by the FIRST violation of the list; one
+# and the same violation always yields the same text (FR-39.7).
+
+#: The dedup judge's verdict markers - the ONE source shared by the judge
+#: prompt guard (`PromptRegistry._missing_judge_markers`) and the judge
+#: validator (OQ-7: the validator must not carry the markers itself). The
+#: order matters: [0] is the NEGATIVE verdict marker, [1] the positive one.
+JUDGE_MARKERS: tuple[str, str] = ("NOT DUPLICATE", "DUPLICATE")
+
+CLAIM_EMPTY = "Ответ пустой. Дай ответ по заданию."
+CLAIM_EMPTY_WITH_THINKING = (
+    "Ответ пустой: рассуждение — не ответ ({n} симв.). Дай готовый ответ по заданию."
+)
+CLAIM_TOO_LONG = (
+    "Ответ {got} символов, лимит {need} — сократи на {delta}, сохранив все факты. "
+    "Пиши на языке заметки."
+)
+CLAIM_TOO_MANY_WORDS = "{got} слов, максимум {need} — сократи до {need} слов."
+CLAIM_WRONG_LANGUAGE = (
+    "Ответ не на языке заметки: доля букв её алфавита {got}, нужно больше {need}. "
+    "Перепиши на языке заметки; термины и имена оставь как в заметке."
+)
+CLAIM_NO_PARTS = (
+    "В ответе нет ни одной части. Раздели ответ на части строкой-разделителем "
+    "{delimiter}."
+)
+CLAIM_PART_TOO_LONG = "Часть {n} — {len} симв., лимит {need}, раздели."
+CLAIM_PARTS_TAIL = "Остальные части не меняй."
+CLAIM_PARTS_MORE = "…и ещё в {n} частях та же проблема."
+CLAIM_TOO_MANY_PARTS = (
+    "{got} частей, допустимо не более {need} — изложи факты плотнее."
+)
+CLAIM_SHORT_PART = "Часть {n} — {len} симв., минимум {need} — укрупни части."
+CLAIM_LOW_COVERAGE = (
+    "Покрытие {got}, нужно не ниже {need} — верни потерянные факты, "
+    "имена, числа и даты."
+)
+CLAIM_NOT_JSON = (
+    "Ответ не JSON. Ответь одним JSON-объектом с ключами hint_path и confidence."
+)
+CLAIM_BAD_SCHEMA = (
+    "В JSON нет ключей: {missing}. Ответь JSON-объектом с ключами "
+    "hint_path и confidence."
+)
+CLAIM_BAD_CONFIDENCE = "confidence = {got}, допустимо от 0 до 1."
+CLAIM_BAD_PATH = (
+    "Путь «{path}» нет в списке узлов. Возьми путь из списка "
+    "({nodes}, всего {count}) или null."
+)
+CLAIM_BAD_PATH_NO_NODES = "список узлов пуст"
+CLAIM_TOO_MANY_SENTENCES = (
+    "Описание длиннее 2 предложений: {got}, максимум {need} — сократи."
+)
+CLAIM_TITLE_FORMAT_MD = "Убери markdown из заголовка: найдено {got}."
+CLAIM_TITLE_FORMAT_QUOTES = "Убери кавычки из заголовка: найдено {got}."
+CLAIM_TITLE_FORMAT_BOTH = "Убери markdown и кавычки из заголовка: найдено {got}."
+CLAIM_DESCRIBE_FORMAT = "Убери списки и заголовки из описания: найдено {got}."
+CLAIM_BAD_MARKER = "Маркер не из набора. Нужен ровно один: {set}."
+CLAIM_MISSING_PATH = "MERGE без пути. Ответь: MERGE <путь>."
+CLAIM_FORMAT_MARKERS = "Кроме маркера есть текст ({got} симв.). Ответь только маркером."
+CLAIM_FORMAT_COMMANDS = (
+    "Нужна ровно одна команда, найдено {got}. Ответь только одной командой."
+)
+CLAIM_FORMAT_OUTSIDE = "Кроме команды есть текст. Ответь только командой."
+
+#: kind -> the claim template. The `format` kind has three operation variants
+#: (title, describe, the marker commands) - the dispatch lives in
+#: validators._format_variant_claim.
+CLAIM_TEMPLATES: dict[str, str] = {
+    "empty": CLAIM_EMPTY,
+    "empty_with_thinking": CLAIM_EMPTY_WITH_THINKING,
+    "too_long": CLAIM_TOO_LONG,
+    "too_many_words": CLAIM_TOO_MANY_WORDS,
+    "wrong_language": CLAIM_WRONG_LANGUAGE,
+    "no_parts": CLAIM_NO_PARTS,
+    "part_too_long": CLAIM_PART_TOO_LONG,
+    "too_many_parts": CLAIM_TOO_MANY_PARTS,
+    "short_part": CLAIM_SHORT_PART,
+    "low_coverage": CLAIM_LOW_COVERAGE,
+    "not_json": CLAIM_NOT_JSON,
+    "bad_schema": CLAIM_BAD_SCHEMA,
+    "bad_confidence": CLAIM_BAD_CONFIDENCE,
+    "bad_path": CLAIM_BAD_PATH,
+    "too_many_sentences": CLAIM_TOO_MANY_SENTENCES,
+    "bad_marker": CLAIM_BAD_MARKER,
+    "missing_path": CLAIM_MISSING_PATH,
+}
+
+#: The stub of an empty assistant turn in the repair thread (design 4.3, P-12):
+#: a truly empty assistant message can break a provider's chat template.
+EMPTY_ANSWER_STUB = "(пустой ответ)"

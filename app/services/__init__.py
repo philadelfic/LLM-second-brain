@@ -9,18 +9,18 @@
     `memory_namespaces`; NoteService/SearchService keep their own registry for
     write validation and output filters); ClassificationService — background
     grooming of default notes (Step 4).
-    Phase 11: three LLM slot clients are wired here too — one per slot
-    embedding/summary/judge (`LLMClient` per SlotSpec from Settings, decision #1);
-    the structure judge and the description generator share their slots' clients,
-    and the startup provider check (main.py, decision #5) walks the same clients
-    (`Services.llm_embedding/llm_summary/llm_judge`). Prompts are injected into
+    LSBN-S-21 (3.10.0): the clients of the OPERATIONS are wired here (one per
+    operation of the registry, `SlotSpec.for_operation`) and the client of the
+    decision slot; the startup provider check (main.py, decision #5) walks the
+    same clients (`Services.operation_clients`). The clients of the slot GROUPS
+    are GONE: the group layer is out of the chain. Prompts are injected into
     the clients by a single `PromptRegistry` (decision #7: system prompts are
     editable with file overrides, user templates are baked in).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.config import Settings
 from app.services.backup import BackupService
@@ -38,7 +38,7 @@ from app.services.logs import LogsService
 from app.services.migration import MigrationService
 from app.services.namespaces import NamespaceService
 from app.services.notes import NoteService
-from app.services.operations import OPERATIONS
+from app.services.operations import OPERATION_NAMES
 from app.services.promotion import DescriptionService, PromotionService, StructureJudgeService
 from app.services.prompts import PromptRegistry
 from app.services.search import SearchService
@@ -83,12 +83,13 @@ __all__ = [
 class Services:
     """Service container; assembled once at application startup.
 
-            `llm_embedding/llm_summary/llm_judge` — clients of the three LLM slots
-            (decision #1): consumers share the client of their slot, and the startup
-            provider check (main.py, decision #5) walks the same clients. The fields
-            are optional (None) only for test DI builds where services are replaced
-            with fakes without clients: the startup check of such a build is a
-            stub (brief §3).
+            `operation_clients` — the clients of the OPERATIONS (LSBN-S-21,
+            3.10.0): one per operation of the registry, built from its own env
+            (`SlotSpec.for_operation`). Consumers share the client of their
+            operation, and the startup provider check (main.py, decision #5)
+            walks the same clients. The dictionary is empty only in the test DI
+            builds without clients (the startup check of such a build is a
+            stub, brief §3).
     """
 
     notes: NoteService
@@ -121,9 +122,12 @@ class Services:
     # `AREA_LOGS_ENABLED` gates only the MCP surface and the background. `embedding` —
     # shared slot instance (the write path never calls it; assembly point for search 03).
     logs: LogsService | None = None
-    llm_embedding: LLMClient | None = None  # embedding slot client (Phase 11, decision #5)
-    llm_summary: LLMClient | None = None  # summary slot client (summarize/merge/classify/describe)
-    llm_judge: LLMClient | None = None  # judge slot client (dedup + structure judge)
+    # LSBN-S-19 (3.10.0): the clients of the OPERATIONS (the registry of the
+    # release 3.9.0) — the startup check walks them (each operation has its own
+    # env and its own address). The dictionary is empty only in the test DI
+    # builds without clients (the startup check of such a build is a stub,
+    # brief §3).
+    operation_clients: dict[str, LLMClient] = field(default_factory=dict)
     # LSBN-F-12 (3.2.0): the decision slot — client (/v1/systemone) and decision service.
     # The pair is built ONLY when settings.decision_enabled is on (symmetric with the area
     # flags): a disabled slot is None, consumers fall back to the generative path.
@@ -171,18 +175,14 @@ def build_services(
         # validation limit and the migration target (one number — one place).
         max_note_chars=settings.max_note_chars,
     )
-    # Slot clients — one per slot (decision #1); slot services share them, and
-    # the startup provider check walks the same clients (decision #5).
-    llm_embedding = LLMClient(SlotSpec.for_embedding(settings))
-    llm_summary = LLMClient(SlotSpec.for_summary(settings))
-    llm_judge = LLMClient(SlotSpec.for_judge(settings))
     # Operation clients (LSBN-F-34): flat env `<OPERATION>_<FIELD>` (chain:
-    # operation env → slot env → default) on top of slot groups. Identical specs
-    # (operations without overrides) share one HTTP pool — the client layout
-    # changes only where the operator overrode the model.
+    # operation env → the code default of the operation) — the group layer does
+    # not take part (LSBN-S-21, 3.10.0). Identical specs (operations without
+    # overrides) share one HTTP pool — the client layout changes only where
+    # the operator overrode the model.
     operation_clients: dict[str, LLMClient] = {}
     by_spec: dict[SlotSpec, LLMClient] = {}
-    for operation in OPERATIONS:
+    for operation in OPERATION_NAMES:
         spec, _sources = SlotSpec.for_operation(operation, settings)
         client = by_spec.get(spec)
         if client is None:
@@ -256,9 +256,9 @@ def build_services(
             settings, llm=operation_clients["classify"], registry=registry, decider=decision
         ),
         promotion=promotion,
-        llm_embedding=llm_embedding,
-        llm_summary=llm_summary,
-        llm_judge=llm_judge,
+        # LSBN-S-19: the startup check walks the clients of the operations
+        # (their own env, their own address).
+        operation_clients=operation_clients,
         llm_decision=llm_decision,
         decision=decision,
         # 3.0.0 substrate: skills area service (lsb-0007-01); embedding — shared

@@ -1,9 +1,10 @@
-"""Тесты MCP-поверхности (Фаза 1, Шаг 3) — против живого uvicorn-сервера.
+"""The MCP surface tests (Phase 1, Step 3) — against a live uvicorn server.
 
-ARCHITECTURE §7 «MCP-поверхность»: handshake (включая поле instructions),
-tools/list → все 13 (8 ручек заметок/узлов + 5 области навыков, lsb-0007-03),
-вызовы реальным MCP-клиентом, негативы токена, кастомный MCP_PATH. Сервер
-поднимается в subprocess на отдельных портах.
+ARCHITECTURE §7 "the MCP surface": the handshake (including the
+instructions field), tools/list → all 34 (8 note/node tools + 9 comment/
+logs/history + 5 skills area, lsb-0007-03), the calls by a real MCP client,
+the token negatives, a custom MCP_PATH. The server is raised in a subprocess
+on separate ports.
 """
 
 from __future__ import annotations
@@ -42,32 +43,39 @@ from app.transport.mcp import (
 from tests.conftest import TEST_ENV
 
 
-# 3.4.1 (LSBN-T-26): тексты с числом лимита собираются функциями от
-# настроек — здесь сборка от значений тестового окружения (роль прежних
-# констант; число приходит из Settings, не литерал).
+# 3.4.1 (LSBN-T-26): the texts carrying the limit number are assembled by
+# the functions over the settings — here the assembly is over the test
+# environment values (the role of the former constants; the number comes
+# from Settings, not a literal).
 SERVER_INSTRUCTIONS = server_instructions(get_settings().max_note_chars)
 TOOL_DESCRIPTIONS = tool_descriptions(get_settings().max_note_chars)
 
 TOKEN = TEST_ENV["MCP_AUTH_TOKEN"]
-# Порты — уникальные на xdist-воркера (PYTEST_XDIST_WORKER = "gw<N>"; вне xdist
-# переменной нет → индекс 0, порты прежние). Session-фикстуры ниже под xdist
-# живут per-worker: фиксированные порты сталкивались между воркерами (тесты
-# коннектились к чужому серверу/БД). Шаг 4 = 3 порта этого файла + 1 слот
-# module-фикстуре test_logging.py, чтобы и между файлами порты не пересекались.
+# The ports are unique per xdist worker (PYTEST_XDIST_WORKER = "gw<N>";
+# outside xdist the variable is absent → index 0, the former ports). The
+# session fixtures below live per-worker under xdist: the fixed ports
+# collided between the workers (the tests connected to a foreign server/DB).
+# Step 4 = 3 ports of this file + 1 slot for the module fixture of
+# test_logging.py, so the ports do not collide between the files either.
+# LSBN-D-28: the chunk server port was 18768 — the same as test_logging.py
+# (LOG_SERVER_PORT = 18768 + 4*worker): the files shared the port, the
+# module fixture of test_logging answered /health with a FOREIGN server and
+# its own subprocess fell on the bind. The chunk server is moved into a
+# separate range.
 _XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "")
 _WORKER_INDEX = int(_XDIST_WORKER[2:]) if _XDIST_WORKER else 0
 PORT_STRIDE = 4
 SERVER_PORT = 18765 + PORT_STRIDE * _WORKER_INDEX
 CUSTOM_PORT = 18766 + PORT_STRIDE * _WORKER_INDEX
 NS_PORT = 18767 + PORT_STRIDE * _WORKER_INDEX
-CHUNK_PORT = 18768 + PORT_STRIDE * _WORKER_INDEX
+CHUNK_PORT = 18900 + PORT_STRIDE * _WORKER_INDEX
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _start_server(port: int, extra_env: dict[str, str]) -> Iterator[str]:
-    """Поднять uvicorn в subprocess и дождаться готовности /health."""
+    """Raise uvicorn in a subprocess and wait for the /health readiness."""
     env = {**os.environ, **TEST_ENV, "PORT": str(port), **extra_env}
-    log = tempfile.NamedTemporaryFile(  # noqa: SIM115 — закрывается ниже
+    log = tempfile.NamedTemporaryFile(  # noqa: SIM115 — closed below
         mode="w+", prefix=f"second-brain-test-{port}-", suffix=".log", delete=False
     )
     process = subprocess.Popen(
@@ -103,29 +111,30 @@ def _start_server(port: int, extra_env: dict[str, str]) -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def server_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Сервер с настройками по умолчанию (MCP_PATH=/mcp, своя БД)."""
+    """A server with the default settings (MCP_PATH=/mcp, its own DB)."""
     db = tmp_path_factory.mktemp("mcp-server") / "notes.db"
     yield from _start_server(SERVER_PORT, {"DB_PATH": str(db)})
 
 
 @pytest.fixture(scope="session")
 def custom_path_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Сервер с переопределённым MCP_PATH=/memory (и своей БД)."""
+    """A server with an overridden MCP_PATH=/memory (and its own DB)."""
     db = tmp_path_factory.mktemp("mcp-custom") / "notes.db"
     yield from _start_server(CUSTOM_PORT, {"MCP_PATH": "/memory", "DB_PATH": str(db)})
 
 
 @pytest.fixture(scope="session")
 def ns_db(tmp_path_factory: pytest.TempPathFactory) -> str:
-    """Отдельная БД для namespace-тестов (изоляция от общей памяти)."""
+    """A separate DB for the namespace tests (the isolation from the common memory)."""
     return str(tmp_path_factory.mktemp("mcp-ns") / "notes.db")
 
 
 @pytest.fixture(scope="session")
 def chunk_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
-    """Сервер с мелким окном чанка: многочанковая заметка умещается в мягкий
-    лимит NOTE_TEXT_LIMIT (LSBN-S-1) — дефолтные 1024 токена требуют текст
-    заметно длиннее 1500 символов, что мягкий лимит больше не разрешает."""
+    """A server with a small chunk window: a multi-chunk note fits the soft
+    NOTE_TEXT_LIMIT (LSBN-S-1) — the default 1024 tokens require a text
+    noticeably longer than 1500 chars, which the soft limit no longer
+    allows."""
     db = tmp_path_factory.mktemp("mcp-chunk") / "notes.db"
     yield from _start_server(
         CHUNK_PORT,
@@ -140,13 +149,14 @@ def chunk_url(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
 
 @pytest.fixture(scope="session")
 def ns_url(ns_db: str) -> Iterator[str]:
-    """Сервер с дефолтным MCP_PATH=/mcp и своей (namespace-изолированной) БД."""
+    """A server with the default MCP_PATH=/mcp and its own (namespace-isolated) DB."""
     yield from _start_server(NS_PORT, {"DB_PATH": ns_db})
 
 
 def _register_namespace(db_path: str, path: str, description: str) -> None:
-    """Зарегистрировать узел прямо в БД namespace-сервера (операторская ручка
-    REST появится в Шаге 6; для MCP-теста реестр наполняем напрямую)."""
+    """Register a node right in the DB of the namespace server (the operator
+    REST handle will come in Step 6; for the MCP test we fill the registry
+    directly)."""
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             "INSERT OR IGNORE INTO namespaces (path, description) VALUES (?, ?)",
@@ -156,7 +166,7 @@ def _register_namespace(db_path: str, path: str, description: str) -> None:
 
 @asynccontextmanager
 async def connect(base_url: str, path: str = "/mcp", token: str | None = TOKEN) -> AsyncIterator[ClientSession]:
-    """Подключиться к MCP-эндпоинту и выполнить initialize."""
+    """Connect to the MCP endpoint and run initialize."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     http_client = create_mcp_http_client(headers=headers)
     async with streamable_http_client(f"{base_url}{path}", http_client=http_client) as streams:
@@ -170,23 +180,23 @@ class TestHandshake:
     async def test_initialize_delivers_server_info_and_instructions(
         self, server_url: str
     ) -> None:
-        """Handshake: имя сервера и полный текст instructions (ARCH §5.1)."""
+        """The handshake: the server name and the full instructions text (ARCH §5.1)."""
         headers = {"Authorization": f"Bearer {TOKEN}"}
         async with streamable_http_client(
             f"{server_url}/mcp", http_client=create_mcp_http_client(headers=headers)
         ) as streams, ClientSession(*streams) as session:
             result = await session.initialize()
         assert result.server_info.name == SERVER_NAME
-        # Фаза 10: инструкции = база + правило неймспейсов + карта реестра
-        # (§5.7, слой 1 ориентирования). База — префикс; карта зависит от
-        # реестра на момент сборки.
+        # Phase 10: the instructions = the base + the namespace rule + the
+        # registry map (§5.7, the orientation layer 1). The base is the
+        # prefix; the map depends on the registry at the assembly moment.
         assert result.instructions.startswith(SERVER_INSTRUCTIONS)
         assert "Node map (path: description)" in result.instructions
-        assert result.protocol_version  # версия согласована при handshake
+        assert result.protocol_version  # the version is agreed at the handshake
 
     @pytest.mark.asyncio
     async def test_health_open_on_live_server(self, server_url: str) -> None:
-        """Интеграция каркаса: /health живого сервера доступен без токена."""
+        """The framework integration: /health of the live server is reachable without a token."""
         response = httpx.get(f"{server_url}/health")
         assert response.status_code == 200
         assert response.json()["status"] == "ok"
@@ -195,9 +205,9 @@ class TestHandshake:
 class TestToolsList:
     @pytest.mark.asyncio
     async def test_thirty_one_tools(self, server_url: str) -> None:
-        """№12 (no12-02) + no24-02 + LSBN-F-10 (f10-02/03): поверхность = 8 ручек
-        заметок/узлов (+ memory_comment_search = 9) + 1 предупреждения + 5
-        навыков + 5 user + 3 terms + 2 общих ручки чтения истории + 6 логов."""
+        """No. 12 (no12-02) + no24-02 + LSBN-F-10 (f10-02/03): the surface = 8
+        note/node tools (+ memory_comment_search = 9) + 1 warnings + 5
+        skills + 5 user + 3 terms + 2 common history reading tools + 6 logs."""
         async with connect(server_url) as session:
             tools = await session.list_tools()
         assert len(tools.tools) == 34
@@ -207,7 +217,7 @@ class TestToolsList:
     async def test_descriptions_are_canonical_teaching_texts(
         self, server_url: str
     ) -> None:
-        """description каждого инструмента — дословно текст ARCHITECTURE §5.2."""
+        """The description of every tool is the verbatim ARCHITECTURE §5.2 text."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         for name, description in TOOL_DESCRIPTIONS.items():
@@ -215,7 +225,7 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_search_schema(self, server_url: str) -> None:
-        """Контракт FR-1: query обязателен (1..512), top_k 1..20, дефолт из env."""
+        """The FR-1 contract: query is required (1..512), top_k 1..20, the default from the env."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         schema = tools["memory_search"].input_schema
@@ -229,10 +239,11 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_list_schema(self, server_url: str) -> None:
-        """Контракт FR-1/FR-2 (lsb-0013-02): limit 1..20 (дефолт 20), offset ≥ 0.
+        """The FR-1/FR-2 contract (lsb-0013-02): limit 1..20 (the default 20), offset ≥ 0.
 
-        Верхнюю границу схема НЕ объявляет: её проверяет сервис — иначе
-        limit=50 давал бы schema-error вместо мягкого отказа с hint.
+        The schema does NOT declare the upper bound: the service checks it —
+        otherwise limit=50 would give a schema-error instead of a soft
+        refusal with a hint.
         """
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
@@ -246,10 +257,10 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_get_schema_batch(self, server_url: str) -> None:
-        """Контракт FR-3 (lsb-0003): ids — список 1..20 (MAX_GET_BATCH),
-        id — алиас; query/chunk/limit — чтение чанка; F-13 (3.4.0) добавляет
-        `budget_chars`; F-16 (3.4.0) — карту окружения `map*` — все
-        опциональны."""
+        """The FR-3 contract (lsb-0003): ids — a list of 1..20
+        (MAX_GET_BATCH), id — an alias; query/chunk/limit — the chunk
+        reading; F-13 (3.4.0) adds `budget_chars`; F-16 (3.4.0) — the
+        neighborhood map `map*` — all optional."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         schema = tools["memory_get"].input_schema
@@ -268,22 +279,23 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_save_update_schema(self, server_url: str) -> None:
-        """Контракты FR-4/FR-5 + M1/M2 (3.4.0): maxLength текста — дефолт
-        MAX_NOTE_CHARS (1500); text в save стал опционален (default "") ради
-        массива `notes` (F-23, п. 3) — 1..SAVE_NOTES_MAX (20) самодостаточных
-        заметок одним вызовом, обязательных аргументов в save нет; title
-        (Фаза 11, решение №9) — опционален в схеме: отказ за сервисом
-        (fail+hint «set a title ≤5 words»), не схемой. lsb-0004-01: text в
-        memory_update опционален — обязателен только id.
+        """The FR-4/FR-5 + M1/M2 contracts (3.4.0): the text maxLength — the
+        MAX_NOTE_CHARS default (1500); text in save became optional (the
+        default "") for the sake of the `notes` array (F-23, item 3) —
+        1..SAVE_NOTES_MAX (20) self-sufficient notes by one call, save has
+        no required arguments; title (Phase 11, decision no. 9) — optional
+        in the schema: the refusal belongs to the service (fail+hint "set a
+        title ≤5 words"), not the schema. lsb-0004-01: text in
+        memory_update is optional — only id is required.
         """
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         save_schema = tools["memory_save"].input_schema
         save_text = save_schema["properties"]["text"]
-        # 3.4.1 (LSBN-T-26): maxLength — из настроек окружения
+        # 3.4.1 (LSBN-T-26): the maxLength — from the environment settings
         assert save_text["maxLength"] == get_settings().max_note_chars
-        assert save_text["default"] == ""  # text необязателен (M2: notes)
-        assert save_schema.get("required") is None  # text или notes — любой
+        assert save_text["default"] == ""  # text is optional (M2: notes)
+        assert save_schema.get("required") is None  # text or notes — either
         notes = save_schema["properties"]["notes"]["anyOf"][0]
         assert notes["type"] == "array"
         assert notes["minItems"] == 1
@@ -294,8 +306,8 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_namespace_params_in_schemas(self, server_url: str) -> None:
-        """§5.7: namespace в save/update (save default), search/list +
-        namespace_exact; delete без namespace (по id)."""
+        """§5.7: namespace in save/update (the save default), search/list +
+        namespace_exact; delete without a namespace (by id)."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         assert tools["memory_save"].input_schema["properties"]["namespace"]["default"] is None
@@ -311,8 +323,9 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_memory_save_default_namespace_in_schema(self, server_url: str) -> None:
-        """№28: дефолт `namespace` в схеме save — None (не «default»):
-        «не передан» отличим от явного узла и даёт подсказку узла."""
+        """No. 28: the `namespace` default in the save schema — None (not
+        "default"): "not passed" is distinguishable from an explicit node
+        and gives the node hint."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         namespace = tools["memory_save"].input_schema["properties"]["namespace"]
@@ -320,16 +333,16 @@ class TestToolsList:
 
     @pytest.mark.asyncio
     async def test_search_schema_mode(self, server_url: str) -> None:
-        """FR-3.1: mode в схеме memory_search, дефолт 'semantic', опционален."""
+        """FR-3.1: mode in the memory_search schema, the 'semantic' default, optional."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         schema = tools["memory_search"].input_schema
-        assert schema["required"] == ["query"]  # mode не обязателен
+        assert schema["required"] == ["query"]  # mode is not required
         assert schema["properties"]["mode"]["default"] == "semantic"
 
     @pytest.mark.asyncio
     async def test_list_schema_detail(self, server_url: str) -> None:
-        """FR-4.1: detail в схеме memory_list; F-13 (3.4.0): дефолт 'titles'."""
+        """FR-4.1: detail in the memory_list schema; F-13 (3.4.0): the 'titles' default."""
         async with connect(server_url) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
         props = tools["memory_list"].input_schema["properties"]
@@ -339,7 +352,7 @@ class TestToolsList:
 class TestToolCalls:
     @pytest.mark.asyncio
     async def test_schema_rejects_empty_query(self, server_url: str) -> None:
-        """Ограничения схемы реально отклоняют мусорные аргументы."""
+        """The schema constraints really reject the garbage arguments."""
         async with connect(server_url) as session:
             call = await session.call_tool("memory_search", {"query": ""})
         assert call.is_error is True
@@ -356,11 +369,12 @@ class TestToolCalls:
     async def test_note_over_soft_limit_soft_fail_with_hint(
         self, server_url: str
     ) -> None:
-        """LSBN-S-1 + M2: заметка длиннее мягкого лимита (из env) отклоняется
-        мягко, с хинтом (лимит + фактическая длина + правило разбиения).
-        Через скалярный `text` путь недостижим (схема несёт maxLength лимита —
-        M1), поэтому элемент массива `notes` (элементы без maxLength):
-        {stored: false, hint} у ЭТОГО элемента, соседний сохраняется."""
+        """LSBN-S-1 + M2: a note longer than the soft limit (from the env) is
+        refused softly, with a hint (the limit + the actual length + the
+        splitting rule). Over the scalar `text` the path is unreachable (the
+        schema carries the limit maxLength — M1), so an element of the
+        `notes` array (the elements have no maxLength): {stored: false,
+        hint} at THIS element, the neighbor is saved."""
         limit = get_settings().max_note_chars
         async with connect(server_url) as session:
             call = await session.call_tool(
@@ -389,14 +403,14 @@ class TestToolCalls:
 class TestTokenNegatives:
     @pytest.mark.asyncio
     async def test_initialize_without_token_fails(self, server_url: str) -> None:
-        """MCP-клиент без токена не проходит даже initialize (HTTP 401)."""
+        """An MCP client without a token does not pass even initialize (HTTP 401)."""
         with pytest.raises(BaseException) as exc_info:
             async with connect(server_url, token=None) as session:
                 await session.list_tools()
         assert _has_mcp_error(exc_info.value)
 
     def test_raw_initialize_without_token_401(self, server_url: str) -> None:
-        """Сырой JSON-RPC initialize без токена → 401 (не JSON-RPC-ответ)."""
+        """A raw JSON-RPC initialize without a token → 401 (not a JSON-RPC answer)."""
         response = httpx.post(
             f"{server_url}/mcp",
             json={
@@ -429,13 +443,13 @@ class TestTokenNegatives:
 class TestCustomMcpPath:
     @pytest.mark.asyncio
     async def test_handshake_on_custom_path(self, custom_path_url: str) -> None:
-        """MCP_PATH из env реально меняет путь эндпоинта (§8)."""
+        """The MCP_PATH from the env really changes the endpoint path (§8)."""
         async with connect(custom_path_url, path="/memory") as session:
             tools = await session.list_tools()
         assert {tool.name for tool in tools.tools} == TOOL_NAMES
 
     def test_default_path_absent_on_custom_server(self, custom_path_url: str) -> None:
-        """/mcp на сервере с MCP_PATH=/memory — с верным токеном 404."""
+        """/mcp on a server with MCP_PATH=/memory — 404 with the correct token."""
         response = httpx.post(
             f"{custom_path_url}/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
@@ -448,7 +462,7 @@ class TestCustomMcpPath:
 
 
 def _has_mcp_error(exc: BaseException) -> bool:
-    """В дереве исключений есть ошибка транспорта MCP (HTTP 401)."""
+    """The exception tree has an MCP transport error (HTTP 401)."""
     if type(exc).__name__ == "MCPError":
         return True
     subs = getattr(exc, "exceptions", None)
@@ -459,17 +473,17 @@ def _has_mcp_error(exc: BaseException) -> bool:
 async def _saved_id(
     session: ClientSession, text: str, title: str = "Тестовая заметка"
 ) -> int:
-    """helper E2E: сохранить заметку с валидным title (решение №9) и вернуть id."""
+    """An E2E helper: save a note with a valid title (decision no. 9) and return the id."""
     call = await session.call_tool("memory_save", {"text": text, "title": title})
     assert call.is_error is False, call.content
     content = call.structured_content
     assert content["stored"] is True
-    assert content["summary_pending"] is True  # режим суммаризации
+    assert content["summary_pending"] is True  # the summarization mode
     return content["id"]
 
 
 class TestMemoryFlow:
-    """E2E по живому серверу: полный CRUD + поиск через MCP-клиента."""
+    """An E2E over the live server: the full CRUD + the search via an MCP client."""
 
     marker = f"genmarker-{uuid.uuid4().hex[:8]}"
 
@@ -483,11 +497,11 @@ class TestMemoryFlow:
         assert note["id"] == note_id
         assert note["text"] == text
         assert note["created_at"].endswith("Z") and note["updated_at"].endswith("Z")
-        # Компактный контракт Фазы 9: get — белый список из пяти полей (+namespace Фаза 10).
+        # The compact Phase 9 contract: get — a whitelist of five fields (+namespace Phase 10).
         assert set(note) == {"id", "text", "chars", "created_at", "updated_at", "namespace", "expires_at", "comment"}
-        assert note["chars"] == len(text)  # lsb-0010-04: объём полного текста
-        assert note["namespace"] == "default"  # save без узла → default (§5.7)
-        assert "title" not in note  # Фаза 11: get без названия (там полный текст)
+        assert note["chars"] == len(text)  # lsb-0010-04: the full text volume
+        assert note["namespace"] == "default"  # a save without a node → default (§5.7)
+        assert "title" not in note  # Phase 11: get without a title (the full text is there)
 
     @pytest.mark.asyncio
     async def test_single_id_alias(self, server_url: str) -> None:
@@ -499,7 +513,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_chunk_read_by_index(self, chunk_url: str) -> None:
-        """lsb-0003: memory_get с chunk=N возвращает чанки заметки (списком)."""
+        """lsb-0003: memory_get with chunk=N returns the note chunks (a list)."""
         text = f"{self.marker}: " + ("длинный текст заметки для нескольких чанков " * 25)
         async with connect(chunk_url) as session:
             note_id = await _saved_id(session, text, title="Чанк чтение")
@@ -513,7 +527,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_get_without_chunk_stays_full_note(self, server_url: str) -> None:
-        """Обратная совместимость (FR-1): без query/chunk — заметка целиком."""
+        """The backward compatibility (FR-1): without query/chunk — the whole note."""
         text = f"{self.marker}: по-прежнему целиком"
         async with connect(server_url) as session:
             note_id = await _saved_id(session, text)
@@ -524,7 +538,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_chunk_read_multi_id_refused(self, server_url: str) -> None:
-        """Чтение чанком по нескольким id — мягкий отказ (ids+чанки)."""
+        """A chunk read over several ids — a soft refusal (ids+chunks)."""
         async with connect(server_url) as session:
             got = (
                 await session.call_tool("memory_get", {"ids": [1, 2], "chunk": 0})
@@ -534,7 +548,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_limit_without_query_refused(self, server_url: str) -> None:
-        """limit без query/chunk — мягкий отказ."""
+        """A limit without query/chunk — a soft refusal."""
         async with connect(server_url) as session:
             got = (
                 await session.call_tool("memory_get", {"id": 1, "limit": 3})
@@ -544,7 +558,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_query_and_chunk_refused(self, server_url: str) -> None:
-        """query + chunk вместе — мягкий отказ (hint)."""
+        """query + chunk together — a soft refusal (a hint)."""
         async with connect(server_url) as session:
             got = (
                 await session.call_tool(
@@ -556,51 +570,53 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_search_returns_no_full_text(self, server_url: str) -> None:
-        """FR-1 (Фаза 9): компактные хиты без snippet/оценок; warning срезан.
-        F-13 (3.4.0): дефолт — шапки {id, title, namespace, chars, score}."""
+        """FR-1 (Phase 9): compact hits without a snippet/the scores; the
+        warning is cut off. F-13 (3.4.0): the default — the headers {id,
+        title, namespace, chars, score}."""
         text = f"{self.marker}: квантовый кулер в стойке 192.168.7.7"
         async with connect(server_url) as session:
             await _saved_id(session, text)
             found = (await session.call_tool(
                 "memory_search", {"query": "квантовый кулер"}
             )).structured_content
-        # Тестовая среда без семантики; шапки без summary — хит выбираем
-        # по объёму полного текста (chars = len текста нашей заметки).
+        # The test environment without semantics; the headers without a
+        # summary — we pick the hit by the full text volume (chars = the len
+        # of our note text).
         hit = next(r for r in found["results"] if r["chars"] == len(text))
         assert set(hit) == {
             "id", "title", "namespace", "chars", "score",
-        }  # F-13 (решение О. 21.10): шапки вместо саммари; title — soft-ключ
-        assert hit["chars"] == len(text)  # lsb-0010-04: chars — полный текст
-        assert hit["title"] == "Тестовая заметка"  # title — soft-ключ шапки
+        }  # F-13: the headers instead of the summaries; the title is a soft key
+        assert hit["chars"] == len(text)  # lsb-0010-04: chars — the full text
+        assert hit["title"] == "Тестовая заметка"  # the title — the soft key of the headers
         assert hit["namespace"] == "default"
         assert "snippet" not in hit
         assert "cosine" not in hit
-        assert "rrf_score" not in hit  # в выдаче score (округлён), не rrf_score
-        assert "summary" not in hit  # саммари — точечным чтением по id
+        assert "rrf_score" not in hit  # the output has score (rounded), not rrf_score
+        assert "summary" not in hit  # the summary — by a point read over the id
         assert "summary_status" not in hit
         assert "author" not in hit
         assert "text" not in hit
-        assert "warning" not in found  # warning срезан даже при деградации
+        assert "warning" not in found  # the warning is cut off even at a degradation
 
     @pytest.mark.asyncio
     async def test_list_default_shows_titles_only(self, server_url: str) -> None:
-        """F-13 (3.4.0): дефолтная деталь листинга — titles (компактно)."""
+        """F-13 (3.4.0): the default listing detail — titles (compact)."""
         async with connect(server_url) as session:
             await _saved_id(session, f"{self.marker}: для списка")
             listed = (await session.call_tool(
                 "memory_list", {"limit": 5}
             )).structured_content
         assert listed["total"] >= 1
-        assert listed["items"]  # среди первой страницы есть наша
+        assert listed["items"]  # ours is among the first page
         for item in listed["items"]:
             assert set(item) == {"id", "title", "namespace"}  # F-13: titles
-            assert "summary" not in item  # саммари — явная деталь summaries
+            assert "summary" not in item  # the summary — the explicit summaries detail
             assert "summary_status" not in item
             assert "author" not in item
 
     @pytest.mark.asyncio
     async def test_search_title_mode_finds_by_title(self, server_url: str) -> None:
-        """FR-3.1/FR-2.1: mode='title' находит по подстроке названия (компактно)."""
+        """FR-3.1/FR-2.1: mode='title' finds by the title substring (compact)."""
         title = f"Квантовый кулер {self.marker}"
         async with connect(server_url) as session:
             note_id = await _saved_id(session, f"{self.marker}: текст для title-поиска", title=title)
@@ -608,7 +624,7 @@ class TestMemoryFlow:
                 "memory_search", {"query": "квантовый", "mode": "title"}
             )).structured_content
         hit = next(r for r in found["results"] if r["id"] == note_id)
-        # title-контракт FR-2.2: score вместо created_at/updated_at.
+        # the title contract FR-2.2: score instead of created_at/updated_at
         assert set(hit) == {"id", "title", "namespace", "summary", "score"}
         assert hit["title"] == title
         assert hit["namespace"] == "default"
@@ -616,7 +632,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_search_semantic_mode_headers(self, server_url: str) -> None:
-        """FR-3.2: mode='semantic' явно — дефолтные шапки F-13 (3.4.0)."""
+        """FR-3.2: mode='semantic' explicitly — the F-13 (3.4.0) default headers."""
         text = f"{self.marker}: семантический режим явно"
         async with connect(server_url) as session:
             await _saved_id(session, text)
@@ -630,7 +646,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_search_invalid_mode_soft_fail(self, server_url: str) -> None:
-        """FR-3.4: неизвестный mode — мягкий отказ с хинтом доступных режимов."""
+        """FR-3.4: an unknown mode — a soft refusal with a hint of the available modes."""
         async with connect(server_url) as session:
             found = (await session.call_tool(
                 "memory_search", {"query": "что-то", "mode": "hybrid"}
@@ -640,7 +656,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_list_titles_detail_compact(self, server_url: str) -> None:
-        """FR-4.1: detail='titles' — компактно (id, title, namespace), без summary."""
+        """FR-4.1: detail='titles' — compact (id, title, namespace), no summary."""
         async with connect(server_url) as session:
             await _saved_id(session, f"{self.marker}: для titles-листинга")
             listed = (await session.call_tool(
@@ -655,7 +671,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_list_summaries_detail_unchanged(self, server_url: str) -> None:
-        """FR-4.2: detail='summaries' — как сейчас (полный компактный контракт)."""
+        """FR-4.2: detail='summaries' — as it is now (the full compact contract)."""
         async with connect(server_url) as session:
             await _saved_id(session, f"{self.marker}: для summaries-листинга")
             listed = (await session.call_tool(
@@ -670,7 +686,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_list_invalid_detail_soft_fail(self, server_url: str) -> None:
-        """FR-4.1: неизвестный detail — мягкий отказ с хинтом доступных форм."""
+        """FR-4.1: an unknown detail — a soft refusal with a hint of the available forms."""
         async with connect(server_url) as session:
             listed = (await session.call_tool(
                 "memory_list", {"limit": 5, "detail": "full"}
@@ -700,13 +716,13 @@ class TestMemoryFlow:
             assert deleted == {"id": note_id, "deleted": True}
             got = (await session.call_tool("memory_get", {"ids": [note_id]})).structured_content
             listed = (await session.call_tool("memory_list", {})).structured_content
-        # Мягкий ответ: ни в get, ни в list удалённая не видна (rowcount-wise trash).
+        # The soft answer: the deleted one is visible neither in get nor in list (rowcount-wise trash).
         assert got["notes"] == []
         assert all(item["id"] != note_id for item in listed["items"])
 
     @pytest.mark.asyncio
     async def test_soft_answers_for_missing_ids(self, server_url: str) -> None:
-        """FR-3/FR-5/FR-6: неизвестные id — мягкие ответы, не ошибки."""
+        """FR-3/FR-5/FR-6: unknown ids — soft answers, not errors."""
         async with connect(server_url) as session:
             got = (await session.call_tool("memory_get", {"ids": [10**9]})).structured_content
             assert got["notes"] == [] and got["hint"]
@@ -731,7 +747,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_save_duplicate_compact_answer(self, server_url: str) -> None:
-        """Дубль через MCP: id существующей, stored=false, hint; text/duplicated срезаны."""
+        """A duplicate via MCP: the id of the existing one, stored=false, a hint; text/duplicated cut off."""
         text = f"{self.marker}: дубль через повторный save"
         async with connect(server_url) as session:
             first = (await session.call_tool(
@@ -743,16 +759,16 @@ class TestMemoryFlow:
             )).structured_content
         assert second["id"] == first["id"]
         assert second["stored"] is False
-        assert second["hint"] == DEDUP_HINT  # дословно — константа сервиса
+        assert second["hint"] == DEDUP_HINT  # verbatim — the service constant
         assert "text" not in second
         assert "duplicated" not in second
 
     @pytest.mark.asyncio
     async def test_list_beyond_total_gives_page_hint(self, server_url: str) -> None:
-        """offset >= total: пустая страница + каноничный hint сервиса.
+        """offset >= total: an empty page + the canonical service hint.
 
-        lsb-0013-02: поля страницы есть всегда, «+N more» к этому hint НЕ
-        добавляется (подсказка на выдачу — ровно одна).
+        lsb-0013-02: the page fields are always there, a "+N more" is NOT
+        added to this hint (there is exactly one output hint).
         """
         async with connect(server_url) as session:
             listed = (await session.call_tool(
@@ -770,7 +786,7 @@ class TestMemoryFlow:
 
     @pytest.mark.asyncio
     async def test_get_partial_batch_keeps_request_order(self, server_url: str) -> None:
-        """Частичный batch: недостающий id молча выпадает, порядок — как в запросе."""
+        """A partial batch: a missing id falls out silently, the order — as in the request."""
         first_text = f"{self.marker}: batch первая заметка"
         second_text = f"{self.marker}: batch вторая заметка"
         async with connect(server_url) as session:
@@ -780,19 +796,19 @@ class TestMemoryFlow:
                 "memory_get", {"ids": [id1, 10**9, id2]}
             )).structured_content
         notes = got["notes"]
-        assert [note["id"] for note in notes] == [id1, id2]  # порядок запроса
-        # F-13 (3.4.0): batch — шапки; объём полного текста подтверждает
-        # порядок так же, как раньше делал текст.
+        assert [note["id"] for note in notes] == [id1, id2]  # the request order
+        # F-13 (3.4.0): a batch — the headers; the full text volume confirms
+        # the order the same way the text used to.
         assert [note["chars"] for note in notes] == [
             len(first_text), len(second_text),
         ]
         assert all("text" not in note for note in notes)
-        assert "hint" not in got  # успешный ответ — без hint (Фаза 9)
+        assert "hint" not in got  # a successful answer — without a hint (Phase 9)
 
     @pytest.mark.asyncio
     async def test_memory_save_similar_in_response(self, server_url: str) -> None:
-        """№30: save доносит `similar` с id лексически близкой заметки рядом с
-        id/stored/summary_pending; сама заметка при этом создана."""
+        """No. 30: save delivers `similar` with the id of a lexically close
+        note next to id/stored/summary_pending; the note itself is created."""
         first_text = f"{self.marker}: реестр зарплат СУБО и чек-лист деплоя"
         second_text = f"{self.marker}: реестр зарплат СУБО, чек-лист деплоя и контакты"
         async with connect(server_url) as session:
@@ -810,18 +826,18 @@ class TestMemoryFlow:
 
 
 class TestTitleMCP:
-    """Фаза 11 (решение №9): title в save/update и выдачах — по живому серверу.
+    """Phase 11 (decision no. 9): the title in save/update and the outputs — over the live server.
 
-    Отказ save без title / с длиннее 5 слов — fail+hint «set a title ≤5 words»,
-    заметка не создаётся; title в search/list; в get — НЕТ; update —
-    перезапись валидного, сохранение при отсутствии.
+    A save without a title / with one longer than 5 words — fail+hint "set a
+    title ≤5 words", the note is not created; the title in search/list; in
+    get — NO; update — a valid one is overwritten, at absence it is kept.
     """
 
     marker = f"titlemarker-{uuid.uuid4().hex[:8]}"
 
     @pytest.mark.asyncio
     async def test_save_without_title_fails_with_hint(self, server_url: str) -> None:
-        """save без title → fail+hint, заметка НЕ создаётся."""
+        """A save without a title → fail+hint, the note is NOT created."""
         async with connect(server_url) as session:
             before = (await session.call_tool(
                 "memory_list", {"limit": 1}
@@ -833,11 +849,11 @@ class TestTitleMCP:
                 "memory_list", {"limit": 1}
             )).structured_content
         assert saved == {"stored": False, "hint": "set a title ≤5 words"}
-        assert after["total"] == before["total"]  # заметка не создана
+        assert after["total"] == before["total"]  # the note is not created
 
     @pytest.mark.asyncio
     async def test_save_too_long_title_fails_with_hint(self, server_url: str) -> None:
-        """6 слов (> TITLE_MAX_WORDS) → fail+hint, заметка НЕ создаётся."""
+        """6 words (> TITLE_MAX_WORDS) → fail+hint, the note is NOT created."""
         async with connect(server_url) as session:
             saved = (await session.call_tool(
                 "memory_save", {"text": f"{self.marker}: длинное название",
@@ -847,7 +863,7 @@ class TestTitleMCP:
 
     @pytest.mark.asyncio
     async def test_save_five_word_title_stored_and_visible(self, server_url: str) -> None:
-        """5 слов — граница валидности: сохранено, title виден в list."""
+        """5 words — the validity boundary: saved, the title is visible in list."""
         text = f"{self.marker}: пять слов в названии"
         async with connect(server_url) as session:
             saved = (await session.call_tool(
@@ -862,7 +878,7 @@ class TestTitleMCP:
 
     @pytest.mark.asyncio
     async def test_update_title_overwrite_and_keep(self, server_url: str) -> None:
-        """update: title перезаписывает; без title — прежний остаётся."""
+        """update: a title overwrites; without a title — the former one stays."""
         async with connect(server_url) as session:
             note_id = await _saved_id(
                 session, f"{self.marker}: апдейт названия", title="Первое название"
@@ -885,13 +901,13 @@ class TestTitleMCP:
                 "memory_list", {"limit": 20}
             )).structured_content
         item = next(i for i in listed["items"] if i["id"] == note_id)
-        assert item["title"] == "Второе название"  # перезапись
+        assert item["title"] == "Второе название"  # the overwrite
         item2 = next(i for i in listed2["items"] if i["id"] == note_id)
-        assert item2["title"] == "Второе название"  # не передан — прежний
+        assert item2["title"] == "Второе название"  # not passed — the former one
 
     @pytest.mark.asyncio
     async def test_update_too_long_title_fails(self, server_url: str) -> None:
-        """update с невалидным title → мягкий отказ + hint; заметка не тронута."""
+        """An update with an invalid title → a soft refusal + a hint; the note is untouched."""
         async with connect(server_url) as session:
             note_id = await _saved_id(
                 session, f"{self.marker}: апдейт плохого названия"
@@ -907,12 +923,12 @@ class TestTitleMCP:
         assert upd["updated"] is False
         assert upd["hint"] == "set a title ≤5 words"
         item = next(i for i in listed["items"] if i["id"] == note_id)
-        # Заметка не тронута: невалидное название не записалось (дефолтное на месте).
+        # The note is untouched: the invalid title was not written (the default one is in place).
         assert item["title"] == "Тестовая заметка"
 
     @pytest.mark.asyncio
     async def test_get_note_has_no_title(self, server_url: str) -> None:
-        """memory_get — БЕЗ title (экономия контекста: там полный текст)."""
+        """memory_get — WITHOUT a title (the context economy: the full text is there)."""
         async with connect(server_url) as session:
             note_id = await _saved_id(
                 session, f"{self.marker}: get без названия"
@@ -924,18 +940,19 @@ class TestTitleMCP:
 
 
 class TestCommentSearchMCP:
-    """no24-02 (3.2.0): отдельная ручка memory_comment_search — только пометки.
+    """no24-02 (3.2.0): a separate memory_comment_search tool — comments only.
 
-    Не режим memory_search: результаты не смешиваются со смысловым поиском;
-    выдача компактна ({id, title, namespace, comment, updated_at}); невалидный
-    updated_after и неизвестный узел — мягкий отказ с hint.
+    Not a memory_search mode: the results are not mixed with the semantic
+    search; the output is compact ({id, title, namespace, comment,
+    updated_at}); an invalid updated_after and an unknown node — a soft
+    refusal with a hint.
     """
 
     marker = f"csearch-{uuid.uuid4().hex[:8]}"
 
     @pytest.mark.asyncio
     async def test_memory_comment_search_tool(self, server_url: str) -> None:
-        """Ручка зарегистрирована, компактна; невалидный updated_after/узел → hint."""
+        """The tool is registered, compact; an invalid updated_after/node → a hint."""
         text = f"{self.marker}: заметка для отдельного поиска пометок"
         async with connect(server_url) as session:
             note_id = await _saved_id(session, text, title="Пометки поиск")
@@ -962,7 +979,7 @@ class TestCommentSearchMCP:
 
     @pytest.mark.asyncio
     async def test_memory_search_has_no_comment_mode(self, server_url: str) -> None:
-        """Пометки — отдельная ручка, а не режим: mode='comment' → мягкий отказ."""
+        """The comments are a separate tool, not a mode: mode='comment' → a soft refusal."""
         async with connect(server_url) as session:
             found = (await session.call_tool(
                 "memory_search", {"query": "тест", "mode": "comment"}
@@ -972,13 +989,13 @@ class TestCommentSearchMCP:
 
 
 class TestCommentMCP:
-    """no24-01 (3.2.0): `comment` — правка/запись/чтение, вне листингов и поиска."""
+    """no24-01 (3.2.0): `comment` — an edit/a write/a read, outside the listings and the search."""
 
     marker = f"commentmarker-{uuid.uuid4().hex[:8]}"
 
     @pytest.mark.asyncio
     async def test_memory_update_comment_and_get(self, server_url: str) -> None:
-        """memory_update с comment → {id, updated}; memory_get несёт comment."""
+        """memory_update with a comment → {id, updated}; memory_get carries the comment."""
         text = f"{self.marker}: заметка для комментария"
         async with connect(server_url) as session:
             note_id = await _saved_id(session, text, title="Комментарий MCP")
@@ -991,11 +1008,11 @@ class TestCommentMCP:
             )).structured_content
         note = got["notes"][0]
         assert note["comment"] == "пригодится к задаче X"
-        assert note["text"] == text  # text не перезаписан
+        assert note["text"] == text  # the text is not overwritten
 
     @pytest.mark.asyncio
     async def test_memory_save_comment_and_get(self, server_url: str) -> None:
-        """memory_save принимает comment сразу (решение О. 2026-10-08)."""
+        """memory_save accepts a comment right away."""
         text = f"{self.marker}: заметка с пометкой при записи"
         async with connect(server_url) as session:
             saved = (await session.call_tool("memory_save", {
@@ -1009,7 +1026,7 @@ class TestCommentMCP:
 
     @pytest.mark.asyncio
     async def test_memory_update_comment_too_long_hint(self, server_url: str) -> None:
-        """251 символ → мягкий отказ {id, updated: False, hint}, без исключения."""
+        """251 chars → a soft refusal {id, updated: False, hint}, without an exception."""
         async with connect(server_url) as session:
             note_id = await _saved_id(session, f"{self.marker}: лимит пометки")
             upd = (await session.call_tool("memory_update", {
@@ -1022,11 +1039,11 @@ class TestCommentMCP:
             "id": note_id, "updated": False,
             "hint": "comment: up to 250 characters, got 251",
         }
-        assert got["notes"][0]["comment"] is None  # заметка не тронута
+        assert got["notes"][0]["comment"] is None  # the note is untouched
 
     @pytest.mark.asyncio
     async def test_memory_get_has_no_comment_in_chunk_mode(self, chunk_url: str) -> None:
-        """Chunk-режим memory_get комментарий не отдаёт (там чанки)."""
+        """The chunk mode of memory_get does not return the comment (chunks are there)."""
         text = f"{self.marker}: " + ("длинный текст для чанков " * 30)
         async with connect(chunk_url) as session:
             note_id = await _saved_id(session, text, title="Чанк и комментарий")
@@ -1042,7 +1059,7 @@ class TestCommentMCP:
 
     @pytest.mark.asyncio
     async def test_memory_list_and_search_have_no_comment(self, server_url: str) -> None:
-        """Листинг (summaries/titles) и смысловой поиск пометку не несут."""
+        """The listing (summaries/titles) and the semantic search do not carry the comment."""
         text = f"{self.marker}: заметка для листинга"
         async with connect(server_url) as session:
             note_id = await _saved_id(session, text, title="Листинг и пометка")
@@ -1066,14 +1083,14 @@ class TestCommentMCP:
 
 
 class TestNamespaceMCP:
-    """Фаза 10 (Шаг 3): namespace-параметры и memory_namespaces по живому серверу.
-    Изолированная БД (ns_url/ns_db) — общая память других тестов не трогается."""
+    """Phase 10 (Step 3): the namespace parameters and memory_namespaces over the live server.
+    An isolated DB (ns_url/ns_db) — the common memory of the other tests is not touched."""
 
     marker = f"nsmarker-{uuid.uuid4().hex[:8]}"
 
     @pytest.mark.asyncio
     async def test_save_into_registered_namespace(self, ns_url: str, ns_db: str) -> None:
-        """save с зарегистрированным узлом: stored=True, метка в выдаче get (§5.7)."""
+        """A save with a registered node: stored=True, the label in the get output (§5.7)."""
         _register_namespace(ns_db, "work", "Рабочие заметки. Подпроекты — в листьях.")
         text = f"{self.marker}: деплой в work-узел"
         async with connect(ns_url) as session:
@@ -1090,7 +1107,7 @@ class TestNamespaceMCP:
     async def test_save_unregistered_namespace_fails_with_hint(
         self, ns_url: str, ns_db: str
     ) -> None:
-        """save в незарегистрированный узел → fail + hint (клиент не создаёт узлы)."""
+        """A save into an unregistered node → fail + a hint (the client does not create nodes)."""
         async with connect(ns_url) as session:
             saved = (await session.call_tool(
                 "memory_save", {"text": f"{self.marker}: в неизвестный узел",
@@ -1165,8 +1182,8 @@ class TestNamespaceMCP:
     async def test_memory_save_namespace_hint_in_response(
         self, ns_url: str, ns_db: str
     ) -> None:
-        """№28: save без namespace несёт `namespace_hint` рядом с id/stored,
-        а дедуп-`hint` чужого узла при этом сохраняется."""
+        """No. 28: a save without a namespace carries `namespace_hint` next to
+        id/stored, and the dedup `hint` of the foreign node is kept."""
         _register_namespace(ns_db, "noding", "Реестр зарплат СУБО и доступы")
         text = f"{self.marker}: реестр зарплат СУБО"
         async with connect(ns_url) as session:
@@ -1184,7 +1201,7 @@ class TestNamespaceMCP:
 
     @pytest.mark.asyncio
     async def test_save_foreign_duplicate_gives_hint(self, ns_url: str, ns_db: str) -> None:
-        """Дословный дубль в чужом узле: запись не блокирует, hint (US-8)."""
+        """A verbatim duplicate in a foreign node: the write is not blocked, a hint (US-8)."""
         _register_namespace(ns_db, "work", "Рабочие заметки. Подпроекты — в листьях.")
         text = f"{self.marker}: дубль между узлами"
         async with connect(ns_url) as session:
@@ -1201,7 +1218,7 @@ class TestNamespaceMCP:
 
     @pytest.mark.asyncio
     async def test_memory_namespaces_registry(self, ns_url: str, ns_db: str) -> None:
-        """memory_namespaces: компактный контракт (§5.7) + promotion_candidates."""
+        """memory_namespaces: the compact contract (§5.7) + promotion_candidates."""
         _register_namespace(ns_db, "work", "Рабочие заметки. Подпроекты — в листьях.")
         async with connect(ns_url) as session:
             registry = (await session.call_tool("memory_namespaces", {})).structured_content
@@ -1214,8 +1231,9 @@ class TestNamespaceMCP:
         }
         assert nsmap["work"]["status"] == "confirmed"
         assert nsmap["work"]["description"] == "Рабочие заметки. Подпроекты — в листьях."
-        # promotion_candidates: растущие группы default-заметок с общим hint
-        # (Шаг 5): агрегация по живой БД, ещё не прогнанные через судью.
+        # promotion_candidates: the growing groups of default notes with a
+        # common hint (Step 5): an aggregation over the live DB, not yet run
+        # through the judge.
         _seed_default_group(ns_db, "work", "subo", 15)
         async with connect(ns_url) as session:
             registry = (await session.call_tool("memory_namespaces", {})).structured_content
@@ -1225,17 +1243,18 @@ class TestNamespaceMCP:
 
 
 class TestNamespaceCreateMCP:
-    """lsb-0005-05 (FR-6/FR-8): memory_namespace_create — модель создаёт узел
-    любого уровня (1..3, включая корни) с обязательным описанием, confirmed,
-    прямое создание (судья не вызывается). Отказы (дубль / несуществующий
-    родитель / невалидный путь / пустое описание) — мягкий fail + hint.
-    Отдельный процесс от save: save узлы не создаёт."""
+    """lsb-0005-05 (FR-6/FR-8): memory_namespace_create — the model creates a
+    node of any level (1..3, including the roots) with a mandatory
+    description, confirmed, a direct creation (the judge is not called).
+    The refusals (a duplicate / a missing parent / an invalid path / an
+    empty description) — a soft fail + a hint. A separate process from
+    save: save does not create nodes."""
 
     marker = f"nscreate-{uuid.uuid4().hex[:8]}"
 
     @pytest.mark.asyncio
     async def test_create_root_depth1(self, ns_url: str) -> None:
-        """Корень глубины 1 создаётся confirmed с обязательным описанием."""
+        """A depth 1 root is created confirmed with a mandatory description."""
         path = f"{self.marker}"
         async with connect(ns_url) as session:
             res = (await session.call_tool(
@@ -1249,7 +1268,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_depth2_and_depth3(self, ns_url: str) -> None:
-        """Поддомен глубины 2 и раздел глубины 3 (родители создаются первыми)."""
+        """A depth 2 subdomain and a depth 3 section (the parents are created first)."""
         root = f"{self.marker}2"
         async with connect(ns_url) as session:
             root_res = (await session.call_tool(
@@ -1272,7 +1291,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_rejects_default_nesting(self, ns_url: str) -> None:
-        """default/x — невалидный путь: мягкий отказ с hint."""
+        """default/x — an invalid path: a soft refusal with a hint."""
         async with connect(ns_url) as session:
             res = (await session.call_tool(
                 "memory_namespace_create",
@@ -1283,7 +1302,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_rejects_missing_parent(self, ns_url: str) -> None:
-        """Несуществующий родитель глубины 2 → мягкий отказ с hint."""
+        """A missing depth 2 parent → a soft refusal with a hint."""
         async with connect(ns_url) as session:
             res = (await session.call_tool(
                 "memory_namespace_create",
@@ -1295,7 +1314,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_duplicate_fails_with_hint(self, ns_url: str) -> None:
-        """Дубль узла → мягкий отказ с hint («уже зарегистрирован»)."""
+        """A node duplicate → a soft refusal with a hint ("already registered")."""
         path = f"{self.marker}-dup"
         async with connect(ns_url) as session:
             first = (await session.call_tool(
@@ -1312,7 +1331,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_rejects_empty_description(self, ns_url: str) -> None:
-        """Пустое/пробельное описание → мягкий отказ с hint (обязательность)."""
+        """An empty/blank description → a soft refusal with a hint (the mandatory)."""
         async with connect(ns_url) as session:
             res = (await session.call_tool(
                 "memory_namespace_create",
@@ -1323,7 +1342,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_rejects_too_long_description(self, ns_url: str) -> None:
-        """lsb-0005-08: >2 предложений (контракт описаний) → мягкий отказ."""
+        """lsb-0005-08: >2 sentences (the description contract) → a soft refusal."""
         async with connect(ns_url) as session:
             res = (await session.call_tool(
                 "memory_namespace_create",
@@ -1335,7 +1354,7 @@ class TestNamespaceCreateMCP:
 
     @pytest.mark.asyncio
     async def test_create_rejects_depth4(self, ns_url: str) -> None:
-        """Глубина 4 (> MAX_DEPTH) → мягкий отказ с hint."""
+        """A depth 4 (> MAX_DEPTH) → a soft refusal with a hint."""
         async with connect(ns_url) as session:
             res = (await session.call_tool(
                 "memory_namespace_create",
@@ -1345,18 +1364,19 @@ class TestNamespaceCreateMCP:
         assert "levels" in res["hint"]
 
 class TestNamespaceCreateAntiseonymy:
-    """lsb-0005-06 (FR-6): антисинонимия при создании — косинус-предфильтр
-    описания нового узла против тематических узлов реестра. In-process MCP
-    с детерминированным HashEmbedder (живые эмбеддинги в юнитах недоступны).
-    Близкое описание (>0.90) → мягкий отказ «есть похожий: <ближайший>»
-    (1 ближайший), создание не происходит; непохожее → создание; корень
-    сверяется против корней; отказ эмбеддинга → создание (деградация)."""
+    """lsb-0005-06 (FR-6): the creation anti-synonymy — a cosine prefilter of
+    the new node description against the thematic nodes of the registry. An
+    in-process MCP with a deterministic HashEmbedder (live embeddings are
+    unavailable in the units). A close description (>0.90) → a soft refusal
+    "there is a similar one: <the nearest>" (1 nearest), the creation does
+    not happen; an unlike one → a creation; a root is checked against the
+    roots; an embedding failure → a creation (a degradation)."""
 
     marker = f"nsanti-{uuid.uuid4().hex[:8]}"
 
     @pytest.fixture
     def mcp_fake(self, test_env: dict[str, str]):
-        """In-process MCP над тестовой БД с детерминированным фейк-эмбеддингом."""
+        """An in-process MCP over a test DB with a deterministic fake embedder."""
         from app.config import get_settings
         from app.services import Services
         from app.services.namespaces import NamespaceService
@@ -1387,7 +1407,7 @@ class TestNamespaceCreateAntiseonymy:
 
     @pytest.fixture
     def mcp_fail(self, test_env: dict[str, str]):
-        """In-process MCP с отказавшим эмбеддингом (проверка деградации NFR-3)."""
+        """An in-process MCP with a failed embedder (the NFR-3 degradation check)."""
         from app.config import get_settings
         from app.services import Services
         from app.services.namespaces import NamespaceService
@@ -1418,8 +1438,9 @@ class TestNamespaceCreateAntiseonymy:
 
     @pytest.mark.asyncio
     async def test_similar_description_rejected_with_hint(self, mcp_fake) -> None:
-        """Близкое описание (>0.90) → мягкий отказ: created False, hint
-        «есть похожий: <ближайший>» (1 ближайший), создание не происходит."""
+        """A close description (>0.90) → a soft refusal: created False, a hint
+        "there is a similar one: <the nearest>" (1 nearest), the creation
+        does not happen."""
         await mcp_fake.call_tool(
             "memory_namespace_create",
             {"path": "work",
@@ -1434,7 +1455,7 @@ class TestNamespaceCreateAntiseonymy:
 
     @pytest.mark.asyncio
     async def test_unrelated_description_creates(self, mcp_fake) -> None:
-        """Непохожее описание → узел создаётся."""
+        """An unlike description → the node is created."""
         await mcp_fake.call_tool(
             "memory_namespace_create",
             {"path": "work",
@@ -1450,7 +1471,7 @@ class TestNamespaceCreateAntiseonymy:
 
     @pytest.mark.asyncio
     async def test_root_checked_against_roots_only(self, mcp_fake) -> None:
-        """Корень сверяется против корней: похожий ЛИСТ корень не блокирует."""
+        """A root is checked against the roots: a similar LEAF does not block the root."""
         await mcp_fake.call_tool(
             "memory_namespace_create",
             {"path": "work",
@@ -1461,8 +1482,9 @@ class TestNamespaceCreateAntiseonymy:
             {"path": "work/sub",
              "description": "Подпроекты финансового планирования."},
         )
-        # Новый корень с описанием, идентичным листу work/sub: корень
-        # сверяется только против корней (work), лист не учитывается → создаётся.
+        # A new root with a description identical to the work/sub leaf: a
+        # root is checked only against the roots (work), the leaf is not
+        # considered → it is created.
         res = (await mcp_fake.call_tool(
             "memory_namespace_create",
             {"path": "finance",
@@ -1473,7 +1495,7 @@ class TestNamespaceCreateAntiseonymy:
 
     @pytest.mark.asyncio
     async def test_leaf_compared_against_all_thematic(self, mcp_fake) -> None:
-        """Лист сверяется против всех тематических узлов: близкий корень → отказ."""
+        """A leaf is checked against all the thematic nodes: a close root → a refusal."""
         await mcp_fake.call_tool(
             "memory_namespace_create",
             {"path": "work",
@@ -1489,7 +1511,7 @@ class TestNamespaceCreateAntiseonymy:
 
     @pytest.mark.asyncio
     async def test_embedding_failure_still_creates(self, mcp_fail) -> None:
-        """Отказ эмбеддинга → предфильтр пропущен: создание происходит (NFR-3)."""
+        """An embedding failure → the prefilter is skipped: the creation happens (NFR-3)."""
         res = (await mcp_fail.call_tool(
             "memory_namespace_create",
             {"path": "work", "description": "Рабочие заметки."},
@@ -1501,7 +1523,7 @@ class TestNamespaceCreateAntiseonymy:
 def _seed_default_group(
     db_path: str, domain: str, slug: str, count: int
 ) -> None:
-    """default-заметки с готовой разметкой (вход триггера — SQL-агрегация)."""
+    """Default notes with a ready markup (the trigger input is an SQL aggregation)."""
     with sqlite3.connect(db_path) as conn:
         for i in range(count):
             conn.execute(
@@ -1514,15 +1536,16 @@ def _seed_default_group(
 
 
 class TestFailLogging:
-    """Пул 11: отказы инструментов наблюдаемы в логах (NFR-4) + строгий memory_get.
+    """Pool 11: the tool refusals are observable in the logs (NFR-4) + a strict memory_get.
 
-    Юнит-слой против in-process MCP-сервера: caplog ловит app-логи в том же
-    процессе (e2e-серверы — subprocess, их stdout в caplog не попадает).
+    A unit layer against an in-process MCP server: caplog catches the app
+    logs in the same process (the e2e servers are subprocesses, their
+    stdout does not get into caplog).
     """
 
     @pytest.fixture
     def mcp_inproc(self, test_env: dict[str, str]):
-        """In-process MCP-сервер над тестовой БД (caplog видит его логи)."""
+        """An in-process MCP server over a test DB (caplog sees its logs)."""
         from app.config import get_settings
         from app.services import build_services
         from app.storage.db import init_db
@@ -1535,15 +1558,15 @@ class TestFailLogging:
 
     @pytest.mark.asyncio
     async def test_memory_get_rejects_ambiguous_input(self, mcp_inproc) -> None:
-        """Оба параметра (ids + id) → громкая ошибка вызова, не молчаливый приоритет."""
+        """Both parameters (ids + id) → a loud call error, not a silent priority."""
         with pytest.raises(Exception) as exc_info:
             await mcp_inproc.call_tool("memory_get", {"ids": [1], "id": 1})
-        # SDK оборачивает ValueError в UnexpectedToolError; причина — наш ValueError.
+        # The SDK wraps ValueError into UnexpectedToolError; the cause is our ValueError.
         assert isinstance(exc_info.value.__cause__, ValueError)
 
     @pytest.mark.asyncio
     async def test_save_invalid_title_fail_logged(self, mcp_inproc, caplog) -> None:
-        """save с невалидным title: fail-лог (failed=True, tool, latency), ответ не меняется."""
+        """A save with an invalid title: a fail log (failed=True, tool, latency), the answer unchanged."""
         with caplog.at_level(logging.INFO, logger="app"):
             result = await mcp_inproc.call_tool(
                 "memory_save", {"text": "x", "title": "раз два три четыре пять шесть"}
@@ -1558,7 +1581,7 @@ class TestFailLogging:
 
     @pytest.mark.asyncio
     async def test_save_unregistered_namespace_fail_logged(self, mcp_inproc, caplog) -> None:
-        """save в незарегистрированный узел: fail-лог с именем узла, ответ не меняется."""
+        """A save into an unregistered node: a fail log with the node name, the answer unchanged."""
         with caplog.at_level(logging.INFO, logger="app"):
             result = await mcp_inproc.call_tool(
                 "memory_save", {"text": "x", "title": "В неизвестный узел",
@@ -1572,7 +1595,7 @@ class TestFailLogging:
 
     @pytest.mark.asyncio
     async def test_search_fail_logged(self, mcp_inproc, caplog) -> None:
-        """search в незарегистрированный узел: fail-лог (failed=True, tool, latency)."""
+        """A search into an unregistered node: a fail log (failed=True, tool, latency)."""
         with caplog.at_level(logging.INFO, logger="app"):
             result = await mcp_inproc.call_tool(
                 "memory_search", {"query": "что угодно", "namespace": "nope"}
@@ -1586,7 +1609,7 @@ class TestFailLogging:
 
     @pytest.mark.asyncio
     async def test_list_fail_logged(self, mcp_inproc, caplog) -> None:
-        """list в незарегистрированный узел: fail-лог (failed=True, tool, latency)."""
+        """A list into an unregistered node: a fail log (failed=True, tool, latency)."""
         with caplog.at_level(logging.INFO, logger="app"):
             result = await mcp_inproc.call_tool("memory_list", {"namespace": "nope"})
         assert result.structured_content["items"] == []
@@ -1598,8 +1621,9 @@ class TestFailLogging:
 
     @pytest.mark.asyncio
     async def test_namespace_create_fail_logged(self, mcp_inproc, caplog) -> None:
-        """memory_namespace_create: дубль узла и пустое описание — fail-лог,
-        ответ {created: False, hint}, узел не создан дважды."""
+        """memory_namespace_create: a node duplicate and an empty description
+        — a fail log, the answer {created: False, hint}, the node is not
+        created twice."""
         with caplog.at_level(logging.INFO, logger="app"):
             first = await mcp_inproc.call_tool(
                 "memory_namespace_create",
@@ -1621,7 +1645,7 @@ class TestFailLogging:
 
 
 def _tool_fail_records(caplog, tool: str) -> list:
-    """Записи caplog: tool_call для данного инструмента с failed=True."""
+    """The caplog records: tool_call for this tool with failed=True."""
     return [
         r for r in caplog.records
         if getattr(r, "event", None) == "tool_call"
@@ -1631,8 +1655,8 @@ def _tool_fail_records(caplog, tool: str) -> list:
 
 
 class TestInstructionsBudget:
-    """Замер бюджета §2: карта неймспейсов в инструкциях ≤ ~1300 токенов.
-    Строим полные инструкции на реальном реестре (юнит, без сети)."""
+    """The §2 budget measurement: the namespace map in the instructions ≤ ~1300 tokens.
+    We build the full instructions over a real registry (a unit, no network)."""
 
     def test_map_in_instructions_within_budget(self, test_env: dict[str, str]) -> None:
         from app.config import get_settings
@@ -1649,25 +1673,26 @@ class TestInstructionsBudget:
         ns.create("work/sbos2020", "СУБО 2020: сервисы HR.")
         instructions = build_instructions(build_services(settings))
         assert SERVER_INSTRUCTIONS in instructions
-        # Фаза 11 (решение №9): правило названий вшито в базу инструкций.
+        # Phase 11 (decision no. 9): the title rule is inlined into the instructions base.
         assert "title" in SERVER_INSTRUCTIONS
         assert "≤5 words" in SERVER_INSTRUCTIONS
         assert "- work: Рабочие заметки. Подпроекты — в листьях." in instructions
         assert "- projects: Личные проекты. Сайт-резюме." in instructions
         assert "- work/sbos2020: СУБО 2020: сервисы HR." in instructions
-        # бюджет §2: грубая оценка токенов ≈ длина/4; ~10 узлов — далеко
-        # до ~1300 (база сама по себе ~300 токенов).
+        # the §2 budget: a rough token estimate ≈ len/4; ~10 nodes are far
+        # from ~1300 (the base alone is ~300 tokens).
         assert len(instructions.encode("utf-8")) / 4 <= 1300
 
 
     def test_instructions_have_no_russian(self, test_env: dict[str, str]) -> None:
-        """LSBN-F-11 (f11-02): статика инъекции — EN-only.
+        """LSBN-F-11 (f11-02): the injection statics are EN-only.
 
-        Требование «EN-only» относится к СТАТИЧЕСКИМ частям: ядро, правила,
-        манифест анонса, раздел логов, строка про lifetime и тексты описаний
-        инструментов. Данные оператора — описания узлов в карте
-        (`_namespace_map`) и строки анонса навыков — приходят из БД и бывают
-        русскими: их не трогаем (см. test_map_in_instructions_within_budget).
+        The "EN-only" requirement concerns the STATIC parts: the core, the
+        rules, the announce manifest, the logs section, the lifetime line
+        and the tool description texts. The operator data — the node
+        descriptions in the map (`_namespace_map`) and the skills announce
+        lines — come from the DB and can be Russian: we do not touch them
+        (see test_map_in_instructions_within_budget).
         """
         from app.transport.mcp import (
             server_instructions,
@@ -1691,10 +1716,11 @@ class TestInstructionsBudget:
             assert not any("\u0400" <= char <= "\u04FF" for char in text), text[:80]
 
     def test_instructions_carry_english_default(self, test_env: dict[str, str]) -> None:
-        """Карта узлов несёт EN-описание `default` и не несёт прежний RU-дефолт.
+        """The node map carries the EN description of `default` and not the former RU default.
 
-        №34 (3.2.0): описание — модельный текст, значит английский; строка
-        берётся из реестра как есть, второй копии текста в `mcp.py` нет.
+        No. 34 (3.2.0): the description is a model text, hence English; the
+        line is taken from the registry as is, there is no second copy of
+        the text in `mcp.py`.
         """
         from app.config import get_settings
         from app.services import build_services
@@ -1712,11 +1738,12 @@ class TestInstructionsBudget:
         assert DEFAULT_NAMESPACE_DESCRIPTION_LEGACY not in instructions
 
     def test_instructions_carry_note_lifetime(self, test_env: dict[str, str]) -> None:
-        """№46 (no46-02): инструкции несут строку про lifetime заметки (TTL).
+        """No. 46 (no46-02): the instructions carry the note lifetime line (a TTL).
 
-        Модель при подключении видит: что передаётся (`expires_at` с TTL-примерами),
-        что делает LSB (удаляет заметку сам по истечении) и что заметка с lifetime
-        не сливается с другими. Строка обезличенная — без имён и «оператора».
+        The model at the connection sees: what is passed (`expires_at` with
+        the TTL examples), what LSB does (it deletes the note itself at the
+        expiry) and that a note with a lifetime is not merged with the
+        others. The line is impersonal — no names and no "operator".
         """
         from app.config import get_settings
         from app.services import build_services
@@ -1736,7 +1763,7 @@ class TestInstructionsBudget:
         assert "operator" not in instructions.lower()
 
     def test_instructions_lifetime_is_the_tail(self, test_env: dict[str, str]) -> None:
-        """Порядок слагаемых зафиксирован: «логи → lifetime», lifetime — последний."""
+        """The term order is fixed: "logs → lifetime", the lifetime is the last."""
         from app.config import get_settings
         from app.services import build_services
         from app.storage.db import init_db
@@ -1753,14 +1780,14 @@ class TestInstructionsBudget:
         text = build_instructions(services, settings)
         lifetime = _note_lifetime_section(services, settings)
         assert lifetime == _NOTE_LIFETIME_SECTION
-        # Хвост целиком: раздел логов (если включён) + строка про lifetime.
+        # The whole tail: the logs section (if enabled) + the lifetime line.
         assert text.endswith(_logs_section(services, settings) + lifetime)
         logs = _logs_section(services, settings)
         if logs:
             assert text.index(logs) < text.index(lifetime)
 
     def test_instructions_lifetime_canon_verbatim(self) -> None:
-        """Константа — дословный литерал канона постановки no46-02."""
+        """The constant is the verbatim literal of the no46-02 brief canon."""
         from app.transport.mcp import _NOTE_LIFETIME_SECTION
 
         canon = (
@@ -1771,7 +1798,7 @@ class TestInstructionsBudget:
         assert _NOTE_LIFETIME_SECTION == canon
 
     def test_instructions_lifetime_within_budget(self, test_env: dict[str, str]) -> None:
-        """Строка про lifetime влезает в бюджет §2 и не вытесняет соседние слагаемые."""
+        """The lifetime line fits the §2 budget and does not displace the neighboring terms."""
         from app.config import get_settings
         from app.services import build_services
         from app.storage.db import init_db
@@ -1784,10 +1811,10 @@ class TestInstructionsBudget:
         settings = get_settings()
         init_db(settings)
         instructions = build_instructions(build_services(settings))
-        # Бюджет §2 (LSBN-F-11): грубая оценка токенов ≈ длина/4, лимит 1300.
+        # The §2 budget (LSBN-F-11): a rough token estimate ≈ len/4, the 1300 limit.
         assert len(instructions.encode("utf-8")) / 4 <= 1300
         assert _NOTE_LIFETIME_SECTION in instructions
-        # Строка не вытесняет правила неймспейсов и анонс навыков.
+        # The line does not displace the namespace rules and the skills announce.
         assert _NS_RULES in instructions
         assert "Hierarchical namespaces are large sections" in instructions
         assert "Skills are stored procedures" in instructions
@@ -1795,13 +1822,13 @@ class TestInstructionsBudget:
 
 
 class TestFreshnessMCP:
-    """no29-01: невалидное `updated_after` — мягкий отказ с хинтом (fail+hint)."""
+    """no29-01: an invalid `updated_after` — a soft refusal with a hint (fail+hint)."""
 
     @pytest.mark.asyncio
     async def test_memory_search_invalid_updated_after_hint(
         self, server_url: str
     ) -> None:
-        """Оба режима: без исключения, с единственным хинтом свежести."""
+        """Both modes: without an exception, with the single freshness hint."""
         async with connect(server_url) as session:
             for mode in ("semantic", "title"):
                 found = (await session.call_tool(
@@ -1815,7 +1842,7 @@ class TestFreshnessMCP:
     async def test_memory_list_invalid_updated_after_hint(
         self, server_url: str
     ) -> None:
-        """Листинг: пустая выдача с хинтом (как неизвестный detail)."""
+        """The listing: an empty output with a hint (as an unknown detail)."""
         async with connect(server_url) as session:
             listed = (await session.call_tool(
                 "memory_list", {"updated_after": "xx"}
@@ -1825,15 +1852,16 @@ class TestFreshnessMCP:
 
 
 class TestFreshnessBoundaryMCP:
-    """№29 (FR-2.6): граница `updated_after` ВКЛЮЧАЮЩАЯ на обвих MCP-
-    поверхностях — листинг (`n.updated_at >= ?`) и поиск (обе стороны
-    гибрида: FTS и набор активных кандидатов вектора).
+    """No. 29 (FR-2.6): the `updated_after` boundary is INCLUSIVE over the
+    whole MCP surface — the listing (`n.updated_at >= ?`) and the search
+    (both sides of the hybrid: the FTS and the active vector candidate set).
 
-    Почему отдельная проверка: приёмка №29 ставит пробе `updated_at` РАВНЫЙ
-    границе и ждёт её в выдаче. Идём в собственном узле изолированной БД и с
-    `namespace_exact`: окно свежести укладывается в одну страницу, поэтому
-    видна сама граница, а не хвост длинной выдачи; текст обеих проб несёт
-    один маркер, так что без фильтра поиск вернул бы обе.
+    Why a separate check: the no. 29 acceptance sets a probe `updated_at`
+    EQUAL to the boundary and expects it in the output. We go into our own
+    node of an isolated DB and with `namespace_exact`: the freshness window
+    fits one page, so the boundary itself is visible, not the tail of a
+    long output; the text of both probes carries one marker, so without the
+    filter the search would return both.
     """
 
     node = "freshness-check"
@@ -1842,7 +1870,7 @@ class TestFreshnessBoundaryMCP:
 
     @staticmethod
     def _set_updated_at(db_path: str, note_id: int, stamp: str) -> None:
-        """Прямая правка updated_at (триггер FTS — UPDATE OF text,title — не срабатывает)."""
+        """A direct updated_at edit (the FTS trigger — UPDATE OF text,title — does not fire)."""
         with sqlite3.connect(db_path) as conn:
             conn.execute(
                 "UPDATE notes SET updated_at = ? WHERE id = ?", (stamp, note_id)
@@ -1851,7 +1879,7 @@ class TestFreshnessBoundaryMCP:
     async def _save_pair(
         self, session: ClientSession, marker: str
     ) -> tuple[int, int]:
-        """Две пробы в своём узле: одна ляжет ровно на границу, вторая — раньше."""
+        """Two probes in our own node: one lands exactly at the boundary, the other — earlier."""
         on_boundary = (await session.call_tool(
             "memory_save",
             {
@@ -1875,7 +1903,7 @@ class TestFreshnessBoundaryMCP:
     async def test_memory_list_keeps_the_note_updated_at_the_boundary(
         self, ns_url: str, ns_db: str
     ) -> None:
-        """Заметка с `updated_at`, РАВНЫМ границе, остаётся; старее — нет."""
+        """A note with `updated_at` EQUAL to the boundary stays; older — no."""
         _register_namespace(
             ns_db, self.node, "Узел проверки свежести. Тестовый узел приёмки."
         )
@@ -1902,7 +1930,7 @@ class TestFreshnessBoundaryMCP:
     async def test_memory_search_keeps_the_note_updated_at_the_boundary(
         self, ns_url: str, ns_db: str
     ) -> None:
-        """Тот же маркер у обеих проб: после фильтра остаётся только граница."""
+        """The same marker at both probes: after the filter only the boundary stays."""
         _register_namespace(
             ns_db, self.node, "Узел проверки свежести. Тестовый узел приёмки."
         )

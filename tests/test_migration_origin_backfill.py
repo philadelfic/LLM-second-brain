@@ -1,7 +1,7 @@
 """The origin backfill of the split parts (3.6.2): notes.origin_note_id from migration_notes.
 
     The source of truth is the `migration_notes` row of a split source
-    ('нарезана' + the new_ids JSON of its parts), not a meta stamp — meta is
+    (the split status marker + the new_ids JSON of its parts), not a meta stamp — meta is
     poured between bases. Idempotency lives in the data
     (`WHERE origin_note_id IS NULL`): a second start fills nothing and an
     already filled part is never overwritten. A base without the migration

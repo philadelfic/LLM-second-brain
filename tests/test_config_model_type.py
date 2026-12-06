@@ -14,9 +14,6 @@ import pytest
 from app.config import ConfigError, get_settings
 
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://localhost:11434",
-    "SUMMARY_BASE_URL": "http://localhost:11434",
-    "SUMMARY_MODEL": "lfm2.5:latest",
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "lfm2.5:latest",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -38,14 +35,15 @@ def load(monkeypatch: pytest.MonkeyPatch, **overrides: str):
 def test_model_types_default_generation(monkeypatch) -> None:
     monkeypatch.delenv("DB_PATH", raising=False)
     settings = load(monkeypatch)
-    assert settings.summary_model_type == "generation"
     assert settings.judge_model_type == "generation"
+    # LSBN-S-21: the group model type is cut out — the operation has its own env
+    assert settings.summarize_model_type is None
 
 
 def test_invalid_model_type_fatal(monkeypatch) -> None:
     monkeypatch.delenv("DB_PATH", raising=False)
-    with pytest.raises(ConfigError, match="summary_model_type"):
-        load(monkeypatch, SUMMARY_MODEL_TYPE="smart")
+    with pytest.raises(ConfigError, match="summarize_model_type"):
+        load(monkeypatch, SUMMARIZE_MODEL_TYPE="smart")
 
 
 def test_decision_on_generative_slot_fatal(monkeypatch) -> None:
@@ -57,7 +55,6 @@ def test_decision_on_generative_slot_fatal(monkeypatch) -> None:
 def test_timeout_defaults(monkeypatch) -> None:
     monkeypatch.delenv("DB_PATH", raising=False)
     settings = load(monkeypatch)
-    assert settings.summary_timeout_sec == 900
     assert settings.judge_timeout_sec == 900
     assert settings.slot_min_timeout_sec == 300
 

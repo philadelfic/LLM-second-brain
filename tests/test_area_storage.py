@@ -1,9 +1,9 @@
-"""Схема областей (субстрат 3.0.0, постановка 00): DDL, апгрейд живой БД, идемпотентность.
+"""Area schema (substrate 3.0.0, spec 00): DDL, live-DB upgrade, idempotency.
 
-ARCH substrate §3.1–3.2: отдельные таблицы/FTS5(trigram)/vec0 по областям
-skills/terms/user в общей БД notes.db; апгрейд v2.2.1 → 3.0.0 — идемпотентный
-старт без ручных миграций; существующие объекты заметок не пересоздаются и не
-теряют данные; повторный init_db — no-op.
+ARCH substrate §3.1–3.2: separate tables/FTS5(trigram)/vec0 per area
+skills/terms/user in the shared notes.db; the upgrade v2.2.1 → 3.0.0 is an idempotent
+start without manual migrations; the existing note objects are not recreated and do not
+lose data; a repeated init_db is a no-op.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from app.config import get_settings
 from app.storage import area_vectors, vectors
 from app.storage.db import init_db, session, transaction
 
-# Объекты субстрата: таблицы записей, FTS-индексы, vec0, архив/мета скиллов.
+# Substrate objects: record tables, FTS indexes, vec0, skills archive/meta.
 AREA_TABLES = {
     "skills",
     "skills_fts",
@@ -40,16 +40,16 @@ AREA_TRIGGERS = {
     "user_facts_fts_au",
 }
 AREA_RECORDS = ("skills", "terms", "user_facts")
-# Колонки, общие для всех записей областей (контракт постановки 00).
+# Columns common to all area records (spec 00 contract).
 COMMON_COLUMNS = {"id", "vector_status", "created_at", "updated_at", "deleted_at"}
 
 
 @pytest.fixture
 def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД размерности 8 (вектора — литеральные, без внешних сервисов).
+    """A DB of dimension 8 (vectors are literal, no external services).
 
-    Сид skill-создателя (lsb-0007-04) снимаем: субстрат проверяет схему
-    областей на пустых таблицах (сид — контракт фичи lsb-0007, его проверяет
+    We remove the skill-creator seed (lsb-0007-04): the substrate checks the schema
+    of the areas on empty tables (the seed is the contract of feature lsb-0007, it is checked by
     tests/test_skills_announce.py).
     """
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
@@ -62,12 +62,12 @@ def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _objects(conn) -> set[str]:
-    """Имена всех объектов схемы (таблицы/индексы/триггеры)."""
+    """Names of all schema objects (tables/indexes/triggers)."""
     return {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
 
 
 def _drop_area_objects(conn) -> None:
-    """Эмуляция живой БД v2.2.1: объектов областей ещё нет (новизна 3.0.0)."""
+    """Emulation of a live v2.2.1 DB: area objects do not exist yet (the 3.0.0 novelty)."""
     for trigger in AREA_TRIGGERS:
         conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
     conn.execute("DROP INDEX IF EXISTS idx_terms_key_active")
@@ -88,7 +88,7 @@ def _drop_area_objects(conn) -> None:
 
 
 def _seed_note(conn, note_id: int, text: str, title: str) -> None:
-    """Заметка образца v2.2.1: вектор готов (notes_vec), статус ok."""
+    """A v2.2.1 sample note: the vector is ready (notes_vec), status ok."""
     embedder = HashEmbedder(8)
     conn.execute(
         "INSERT INTO notes (id, text, title, vector_status) VALUES (?, ?, ?, 'ok')",
@@ -98,7 +98,7 @@ def _seed_note(conn, note_id: int, text: str, title: str) -> None:
 
 
 class TestAreaSchema:
-    """DDL субстрата: таблицы, FTS-индексы, триггеры, vec0, частичный UNIQUE."""
+    """Substrate DDL: tables, FTS indexes, triggers, vec0, partial UNIQUE."""
 
     def test_area_tables_and_triggers_created(self, dim8) -> None:
         with session(dim8) as conn:
@@ -108,7 +108,7 @@ class TestAreaSchema:
         assert "idx_terms_key_active" in names
 
     def test_common_columns_and_vector_status_default(self, dim8) -> None:
-        """Общие колонки записей + умолчание vector_status='pending'."""
+        """Record columns + vector_status='pending' default."""
         with session(dim8) as conn:
             for table in AREA_RECORDS:
                 columns = {
@@ -128,7 +128,7 @@ class TestAreaSchema:
                 assert row["updated_at"] == row["created_at"]
 
     def test_area_fts_external_content_trigram(self, dim8) -> None:
-        """FTS-индексы областей — внешний контент с trigram-токенизатором."""
+        """Area FTS indexes — external content with a trigram tokenizer."""
         with session(dim8) as conn:
             for table, fts in (
                 ("skills", "skills_fts"),
@@ -143,18 +143,18 @@ class TestAreaSchema:
                 assert "tokenize='trigram'" in sql
 
     def test_terms_partial_unique_indexes_active_only(self, dim8) -> None:
-        """UNIQUE(term_norm, context_norm) — только по активным записям (lsb-0008)."""
+        """UNIQUE(term_norm, context_norm) — only over active records (lsb-0008)."""
         with session(dim8) as conn, transaction(conn):
             conn.execute(
                 "INSERT INTO terms (term, term_norm, context, context_norm, definition) "
                 "VALUES ('ГЗ', 'гз', 'студенты МГУ', 'студенты мгу', 'госэкзамен')"
             )
-            with pytest.raises(Exception):  # sqlite3.IntegrityError из session()
+            with pytest.raises(Exception):  # sqlite3.IntegrityError from session()
                 conn.execute(
                     "INSERT INTO terms (term, term_norm, context, context_norm, definition) "
                     "VALUES ('гз', 'гз', 'студенты мгу', 'студенты мгу', 'дубль')"
                 )
-        # Soft delete освобождает ключ: частичный индекс фильтрует активные.
+        # Soft delete frees the key: the partial index filters active records.
         with session(dim8) as conn, transaction(conn):
             conn.execute(
                 "UPDATE terms SET deleted_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') "
@@ -167,7 +167,7 @@ class TestAreaSchema:
             assert conn.execute("SELECT COUNT(*) FROM terms").fetchone()[0] == 2
 
     def test_fts_triggers_sync_insert_and_update(self, dim8) -> None:
-        """Триггеры областей: INSERT индексирует, UPDATE переключает подстроки."""
+        """Area triggers: INSERT indexes, UPDATE switches substrings."""
         with session(dim8) as conn, transaction(conn):
             conn.execute(
                 "INSERT INTO skills (name, description, steps, text) "
@@ -199,7 +199,7 @@ class TestAreaSchema:
             ] == [1]
 
     def test_area_sql_does_not_reference_notes(self, dim8) -> None:
-        """Изоляция на уровне таблиц: DDL области не адресует notes*."""
+        """Table-level isolation: the area DDL does not address notes*."""
         with session(dim8) as conn:
             rows = conn.execute(
                 "SELECT name, sql FROM sqlite_master WHERE name IN "
@@ -207,28 +207,28 @@ class TestAreaSchema:
                 "'terms','terms_fts','terms_vec','user_facts','user_facts_fts',"
                 "'user_facts_vec','idx_terms_key_active')"
             ).fetchall()
-        assert rows  # все объекты областей на месте
+        assert rows  # all area objects are in place
         for row in rows:
             assert "notes" not in (row["sql"] or "").lower()
 
 
 class TestUpgradeFromV221:
-    """Апгрейд живой БД v2.2.1 → 3.0.0 без ручных миграций."""
+    """Upgrade of a live v2.2.1 DB → 3.0.0 without manual migrations."""
 
     def test_live_db_upgrades_notes_intact(self, dim8, caplog) -> None:
-        """Объекты областей создаются, заметки и их индексы целы."""
+        """Area objects are created, notes and their indexes are intact."""
         with session(dim8) as conn, transaction(conn):
             _seed_note(conn, 1, "живая заметка про паровозостроение", "Сводка")
-            _drop_area_objects(conn)  # БД «до 3.0.0»: областей нет
+            _drop_area_objects(conn)  # DB "before 3.0.0": no areas
         with session(dim8) as conn:
             assert "skills" not in _objects(conn)
 
-        init_db(dim8)  # апгрейд стартом
+        init_db(dim8)  # upgrade on start
 
         with session(dim8) as conn:
             assert AREA_TABLES <= _objects(conn)
             assert AREA_TRIGGERS <= _objects(conn)
-            # заметки целы: строка, статус, вектор, FTS-индекс
+            # notes intact: row, status, vector, FTS index
             row = conn.execute(
                 "SELECT text, vector_status FROM notes WHERE id = 1"
             ).fetchone()
@@ -242,7 +242,7 @@ class TestUpgradeFromV221:
                     ('"паровозостроение"',),
                 )
             ] == [1]
-            # vec0 областей созданы под текущую размерность
+            # area vec0 created for the current dimension
             for table, _column in area_vectors.VEC_TABLES:
                 sql = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE name = ?", (table,)
@@ -250,19 +250,19 @@ class TestUpgradeFromV221:
                 assert "float[8]" in sql
 
     def test_repeat_init_db_is_noop(self, dim8, caplog) -> None:
-        """Повторный init_db: объекты те же, данные целы, перестройки нет."""
+        """Repeated init_db: the objects are the same, data intact, no rebuild."""
         with session(dim8) as conn, transaction(conn):
             _seed_note(conn, 1, "заметка для повторного старта", "Сводка")
             _drop_area_objects(conn)
-        init_db(dim8)  # апгрейд
+        init_db(dim8)  # upgrade
         with session(dim8) as conn:
             before = _objects(conn)
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="app"):
-            init_db(dim8)  # повторный старт — no-op
+            init_db(dim8)  # repeated start — no-op
         with session(dim8) as conn:
             assert _objects(conn) == before
-            assert vectors.get_vector(conn, 1) is not None  # вектора не сброшены
+            assert vectors.get_vector(conn, 1) is not None  # vectors not reset
             assert (
                 conn.execute("SELECT vector_status FROM notes WHERE id = 1").fetchone()[0]
                 == "ok"
@@ -274,7 +274,7 @@ class TestUpgradeFromV221:
         ]
 
     def test_model_change_resets_area_vectors(self, dim8, monkeypatch, caplog) -> None:
-        """Смена модели/размерности: area-vec дропнуты, записи областей → pending."""
+        """Model/dimension change: area-vecs dropped, area records → pending."""
         embedder = HashEmbedder(8)
         with session(dim8) as conn, transaction(conn):
             conn.execute(
@@ -320,7 +320,7 @@ class TestUpgradeFromV221:
                 sql = conn.execute(
                     "SELECT sql FROM sqlite_master WHERE name = ?", (table,)
                 ).fetchone()[0]
-                assert "float[16]" in sql  # пересозданы под новую размерность
+                assert "float[16]" in sql  # recreated for the new dimension
         assert [
             record
             for record in caplog.records

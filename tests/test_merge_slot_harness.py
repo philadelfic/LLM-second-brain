@@ -1,16 +1,16 @@
-"""Подставной провайдер слота: характеры отказа merge на проде (LSBN-T-35, G2).
+"""A substitute slot provider: the merge failure modes in production (LSBN-T-35, G2).
 
-На проде merge-путь падал не «сетью», а ответами модели: (а) текст вместо
-JSON-объекта, (б) пустой `content` при непустом рассуждении (бюджет ответа съеден
-`thinking`), (в) ответ, обрезанный по лимиту вывода (`finish_reason=length`).
-Ни один из этих характеров не воспроизводился тестом — только наблюдался на бою.
+In production the merge path failed not with the "network", but with the answers of the model: (a) a text
+instead of a JSON object, (b) an empty `content` with a non-empty reasoning (the answer budget is eaten
+by `thinking`), (c) an answer cut by the output limit (`finish_reason=length`).
+Not one of these failure modes was reproduced by a test — it was only observed in battle.
 
-Здесь подставной провайдер говорит ровно эти три ответа на уровне ПРОВОДА
-(`httpx.MockTransport`): настоящий `LLMClient`, настоящий `SummaryService`,
-настоящая merge-петля воркера — подменён только ответ модели. Проверяется
-контракт отказа на паре ОБЫЧНЫХ заметок (`origin_note_id IS NULL`, то есть
-барьер «один исходник» не при чём): данные не теряются, пара встаёт в
-ретрай/attention по существующему контракту, повторы ограничены и замирают.
+Here the substitute provider says exactly these three answers at the WIRE level
+(`httpx.MockTransport`): the real `LLMClient`, the real `SummaryService`,
+the real merge loop of the worker — only the answer of the model is substituted. The failure
+contract is checked on a pair of ORDINARY notes (`origin_note_id IS NULL`, that is
+the barrier "one origin" is not involved): the data is not lost: the shared repair loop repairs in the thread or
+quarantines — the pair is DEFERRED (OQ-4), the repeats are finite.
 """
 
 from __future__ import annotations
@@ -28,14 +28,22 @@ from app.services.summary import SummaryService
 from app.services.worker import BackgroundWorker
 from app.storage.db import init_db, session
 
-SLOT_MAX_ATTEMPTS = 3  # SLOT_MAX_ATTEMPTS теста: быстро и без пауз слота
-SLOT_PAUSE_AFTER = 2  # пауза слота наступает раньше attention (порог внимания выше)
+SLOT_MAX_ATTEMPTS = 3  # the SLOT_MAX_ATTEMPTS of the test: fast and without the slot pauses
+SLOT_PAUSE_AFTER = 2  # the slot pause comes earlier than the attention (the attention threshold is higher)
 
-#: Характер отказа → ожидаемый исход слота (контракт #39/#50).
+#: A failure mode → the expected outcome of the slot (the contract #39/#50).
+#: LSBN-S-21: the answer contract of the merge operation — a free text with a delimiter
+#: (`parts-by-delimiter`), therefore the "prose" and the "cut JSON" PASS the parsing
+#: (it is a part of the answer, not a failure). A broken answer breaks the CALL of the client: an empty
+#: content. The failure modes:
+#:   prose — an empty answer without reasoning (the model answered into the void);
+#:   empty-reasoning — an empty answer with reasoning and `stop` (spec 6.7, P-13:
+#:                   this is `empty` / `empty_with_thinking`, not an eaten budget);
+#:   cut — an empty answer cut by the output limit.
 EXPECTED_OUTCOME = {
-    "prose": "off_contract",  # ответ не JSON-объект контракта merge
-    "empty-reasoning": "truncated",  # content пуст, рассуждение съело бюджет
-    "cut": "off_contract",  # JSON обрезан по лимиту: разбор не проходит
+    "prose": "empty",  # the content is empty, there is no answer
+    "empty-reasoning": "empty",  # stop + empty content: empty_with_thinking
+    "cut": "truncated",  # the answer is cut by the output limit
 }
 
 TEXTS = [
@@ -45,11 +53,11 @@ TEXTS = [
 
 
 class BrokenMergeProvider:
-    """Подставной провайдер summary-слота: ответы, которые давала сломанная модель.
+    """A substitute provider of the summary slot: the answers that the broken model gave.
 
-    Один и тот же экземпляр отвечает на все chat-запросы слота (транспорт общий
-    для операций summarize/title/merge/split). Журнал `requests` — тела запросов:
-    тест проверяет, что повторы ограничены и после attention слот молчит.
+    The same instance answers all the chat requests of the slot (the transport is common
+    for the operations summarize/title/merge/split). The log of `requests` — the bodies of the requests:
+    the test checks that the repeats are limited and that after the attention the slot is silent.
     """
 
     def __init__(self, mode: str) -> None:
@@ -67,12 +75,11 @@ class BrokenMergeProvider:
         return httpx.Response(200, json=self._answer())
 
     def _answer(self) -> dict:
-        """Ответ ollama-совместимого chat-роута (единственный путь слота)."""
+        """The answer of the ollama-compatible chat route (the only path of the slot)."""
         if self.mode == "prose":
-            return _chat(
-                "Конечно! Вот объединённая заметка: оба текста говорят об одном "
-                "и том же бэкапе кластера, поэтому я собрал их вместе."
-            )
+            # An empty answer: the answer contract (a free text) parses any
+            # text, the CALL breaks — an empty content (LSBN-S-21).
+            return _chat("")
         if self.mode == "empty-reasoning":
             return _chat(
                 "",
@@ -81,14 +88,9 @@ class BrokenMergeProvider:
                     "самодостаточные части..."
                 ),
             )
-        # cut: JSON оборван на середине — как обрезанный по лимиту ответ модели
-        return _chat(
-            (
-                '{"parts": [{"title": "Объединённая заметка", '
-                '"text": "Ежедневный бэкап кластера: проверяем снимок'
-            ),
-            done_reason="length",
-        )
+        # cut: the answer is cut by the output limit — the content is empty, `done_reason`
+        # = length (the answer budget is exhausted).
+        return _chat("", done_reason="length")
 
 
 def _chat(
@@ -114,6 +116,15 @@ def slot_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("PENDING_RETRY_SEC", "0")
     monkeypatch.setenv("SLOT_MAX_ATTEMPTS", str(SLOT_MAX_ATTEMPTS))
     monkeypatch.setenv("SLOT_PAUSE_AFTER", str(SLOT_PAUSE_AFTER))
+    # LSBN-S-21: the addresses belong to the OPERATIONS (one slot mode) — without them
+    # the client of the operation does not know the addresses.
+    monkeypatch.setenv("MERGE_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("SUMMARIZE_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("TITLE_BASE_URL", "http://127.0.0.1:1")
+    # Release 3.10.0 (LSBN-E-2, P-03): the bench checks the OUTCOMES of the `capped` mode
+    # (the limit is sent, "the budget is eaten by the reasoning" — as before); the default
+    # mode is `unlimited`.
+    monkeypatch.setenv("MERGE_BUDGET_MODE", "capped")
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -121,13 +132,15 @@ def slot_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _merge_job(worker: BackgroundWorker, settings, note_id: int, older_id: int) -> int:
-    """Merge-работа в очереди summary — как её ставит judge-петля."""
+    """A merge job in the summary queue — as the judge loop puts it."""
     worker._create_job(
         "summary", "merge", note_id, payload=json.dumps({"older_id": older_id})
     )
     with session(settings) as conn:
+        # LSBN-S-21: the row of the job carries the name of the OPERATION (`merge`), and not the name
+        # of the slot group (one slot mode).
         row = conn.execute(
-            "SELECT id FROM worker_jobs WHERE slot = 'summary' AND kind = 'merge' "
+            "SELECT id FROM worker_jobs WHERE slot = 'merge' AND kind = 'merge' "
             "AND note_id = ? ORDER BY id DESC",
             (note_id,),
         ).fetchone()
@@ -159,9 +172,26 @@ def _events(caplog, event: str) -> list:
     ]
 
 
+
+class _EventCapture(logging.Handler):
+    """The records of the "app" logger, whatever the level and the propagation."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def events(self, name: str) -> list[logging.LogRecord]:
+        return [
+            r for r in self.records if getattr(r, "event", None) == name
+        ]
+
+
 @pytest.mark.parametrize("mode", sorted(EXPECTED_OUTCOME))
-def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) -> None:
-    """Сломанный ответ модели: обе заметки живы, пара в attention, повторы конечны."""
+def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode) -> None:
+    """A broken answer of the model: both notes are alive, the pair is deferred, the repeats are finite."""
     provider = BrokenMergeProvider(mode)
     notes = NoteService(slot_env, FailingEmbedder())
     older_id = int(notes.save(TEXTS[0])["id"])
@@ -170,53 +200,59 @@ def test_broken_merge_answer_keeps_the_pair_and_stops(slot_env, mode, caplog) ->
     worker = BackgroundWorker(slot_env, HashEmbedder(8), summarizer)
     job_id = _merge_job(worker, slot_env, note_id, older_id)
 
-    with caplog.at_level(logging.WARNING, logger="app"):
-        for _ in range(SLOT_MAX_ATTEMPTS):
-            # 0 — ни одна работа не ЗАКРЫТА: пара осталась pending на повтор.
-            assert worker.process_merge_pending() == 0
-            # NFR-3: сломанный ответ не портит данные — обе заметки живы.
-            assert _alive_texts(slot_env) == TEXTS
-        calls_at_attention = len(provider.requests)
+    capture = _EventCapture()
+    logging.getLogger("app").addHandler(capture)
+    try:
+        # The shared repair loop (3.10.0): a broken answer is repaired in the
+        # thread (an empty content — a claim round) or quarantined (the eaten
+        # budget — one call); without convergence the pair is DEFERRED (OQ-4)
+        # and the job is closed on the FIRST pass — no retry ladder.
+        assert worker.process_merge_pending() == 1
+        # NFR-3: a broken answer does not spoil the data — both notes are alive.
+        assert _alive_texts(slot_env) == TEXTS
 
         state = _job_state(slot_env, job_id)
-        assert state["status"] == "pending"  # работа осталась в очереди
-        assert state["attention_at"] is not None  # но ждёт человека
-        assert state["attempts"] == SLOT_MAX_ATTEMPTS
-        assert state["last_outcome"] == EXPECTED_OUTCOME[mode]
+        assert state["status"] == "done"  # the job is closed by the deferral
+        assert state["attention_at"] is None  # a quarantine, not the ladder
 
-        # Пара вморожена: следующие циклы не берут её и не зовут модель.
+        # The pair is released: the next cycles take nothing and do not call the model.
+        calls_at_defer = len(provider.requests)
         for _ in range(3):
             assert worker.process_merge_pending() == 0
-        assert len(provider.requests) == calls_at_attention
+        assert len(provider.requests) == calls_at_defer
+    finally:
+        logging.getLogger("app").removeHandler(capture)
 
-    # Повтор конечен: одна попытка на цикл (авто-повтор бюджета — не больше двух).
-    assert SLOT_MAX_ATTEMPTS <= calls_at_attention <= 2 * SLOT_MAX_ATTEMPTS
-    failures = _events(caplog, "dedup_merge_failed")
-    assert len(failures) == SLOT_MAX_ATTEMPTS
-    assert {record.outcome for record in failures} == {EXPECTED_OUTCOME[mode]}
-    assert {record.older_id for record in failures} == {older_id}
-    assert {record.note_id for record in failures} == {note_id}
+    # The repeat is finite: the loop's rounds only (an empty answer — a claim
+    # round; the eaten budget — a single call).
+    assert 1 <= calls_at_defer <= 4
+    deferrals = capture.events("dedup_merge_deferred")
+    assert len(deferrals) == 1
+    assert deferrals[0].older_id == older_id
+    assert deferrals[0].note_id == note_id
 
-    # Данные целы: две заметки, тексты не изменены, частей слияния не появилось.
+    # The data is intact: two notes, the texts are not changed, the merge parts did not appear.
     assert _alive_texts(slot_env) == TEXTS
     with session(slot_env) as conn:
         assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 2
         origins = conn.execute(
             "SELECT DISTINCT origin_note_id FROM notes"
         ).fetchall()
-    assert [row[0] for row in origins] == [None]  # обычная пара, не части нарезки
+    assert [row[0] for row in origins] == [None]  # an ordinary pair, not the parts of a slicing
 
-    # Attention виден и оператору, и /health — с причиной отказа слота.
-    attention = worker.attention_jobs()
-    assert len(attention) == 1
-    assert attention[0]["job_id"] == job_id
-    assert attention[0]["outcome"] == EXPECTED_OUTCOME[mode]
-    assert attention[0]["attempts"] == SLOT_MAX_ATTEMPTS
-    health = worker.slots_health()["summary"]
-    assert health["attention"] == 1
-    assert worker.queues_health()["summary"]["pending"] == 0
+    # No attention row: the quarantine resolved as a deferral (OQ-4) — the
+    # ladder (SLOT_MAX_ATTEMPTS, attention_at) is the pre-loop contract.
+    assert worker.attention_jobs() == []
+    # LSBN-S-21: the record of the merge operation — under its name (`merge`).
+    health = worker.slots_health()["merge"]
+    assert health["attention"] == 0
+    # LSBN-S-21: the queue of the merge operation — its own (`merge`); the job
+    # is done: neither pending nor attended.
+    merge_queue = worker.queues_health()["merge"]
+    assert merge_queue["pending"] == 0
+    assert merge_queue["attention"] == 0
     if mode == "cut":
-        # Причина видна без журнала: ответ модели обрезан по лимиту вывода.
+        # The reason is visible without the log: the answer of the model is cut by the output limit.
         assert health["last_finish_reason"] == "length"
     else:
         assert health["last_finish_reason"] != "length"

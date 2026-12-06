@@ -373,6 +373,17 @@ def _head(conn: sqlite3.Connection, entity: str, entity_id: int) -> int:
     return 0 if row is None or row[0] is None else int(row[0])
 
 
+def head_version(conn: sqlite3.Connection, entity: str, entity_id: int) -> int:
+    """A record's head version — the public form of `_head` (LSBN-F-29).
+
+            The merge journal (FR-11) reads the head version of both sides
+            BEFORE the merge mutations: it is the "version before merge" the
+            record points at (the snapshot the unmerge reads back). The same
+            connection as the caller — no session of its own.
+    """
+    return _head(conn, entity, entity_id)
+
+
 def record_initial(
     conn: sqlite3.Connection,
     entity: str,

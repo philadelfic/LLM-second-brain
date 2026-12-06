@@ -1,9 +1,9 @@
-"""Обвязка областей (субстрат 3.0.0): нормализация, триграммное сходство, AreaSearch.
+"""The area harness (substrate 3.0.0): the normalization, the trigram similarity, AreaSearch.
 
-Постановка 00, пул 2: юниты на `normalize_key`/`trigram_similarity` и
-гибридный поиск области (vec0-KNN + FTS5 BM25 → RRF, фильтр `deleted_at IS
-NULL`, дедупликация id, FTS-only деградация + warning). Изоляция проверяется
-в обе стороны: поиск области не отдаёт заметки, поиск заметок — области.
+Spec 00, pool 2: the units on `normalize_key`/`trigram_similarity` and
+the hybrid area search (vec0-KNN + FTS5 BM25 → RRF, the filter `deleted_at IS
+NULL`, the dedup of the ids, the FTS-only degradation + a warning). The isolation is checked
+in both directions: the area search does not return the notes, the note search — the areas.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ DIM = 8
 
 @pytest.fixture
 def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД размерности 8 + настройки (вектора — литеральные, без сети)."""
+    """A DB of dimension 8 + the settings (the vectors are literal, no network)."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
@@ -70,7 +70,7 @@ def _fact(conn, name: str, body: str, status: str = "ok") -> int:
 
 
 def _vectorize(conn, spec, row_id: int, text: str) -> None:
-    """Вектор записи области — как его пишет петля areas воркера."""
+    """The vector of an area record — as the worker's areas loop writes it."""
     area_vectors.upsert(
         conn, spec.vec_table, spec.vec_id_column, row_id, HashEmbedder(DIM).embed(text)
     )
@@ -80,7 +80,7 @@ def _vectorize(conn, spec, row_id: int, text: str) -> None:
 
 
 class TestNormalizeKey:
-    """lower → trim → схлопывание пробелов → ё→е (канон lsb-0008/0009)."""
+    """lower → trim → the collapsing of the spaces → yo→e (the canon lsb-0008/0009)."""
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -88,9 +88,9 @@ class TestNormalizeKey:
             ("  ГЗ   МГУ ", "гз мгу"),
             ("Ёлка", "елка"),
             ("ЕЛКА", "елка"),
-            ("уже готово", "уже готово"),  # «уже» не трогаем — там «ж», не «ё»
+            ("уже готово", "уже готово"),  # the first word has no yo-letter — stays untouched
             ("a\tb\n  c", "a b c"),
-            ("Хлеб\u00a0и\u00a0соль", "хлеб и соль"),  # NBSP — пробел для \s
+            ("Хлеб\u00a0и\u00a0соль", "хлеб и соль"),  # NBSP — a space for \s
             ("", ""),
         ],
     )
@@ -107,7 +107,7 @@ class TestNormalizeKey:
 
 class TestTrigramSimilarity:
     def test_bounds_and_symmetry(self) -> None:
-        """Значение всегда 0..1 и симметрично по аргументам."""
+        """The value is always 0..1 and symmetric in the arguments."""
         samples = [
             "МГУ",
             "студенты МГУ",
@@ -126,26 +126,26 @@ class TestTrigramSimilarity:
                 assert value == pytest.approx(trigram_similarity(right, left))
 
     def test_normalization_applied(self) -> None:
-        """Регистр и ё/е не создают различий; пробелы схлопываются."""
+        """The case and yo/e create no differences; the spaces are collapsed."""
         assert trigram_similarity("МГУ", "мгу") == 1.0
         assert trigram_similarity("Ёлка", "елка") == 1.0
         assert trigram_similarity("ГЗ   МГУ", "гз мгу") == 1.0
 
     def test_close_contexts_above_term_threshold(self) -> None:
-        """Канонный кейс lsb-0008 §3.5: «МГУ» — близкий контекст «студенты МГУ»."""
+        """The canon case lsb-0008 §3.5: the "MGU" term with the close context "MGU students"."""
         assert trigram_similarity("МГУ", "студенты МГУ") >= 0.75
 
     def test_unrelated_and_degenerate(self) -> None:
         assert trigram_similarity("МГУ", "бухгалтерия") == 0.0
         assert trigram_similarity("", "МГУ") == 0.0
         assert trigram_similarity("", "") == 0.0
-        # короче триграммы и не равны — триграмм нет, сходства нет
+        # shorter than a trigram and not equal — no trigrams, no similarity
         assert trigram_similarity("аб", "вг") == 0.0
-        # равные короткие строки — тождество
+        # equal short strings — an identity
         assert trigram_similarity("аб", "аб") == 1.0
 
     def test_containment_is_high(self) -> None:
-        """Тригаммы одной строки целиком содержатся в другой — близко."""
+        """The trigrams of one string are fully contained in another — close."""
         assert trigram_similarity("деплой", "деплой сервиса") == 1.0
 
 
@@ -154,7 +154,7 @@ class TestTrigramSimilarity:
 
 class TestAreaSearchHybrid:
     def test_both_sources_give_full_rrf_score(self, dim8) -> None:
-        """Запись найдена и вектором, и FTS → score = 2/(RRF_K+1)."""
+        """The record is found by the vector and by the FTS → score = 2/(RRF_K+1)."""
         with session(dim8) as conn, transaction(conn):
             row_id = _skill(conn, "Деплой релиза", "как катить релиз")
             _vectorize(conn, SKILLS_AREA, row_id, "Деплой релиза\nкак катить релиз")
@@ -164,7 +164,7 @@ class TestAreaSearchHybrid:
         assert result["warning"] is None
 
     def test_projection_is_area_specific(self, dim8) -> None:
-        """Выдача — проекция области + id/score/cosine (общий помощник)."""
+        """The output is the area projection + id/score/cosine (a shared helper)."""
         with session(dim8) as conn, transaction(conn):
             row_id = _term(conn, "ГЗ", "студенты МГУ", "госэкзамен")
             _vectorize(conn, TERMS_AREA, row_id, "ГЗ\nстуденты МГУ\nгосэкзамен")
@@ -175,7 +175,7 @@ class TestAreaSearchHybrid:
         assert hit["term"] == "ГЗ"
 
     def test_soft_deleted_records_hidden(self, dim8) -> None:
-        """Мягкое чтение: удалённая запись исчезает, строка и индексы живы."""
+        """A soft read: a deleted record disappears, the row and the indexes stay alive."""
         with session(dim8) as conn, transaction(conn):
             row_id = _fact(conn, "Часовой пояс", "Москва")
         assert AreaSearch(dim8, USER_FACTS_AREA, HashEmbedder(DIM)).search("часовой пояс")[
@@ -191,7 +191,7 @@ class TestAreaSearchHybrid:
         assert result["results"] == []
         assert result["hint"] == HINT_NO_RESULTS
         with session(dim8) as conn:
-            # строка и FTS-индекс физически остаются (trash)
+            # the row and the FTS index physically stay (trash)
             assert conn.execute(
                 "SELECT COUNT(*) FROM user_facts_fts WHERE rowid = ?", (row_id,)
             ).fetchone()[0] == 1
@@ -203,29 +203,29 @@ class TestAreaSearchHybrid:
         assert result["warning"] is None
 
     def test_vector_gate_score_threshold_keeps_probe_real(self, dim8) -> None:
-        """Порог косинуса: vec0-KNN отдаёт k ближайших — нерелевантное режем.
+        """The cosine threshold: vec0-KNN returns the k nearest ones — we cut the irrelevant.
 
-        Без гейта порога (прецедент заметок, SCORE_THRESHOLD) любая непустая
-        область отвечала бы на ЛЮБОЙ запрос, и «пусто = такой записи нет»
-        (мягкий hint пробы, субстрат §3.5) стало бы недостижимым.
+        Without the threshold gate (the precedent of the notes, SCORE_THRESHOLD) any non-empty
+        area would answer ANY query, and «empty = there is no such record»
+        (the soft hint of the probe, the substrate §3.5) would become unreachable.
         """
         with session(dim8) as conn, transaction(conn):
             row_id = _skill(conn, "Деплой релиза", "как катить релиз")
             _vectorize(conn, SKILLS_AREA, row_id, "Деплой релиза\nкак катить релиз")
         searcher = AreaSearch(dim8, SKILLS_AREA, HashEmbedder(DIM))
-        # связанный запрос: вектор выше порога (+ FTS-совпадение) — хит есть
+        # a related query: the vector is above the threshold (+ an FTS match) — there is a hit
         assert [hit["id"] for hit in searcher.search("деплой релиза")["results"]] == [row_id]
-        # нерелевантный запрос: FTS не совпал, вектор ниже порога — пусто + hint
+        # an irrelevant query: the FTS did not match, the vector is below the threshold — empty + a hint
         result = searcher.search("метеостанция на крыше общежития")
         assert result["results"] == []
         assert result["hint"] == HINT_NO_RESULTS
         assert result["warning"] is None
 
     def test_short_query_hint_without_expression(self, dim8) -> None:
-        """Все слова короче 3 символов: trigram не ищет — отдельный hint.
+        """All the words are shorter than 3 characters: trigram does not search — a separate hint.
 
-        Ветка возможна только без векторной стороны (все слова <3 символов),
-        поэтому эмбеддер здесь отказывает (деградация к FTS-only).
+        The branch is possible only without the vector side (all the words <3 characters),
+        therefore the embedder refuses here (a degradation to FTS-only).
         """
         result = AreaSearch(dim8, SKILLS_AREA, FailingEmbedder()).search("аб вг")
         assert result["results"] == []
@@ -256,7 +256,7 @@ class TestAreaSearchHybrid:
 
 class TestAreaSearchDegradation:
     def test_fts_only_when_embedder_fails(self, dim8) -> None:
-        """Отказ эмбеддера — результаты есть, warning про FTS-only (NFR-3)."""
+        """A refusal of the embedder — there are results, a warning about FTS-only (NFR-3)."""
         with session(dim8) as conn, transaction(conn):
             row_id = _skill(conn, "Деплой релиза", "как катить", status="pending")
         result = AreaSearch(dim8, SKILLS_AREA, FailingEmbedder()).search("деплой")
@@ -272,13 +272,13 @@ class TestAreaSearchDegradation:
 
 
 class TestAreaIsolation:
-    """Изоляция в обе стороны: заметки ↔ области (архитектура субстрата §3.2)."""
+    """The isolation in both directions: the notes ↔ the areas (the architecture of the substrate §3.2)."""
 
     def test_area_search_ignores_notes(self, dim8) -> None:
         with session(dim8) as conn, transaction(conn):
             skill_id = _skill(conn, "Деплой сервиса", "как катить релиз")
             _vectorize(conn, SKILLS_AREA, skill_id, "Деплой сервиса\nкак катить релиз")
-        # заметка с теми же словами — в индексах заметок, но не в области
+        # a note with the same words — in the note indexes, but not in the area
         NoteService(dim8, FailingEmbedder()).save(
             "деплой сервиса релиза", title="Деплой заметки"
         )

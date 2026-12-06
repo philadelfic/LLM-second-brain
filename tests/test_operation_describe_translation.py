@@ -100,8 +100,6 @@ class OutcomeDescriber:
 def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mode: str,
 ):
     """The test settings: own database, the slot model, a one-failure pause."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
@@ -122,10 +120,8 @@ def _settings(
     # The decision slot has its own env (the reserve slot — the F-12 mechanics).
     monkeypatch.setenv("DECISION_BASE_URL", "http://127.0.0.1:1")
     monkeypatch.setenv("DECISION_MODEL", "decision-test")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -134,15 +130,9 @@ def _settings(
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 def _worker(
@@ -338,27 +328,6 @@ def test_the_paused_describe_does_not_stop_the_classify_path(
     assert _paused(worker, "classify") is False
 
 
-def test_the_legacy_describe_is_not_gated_by_the_operation(legacy_settings) -> None:
-    """The `legacy` mode: the pause of the slot group is not a path check.
-
-    The gate of the job is the mechanism there (the whole job stops); the
-    path itself is not gated by the operation (as before).
-    """
-    describer = FixedDescriber("Заметки о СУБО 2020.")
-    worker = _worker(
-        legacy_settings,
-        promoter=_promoter(legacy_settings, describer),
-        classifier=FixedClassifier(Classification("work/subo", 0.7)),
-    )
-    worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
-
-    _candidate_group(legacy_settings)
-    worker.process_summary_pending()
-
-    assert describer.calls, "the legacy path is not gated by the operation"
-
-
-# --- criterion 3: the work is not lost ---------------------------------------
 
 
 def test_the_describe_failure_keeps_the_candidate(operation_settings) -> None:
@@ -538,8 +507,3 @@ def _legacy_contour(settings, caplog) -> dict:
     return snapshot
 
 
-def test_legacy_describe_contour_snapshot_is_unchanged(
-    legacy_settings, caplog
-) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    assert _legacy_contour(legacy_settings, caplog) == LEGACY_DESCRIBE_CONTOUR

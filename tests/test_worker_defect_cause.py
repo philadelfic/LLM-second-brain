@@ -3,10 +3,10 @@
     A unit without the network: the slot serves an empty `content` at
     `done_reason=length` plus a `thinking` field (a reasoning model ate the output
     budget). The failure event names the cause `outcome=truncated` and carries the
-    last call's diagnostics (`had_thinking`, `finish_reason`, the budget); the work
-    stays `pending` — a retry on back-off, the queue does not loop on an "empty
-    answer". An answer without the verdict marker — `off_contract` with a `detail`
-    fragment (≤160 chars).
+    last call's diagnostics (`had_thinking`, `finish_reason`, the budget); the PAIR
+    row is frozen for attention (release 3.10.0, P-19 — no back-off retry), the
+    queue does not loop on an "empty answer". An answer without the verdict marker
+    — `off_contract` with a `detail` fragment (≤160 chars).
 """
 
 from __future__ import annotations
@@ -75,6 +75,14 @@ def build_worker(settings, judge) -> BackgroundWorker:
     return worker
 
 
+def attention_judge_jobs(settings) -> list:
+    with session(settings) as conn:
+        return conn.execute(
+            "SELECT id, note_id, status, attempts, attention_at, last_outcome "
+            "FROM worker_jobs WHERE slot = 'judge' AND attention_at IS NOT NULL"
+        ).fetchall()
+
+
 def pending_judge_jobs(settings) -> int:
     with session(settings) as conn:
         row = conn.execute(
@@ -84,8 +92,14 @@ def pending_judge_jobs(settings) -> int:
     return int(row["c"])
 
 
-def test_reasoning_budget_eaten_is_truncated(settings, caplog) -> None:
-    """Empty content + length + thinking → truncated with diagnostics; the work stays pending."""
+def test_length_without_the_limit_freezes_the_pair_for_attention(settings, caplog) -> None:
+    """Release 3.10.0 (C-1, spec 6.7, D-3): `length` without a sent limit (the
+    judge sends no limit) is a RUNAWAY, and an EMPTY content stays a client
+    refusal. Since P-19 the judge runs on `repair()`: the cycle names the stop
+    `runaway`, and the service maps it to the slot outcome `timeout`
+    (`repair.outcome_for`) - NOT a normal empty answer that would be saved.
+    Since P-19 the PAIR row is frozen for attention (no back-off retry),
+    nothing is saved."""
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая заметка обрезки бюджета")
     notes.save("вторая заметка обрезки бюджета")
@@ -98,12 +112,18 @@ def test_reasoning_budget_eaten_is_truncated(settings, caplog) -> None:
     failures = records(caplog, "dedup_judge_failed")
     assert len(failures) == 1
     record = failures[0]
-    assert record.outcome == "truncated"
+    assert record.outcome == "timeout"
     assert record.had_thinking is True
     assert record.finish_reason == "length"
     assert isinstance(record.budget, int) and record.budget > 0
-    # The cause is named and the queue will not loop: the work waits on back-off, not "done".
+    # The cause is named and the PAIR row is frozen for attention (no back-off retry).
     assert pending_judge_jobs(settings) == 1
+    frozen = attention_judge_jobs(settings)
+    assert len(frozen) == 1
+    assert frozen[0]["attention_at"] is not None
+    assert frozen[0]["last_outcome"] == "runaway"
+    assert frozen[0]["status"] == "pending"
+    assert frozen[0]["attempts"] == settings.slot_max_attempts
 
 
 def test_off_contract_detail_present(settings, caplog) -> None:

@@ -1,9 +1,20 @@
 """Env parser — every environment variable of REQUIREMENTS §8.
 
-Required variables (`EMBEDDING_BASE_URL`, `SUMMARY_BASE_URL`, `SUMMARY_MODEL`,
-`JUDGE_BASE_URL`, `JUDGE_MODEL`, `MCP_AUTH_TOKEN`) carry no defaults: a
-missing or empty value is a fatal startup error (NFR-2). Everything else
-defaults to the REQUIREMENTS §8 table.
+The required variables carry no defaults: a missing or empty value is a fatal
+startup error (NFR-2). Which variables are required is FIXED in 3.10.0
+(LSBN-S-21): the mode of the slot layer is gone — there is ONE mode
+(`operation`, the slot layer is out of the chain), so the required set does
+not depend on anything:
+
+- the slot-GROUP variables are GONE from the configuration (`EMBEDDING_*`,
+  `SUMMARY_*`): the layer is out of the chain, so the contour stands
+  entirely on the `<OP>_*` names and the group names are not read at all;
+- `JUDGE_BASE_URL` and `JUDGE_MODEL` ARE required: `JUDGE_*` is the env name
+  of the `judge` operation (not a group name), and the dedup judge without a
+  model would be silently dead;
+- `MCP_AUTH_TOKEN` is required.
+
+Everything else defaults to the REQUIREMENTS §8 table.
 
 Phase 5 (NFR-6): every constraint is validated at startup — a bad value
 (out of range, wrong separators, garbage) kills the service with a readable
@@ -15,9 +26,13 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
-from typing import Literal
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Allowed log levels (NFR-4: LOG_LEVEL); the name flows into std logging.
@@ -66,21 +81,19 @@ class Settings(BaseSettings):
     )
 
     # --- required (REQUIREMENTS §8: "required", no defaults) ---
-    embedding_base_url: str = Field(...)  # embedding slot API address (Phase 11)
-    summary_base_url: str = Field(...)  # summary slot API address (Phase 11)
-    summary_model: str = Field(...)  # generative summarization model
-    judge_base_url: str = Field(...)  # judge slot API address (Phase 11)
-    judge_model: str = Field(...)  # dedup judge model (Phase 11)
+    # LSBN-S-21 (3.10.0): the mode of the slot layer is GONE — there is one
+    # mode (`operation`), so the requiredness does not depend on a flag. The
+    # slot-GROUP fields are GONE with it (the layer is out of the chain: the
+    # contour stands on the `<OP>_*` names). `JUDGE_BASE_URL`, `JUDGE_MODEL`
+    # and `MCP_AUTH_TOKEN` are required (the check is in `_required_not_empty`).
+    judge_base_url: str = Field(...)  # the judge operation's API address
+    judge_model: str = Field(...)  # the dedup judge model
     mcp_auth_token: str = Field(...)  # Bearer token (NFR-2)
 
-    # --- per-slot providers (Phase 11): ollama is the default | openai ---
-    embedding_provider: str = "ollama"
-    summary_provider: str = "ollama"
+    # --- the judge provider (Phase 11): ollama is the default | openai ---
     judge_provider: str = "ollama"
 
-    # --- per-slot API keys (Phase 11): optional, default "" ---
-    embedding_api_key: str = ""
-    summary_api_key: str = ""
+    # --- the judge API key (Phase 11): optional, default "" ---
     judge_api_key: str = ""
 
     # --- editable prompts directory (Phase 11): unset — the file mechanics
@@ -88,7 +101,10 @@ class Settings(BaseSettings):
     prompts_dir: str | None = None
 
     # --- vectorization ---
-    embedding_model: str = "qwen3-embedding:8b"
+    # LSBN-S-21 (3.10.0): the group value `EMBEDDING_MODEL` is GONE — the model
+    # of the vectorization is the env of the `embed` operation (`EMBED_MODEL`).
+    # The dimension is not an operation env: it is pinned at the database
+    # creation (the vec0 table).
     embedding_dim: int = 4096  # fixed at database creation (vec0 table)
 
     # --- chunked indexing (Phase 7): vectors per note chunk ---
@@ -112,29 +128,13 @@ class Settings(BaseSettings):
     # 0 — the rule is off: every note takes the model path as before.
     # Deliberately NOT in `slot_config_fingerprint`: no slot changes.
     summary_short_text_chars: int = 400
-    summary_think: bool = True  # when false the call carries "think": false
-    # No49 (arch §13.1): reasoning | generation — affects the budget, the
-    # thinking-flag treatment and startup warnings (not the request body).
-    summary_model_type: str = "generation"
-    # No49 (3.2.0): 0 = "as much as fits" (the auto budget from the declared
-    # model context minus the prompt and the reserve, clamped by the defensive
-    # cap); the earlier 35000 — the explicit operator cap and the degradation
-    # when the context is unknown.
-    summary_num_predict: int = 0
-    # The dedup-merge cap (MERGE_NUM_PREDICT) lives in the merge operation
-    # block below since 3.9.0 (LSBN-S-5): the field is the BUDGET OF THE
-    # MERGE OPERATION, not a slot setting. The env name and the default
-    # (0 = auto) are unchanged - the merge budget must not move.
-    # No49 (arch §13.4): 900 = the back-off/slot pause ceiling ("thinking
-    # long" is not an error); was 60.
-    summary_timeout_sec: int = 900  # the client read timeout of a call
-    # The declared context of the summary slot model (0 — unknown → the
-    # previous caps without failing); the chat-template/service-fields reserve
-    # and the auto-budget defensive cap are shared across generative slots.
-    # 12.11.2026 (О.): облачные модели ollama.com лимиты не принимают —
-    # флаг снимает num_predицt/num_ctx/max_tokens из запроса целиком.
-    summary_no_output_limits: bool = False
-    summary_context_tokens: int = 0
+    # LSBN-S-21 (3.10.0): the group values `SUMMARY_THINK`,
+    # `SUMMARY_MODEL_TYPE`, `SUMMARY_NUM_PREDICT`, `SUMMARY_TIMEOUT_SEC`,
+    # `SUMMARY_NO_OUTPUT_LIMITS` and `SUMMARY_CONTEXT_TOKENS` are GONE — the
+    # layer of the slot groups is out of the chain. Every operation has its own
+    # env: `SUMMARIZE_THINK`, `SUMMARIZE_MODEL_TYPE`, `SUMMARIZE_NUM_PREDICT`,
+    # `SUMMARIZE_TIMEOUT_SEC`, `SUMMARIZE_CONTEXT_TOKENS` (the block of the
+    # operations below).
     slot_prompt_reserve_tokens: int = 512
     slot_max_output_tokens: int = 32768
     # LSBN-T-33: the slot-level REASONING budget (0 — unset: "as much as fits"
@@ -148,18 +148,6 @@ class Settings(BaseSettings):
     # thinking" and the WARN threshold "the timeout is small for long thinking".
     slot_reasoning_min_output_tokens: int = 4096
     slot_min_timeout_sec: int = 300
-
-    # --- the slot model (release 3.9.0, LSBN-S-5) ------------------------
-    # SLOT_MODEL — the mode of the slot layer:
-    #   legacy    — the historical model: the slot GROUPS (summary/judge/
-    #               embedding) own the breakers, the env chain is
-    #               "operation -> slot -> default" (the 3.4.0 registry);
-    #   operation — the new model: every OPERATION owns its breaker and its
-    #               env; the slot layer does not take part in the chain
-    #               ("operation -> default").
-    # The default stays `legacy`: the flag is switched on per operation in
-    # the later stages of the release (the design, B2).
-    slot_model: Literal["legacy", "operation"] = "legacy"
 
     # --- operations over slots (LSBN-F-34, 3.4.0; canon 4.2.8) --------
     # Flat `<OPERATION>_<FIELD>` env (no OP_ prefix) overrides the
@@ -184,6 +172,15 @@ class Settings(BaseSettings):
     summarize_context_tokens: int | None = None
     summarize_model_type: str | None = None
 
+    # Release 3.10.0 (LSBN-E-2, P-01): the budget knobs of the operation.
+    # `<OP>_BUDGET_MODE` - `unlimited` (no generation limit) | `capped`;
+    # `<OP>_MAX_ROUNDS` - the rounds of the repair cycle (1..10);
+    # `<OP>_WATCHDOG_SEC` - the base of the soft deadline (0 - by the median).
+    # Unset (None) - the code default of the chain (app/services/operations.py).
+    summarize_budget_mode: str | None = None
+    summarize_max_rounds: int | None = None
+    summarize_watchdog_sec: int | None = None
+
     title_model: str | None = None
     title_provider: str | None = None
     title_base_url: str | None = None
@@ -194,6 +191,12 @@ class Settings(BaseSettings):
     title_timeout_sec: int | None = None
     title_context_tokens: int | None = None
     title_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01) -
+    # the same three knobs as in the summarize block above.
+    title_budget_mode: str | None = None
+    title_max_rounds: int | None = None
+    title_watchdog_sec: int | None = None
 
     merge_model: str | None = None
     merge_provider: str | None = None
@@ -209,6 +212,11 @@ class Settings(BaseSettings):
     merge_context_tokens: int | None = None
     merge_model_type: str | None = None
 
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    merge_budget_mode: str | None = None
+    merge_max_rounds: int | None = None
+    merge_watchdog_sec: int | None = None
+
     split_model: str | None = None
     split_provider: str | None = None
     split_base_url: str | None = None
@@ -219,6 +227,11 @@ class Settings(BaseSettings):
     split_timeout_sec: int | None = None
     split_context_tokens: int | None = None
     split_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    split_budget_mode: str | None = None
+    split_max_rounds: int | None = None
+    split_watchdog_sec: int | None = None
 
     classify_model: str | None = None
     classify_provider: str | None = None
@@ -231,6 +244,11 @@ class Settings(BaseSettings):
     classify_context_tokens: int | None = None
     classify_model_type: str | None = None
 
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    classify_budget_mode: str | None = None
+    classify_max_rounds: int | None = None
+    classify_watchdog_sec: int | None = None
+
     describe_model: str | None = None
     describe_provider: str | None = None
     describe_base_url: str | None = None
@@ -242,16 +260,32 @@ class Settings(BaseSettings):
     describe_context_tokens: int | None = None
     describe_model_type: str | None = None
 
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    describe_budget_mode: str | None = None
+    describe_max_rounds: int | None = None
+    describe_watchdog_sec: int | None = None
+
     structure_judge_model: str | None = None
     structure_judge_provider: str | None = None
     structure_judge_base_url: str | None = None
     structure_judge_api_key: str | None = None
+    # The think flag of the structure judge — the dedup judge stays thinking
+    # (the Phase 8 decision), the structure judge thoughtless (Phase 7 E2E: a
+    # thinking judge "stuck" on twin pairs, starving summarization; the verdict
+    # is 10–50 tokens, no reasoning needed). None — inherits JUDGE_THINK.
+    # LSBN-S-21 (3.10.0): the legacy source `NAMESPACE_JUDGE_THINK` is GONE —
+    # this env (`STRUCTURE_JUDGE_THINK`) is the only source of the flag.
     structure_judge_think: bool | None = None
     structure_judge_num_predict: int | None = None
     structure_judge_reasoning_num_predict: int | None = None
     structure_judge_timeout_sec: int | None = None
     structure_judge_context_tokens: int | None = None
     structure_judge_model_type: str | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    structure_judge_budget_mode: str | None = None
+    structure_judge_max_rounds: int | None = None
+    structure_judge_watchdog_sec: int | None = None
 
     embed_model: str | None = None
     embed_provider: str | None = None
@@ -356,6 +390,17 @@ class Settings(BaseSettings):
     # --- background dedup (Phase 8, step 2.1): candidate pre-filter before the summary ---
     dedup_candidate_top_n: int = 3  # top-N candidates (the judge verifies, step 3)
     dedup_candidate_similarity: float = 0.80  # paraphrase-candidate lower threshold
+    # LSBN-F-31: the judge mode. `binary` (the default until the gate) - the
+    # current behavior bit-in-bit: the single `is_text_duplicate` question,
+    # the dedup_judge event, merge/nothing. `multilabel` - the four questions
+    # of the `judge_actions` group in one call, the action (merge/link/
+    # nothing) derived by the code rules. The flip is env + restart; the
+    # recorded conflict/related links stay data after a flip back.
+    dedup_action_mode: str = "binary"
+    # LSBN-F-31 (OQ-1, to the gate): the day quota of the AUTO-actions
+    # (merge + link) per calendar UTC day. Above it - `dedup_deferred`, no
+    # data change. ~10 notes/day and top-3 candidates: 20 does not bind.
+    dedup_action_daily_limit: int = 20
     # --- LLM dedup judge (Phase 8, step 3.1; Phase 11 renamed the block to judge_*):
     # ornith-1.5:35b, think:false ---
     judge_think: bool = False  # when false the call carries "think": false
@@ -365,10 +410,18 @@ class Settings(BaseSettings):
     # SLOT_REASONING_NUM_PREDICT). The judge operation name equals its slot
     # group, so this operation field is the only layer above the global one.
     judge_reasoning_num_predict: int | None = None
+
+    # The budget knobs of the operation (release 3.10.0, LSBN-E-2, P-01).
+    judge_budget_mode: str | None = None
+    judge_max_rounds: int | None = None
+    judge_watchdog_sec: int | None = None
     # No49 (arch §13.1): the judge slot model type (reasoning | generation).
     judge_model_type: str = "generation"
     # No49 (arch §13.4): 900 = the back-off/slot pause ceiling; was 30.
     judge_timeout_sec: int = 900  # client read timeout of the judge call
+    # LSBN-S-21 (3.10.0, S-19d9): the knob of the legacy judge slot is
+    # alive again - it acts on the operation `judge` (the slot layer is
+    # gone). The canon 7.1 does not describe it yet (the gate).
     judge_no_output_limits: bool = False
     judge_context_tokens: int = 0  # declared judge model context (0 — unknown)
     rrf_k: int = 60
@@ -559,6 +612,15 @@ class Settings(BaseSettings):
     history_retention_days: int = 0
     history_delta_inline_max: int = 2048
 
+    # --- the trash retention (LSBN-F-29, 3.10.0) ---------------------------
+    # TRASH_RETENTION_DAYS — the days a USER-deleted note stays in the trash
+    # before the cleanup job purges it (the note, its chunks, its vectors and
+    # its FTS rows — the physical deletion). 0 — keep the trash forever (no
+    # cleanup). The merge-absorbed notes (`deleted_source='merge'`) are NEVER
+    # purged: the cleanup predicate is strict — only 'user'. The range is
+    # 0..3650.
+    trash_retention_days: int = 30
+
     # --- area flags (No40, 3.2.0) ----------------------------------
     # AREA_*_ENABLED — the operator switch of an area (default "on",
     # FR-1.1/FR-1.2): a disabled area serves no MCP handles, its section and
@@ -578,7 +640,7 @@ class Settings(BaseSettings):
 
     # --- misc ---
     log_level: str = "INFO"
-    log_file: str = ""  # JSON-лог в файл (ротация); пусто — только stdout
+    log_file: str = ""  # a JSON log to a file (rotation); empty — stdout only
     log_max_bytes: int = 50_000_000
     log_backups: int = 5
     author_default: str = "unknown"
@@ -648,13 +710,6 @@ class Settings(BaseSettings):
     # quarters of the significant words" — the same thought, rewritten.
     memory_similar_threshold: float = 0.74
     memory_similar_text_chars: int = 500
-    # The structure judge (Phase 10): its own think flag — the dedup judge
-    # stays thinking (the Phase 8 decision), the structure judge thoughtless
-    # (Phase 7 E2E: a thinking judge "stuck" on twin pairs, starving
-    # summarization; the verdict is 10–50 tokens, no reasoning needed).
-    # None — inherits JUDGE_THINK.
-    namespace_judge_think: bool | None = None
-
     # --- 3.0.0 areas (substrate: skills / terms / user) ---------------------
     # Form limits and similarity thresholds come from the lsb-0007/0008/0009
     # feature contracts; env-tunable, validated at startup (see
@@ -697,22 +752,21 @@ class Settings(BaseSettings):
     logs_verified_max_chars: int = 200
     logs_search_excerpt_chars: int = 300
 
-    @field_validator(
-        "embedding_base_url",
-        "summary_base_url",
-        "summary_model",
-        "judge_base_url",
-        "judge_model",
-        "mcp_auth_token",
-    )
+    @field_validator("judge_base_url", "judge_model", "mcp_auth_token")
     @classmethod
     def _required_not_empty(cls, value: str) -> str:
-        """Required variables: an empty/whitespace string counts as absent."""
+        """Required variables: an empty/whitespace string counts as absent.
+
+        `JUDGE_BASE_URL` and `JUDGE_MODEL` are required (the decision of the
+        pilot in the fix cycle 2): `JUDGE_*` is the env name of the `judge`
+        operation, and the dedup judge without a model would be silently
+        dead.
+        """
         if not value or not value.strip():
             raise ValueError("обязательная переменная пуста — задай значение")
         return value
 
-    @field_validator("embedding_provider", "summary_provider", "judge_provider")
+    @field_validator("judge_provider")
     @classmethod
     def _validate_provider(cls, value: str) -> str:
         """The slot provider is one of {ollama, openai} (Phase 11)."""
@@ -723,7 +777,7 @@ class Settings(BaseSettings):
             )
         return provider
 
-    @field_validator("summary_model_type", "judge_model_type")
+    @field_validator("judge_model_type")
     @classmethod
     def _validate_model_type(cls, value: str) -> str:
         """The slot model type is one of {reasoning, generation} (arch §13.1).
@@ -836,9 +890,30 @@ class Settings(BaseSettings):
             errors.append("  - mcp_path: путь должен начинаться с «/»")
 
         # --- external API slots: http(s) only ---
-        for field in ("embedding_base_url", "summary_base_url", "judge_base_url"):
-            url = getattr(self, field)
-            if not url.strip().startswith(("http://", "https://")):
+        # LSBN-S-19 (3.10.0): the check follows the OPERATIONS — the
+        # addresses of the operations (`<OP>_BASE_URL`) that are set are
+        # checked. The group addresses are GONE from the configuration
+        # (LSBN-S-21): a leftover legacy value is not read at all, so it
+        # cannot kill the start of a contour that stands on the operation
+        # names. `judge_base_url` IS checked: `JUDGE_*` is the env name of
+        # the `judge` operation, so that address acts.
+        # The address of the reserve decision slot is NOT in this list: it
+        # has its own check (only when the slot is enabled).
+        # LSBN-S-21 (3.10.0): the mode is gone — there is ONE mode, so this
+        # is the only branch (the behaviour of the `operation` mode).
+        url_fields = [
+            name
+            for name in type(self).model_fields
+            if name.endswith("_base_url")
+            and name != "decision_base_url"
+        ]
+        for field in url_fields:
+            url = (getattr(self, field) or "").strip()
+            if not url:
+                # Not set: the operation has no address of its own (the
+                # group layer does not take part any more).
+                continue
+            if not url.startswith(("http://", "https://")):
                 errors.append(f"  - {field}: ожидается URL с http:// или https://")
 
         # --- output/input limits (NFR-6) ---
@@ -886,6 +961,14 @@ class Settings(BaseSettings):
         )
         # The 50 cap protects brute-force KNN from a crazy window (NFR-5).
         need_range("dedup_candidate_top_n", self.dedup_candidate_top_n, 1, 50)
+        # LSBN-F-31: the judge mode (two values only) and the day quota of
+        # the auto-actions (>= 1; a zero quota would defer everything).
+        if self.dedup_action_mode not in ("binary", "multilabel"):
+            errors.append(
+                "  - dedup_action_mode: only binary or multilabel, "
+                f"got {self.dedup_action_mode!r}"
+            )
+        need_low("dedup_action_daily_limit", self.dedup_action_daily_limit, 1)
         if self.dedup_candidate_similarity > self.dedup_similarity:
             errors.append(
                 "  - dedup_candidate_similarity: порог кандидата выше порога "
@@ -971,10 +1054,11 @@ class Settings(BaseSettings):
         # a context of 0 = unknown (degradation); reserve/cap >= 1; the reserve
         # must be smaller than the declared context (otherwise it eats the
         # whole context).
-        need_low("summary_num_predict", self.summary_num_predict, 0)
+        # LSBN-S-21 (3.10.0): the group values `summary_num_predict`,
+        # `summary_context_tokens` and `summary_timeout_sec` are GONE — the
+        # budgets of the operations are checked below (the block of the
+        # operations).
         need_low("merge_num_predict", self.merge_num_predict, 0)
-        need_low("summary_context_tokens", self.summary_context_tokens, 0)
-        need_low("summary_timeout_sec", self.summary_timeout_sec, 1)
         # The LLM dedup judge (Phase 8, step 3.1; Phase 11 — judge_*): a budget
         # of 0 = auto, a context of 0 = unknown, timeout >= 1 (NFR-6).
         need_low("judge_num_predict", self.judge_num_predict, 0)
@@ -982,12 +1066,12 @@ class Settings(BaseSettings):
         need_low("slot_prompt_reserve_tokens", self.slot_prompt_reserve_tokens, 1)
         need_low("slot_max_output_tokens", self.slot_max_output_tokens, 1)
         need_low("judge_timeout_sec", self.judge_timeout_sec, 1)
-        # Думающий судья без бюджета — фатально (живой сбой 12.11.2026): при
-        # JUDGE_CONTEXT_TOKENS=0 авто-бюджет (JUDGE_NUM_PREDICT=0) деградирует к
-        # прошлой капе операции judge — 256 токенов (slot_budget.LEGACY_OUTPUT_BUDGET).
-        # Рассуждающая модель сжигает все 256 токенов на размышление, вердикт не
-        # выходит (content пустой, done_reason=length), каждый вызов — OFF_CONTRACT.
-        # NFR-6: отказываемся стартовать с читаемым сообщением вместо тихой деградации.
+        # A thinking judge without a budget is fatal (live failure 12.11.2026): with
+        # JUDGE_CONTEXT_TOKENS=0 the auto budget (JUDGE_NUM_PREDICT=0) degrades to
+        # the previous cap of the judge operation — 256 tokens (slot_budget.LEGACY_OUTPUT_BUDGET).
+        # The reasoning model burns all 256 tokens on reasoning, the verdict does not
+        # come out (content is empty, done_reason=length), every call — OFF_CONTRACT.
+        # NFR-6: we refuse to start with a readable message instead of a silent degradation.
         if (
             self.judge_think
             and self.judge_num_predict == 0
@@ -1021,7 +1105,6 @@ class Settings(BaseSettings):
                 "предупреждение недостижимо"
             )
         for context_field, context in (
-            ("summary_context_tokens", self.summary_context_tokens),
             ("judge_context_tokens", self.judge_context_tokens),
         ):
             if context > 0 and self.slot_prompt_reserve_tokens >= context:
@@ -1058,13 +1141,52 @@ class Settings(BaseSettings):
             context_tokens = getattr(self, f"{prefix}_context_tokens")
             if context_tokens is not None:
                 need_low(f"{prefix}_context_tokens", context_tokens, 0)
-                if self.slot_prompt_reserve_tokens >= context_tokens:
+                # LSBN-S-21 (3.10.0): a context of 0 means "unknown" (the
+                # degradation of the auto-budget) — the reserve is not compared
+                # with it (the same rule as the group check above).
+                if context_tokens > 0 and self.slot_prompt_reserve_tokens >= context_tokens:
                     errors.append(
                         f"  - slot_prompt_reserve_tokens: запас "
                         f"{self.slot_prompt_reserve_tokens} не меньше контекста "
                         f"{prefix}_context_tokens ({context_tokens}) — "
                         "авто-бюджет всегда упирался бы в минимум"
                     )
+
+        # --- the budget knobs of the operations (release 3.10.0, LSBN-E-2, P-01) ---
+        # `<OP>_BUDGET_MODE` - `unlimited` | `capped`; `<OP>_MAX_ROUNDS` - 1..10;
+        # `<OP>_WATCHDOG_SEC` - >= 0. Unset (None) - the code default of the chain
+        # (the mode `unlimited`, three rounds, no base of the soft deadline).
+        for prefix in (
+            "summarize",
+            "title",
+            "merge",
+            "split",
+            "classify",
+            "describe",
+            "judge",
+            "structure_judge",
+        ):
+            budget_mode = getattr(self, f"{prefix}_budget_mode", None)
+            if (
+                budget_mode is not None
+                and budget_mode.strip()
+                and budget_mode.strip().lower() not in ("unlimited", "capped")
+            ):
+                errors.append(
+                    f"  - {prefix}_budget_mode: должно быть 'unlimited' или "
+                    f"'capped', получено {budget_mode}"
+                )
+            max_rounds = getattr(self, f"{prefix}_max_rounds", None)
+            if max_rounds is not None and not 1 <= max_rounds <= 10:
+                errors.append(
+                    f"  - {prefix}_max_rounds: должно быть в диапазоне 1..10, "
+                    f"получено {max_rounds}"
+                )
+            watchdog_sec = getattr(self, f"{prefix}_watchdog_sec", None)
+            if watchdog_sec is not None and watchdog_sec < 0:
+                errors.append(
+                    f"  - {prefix}_watchdog_sec: минимум 0, получено {watchdog_sec}"
+                )
 
         # --- per-operation thresholds (release 3.9.0, LSBN-S-5) ---
         # The per-operation override follows the global rules: the pause of an
@@ -1195,6 +1317,16 @@ class Settings(BaseSettings):
         need_low("history_max_versions", self.history_max_versions, 0)
         need_low("history_retention_days", self.history_retention_days, 0)
         need_low("history_delta_inline_max", self.history_delta_inline_max, 1)
+
+        # --- the trash retention (LSBN-F-29): 0 = keep the trash forever; the
+        # upper bound is 10 years (3650 days) — a longer life is a typo, not a
+        # policy.
+        need_low("trash_retention_days", self.trash_retention_days, 0)
+        if self.trash_retention_days > 3650:
+            errors.append(
+                "  - trash_retention_days: максимум 3650 дней, получено "
+                f"{self.trash_retention_days}"
+            )
 
         # --- backup (NFR-3) ---
         need_low("backup_interval_sec", self.backup_interval_sec, 1)

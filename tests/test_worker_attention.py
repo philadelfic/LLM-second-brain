@@ -1,11 +1,11 @@
-"""Счётчик попыток пары и «требует вмешательства» (№39, no39-02; arch §6.8/§13.3).
+"""Pair attempt counter and "requires intervention" (#39, no39-02; arch §6.8/§13.3).
 
-Юнит на хосте: счётчик растёт только на нетранзиентных исходах пары, при
-исчерпании `SLOT_MAX_ATTEMPTS` задание замирает (`attention_at`), но остаётся
-`pending` и не берётся петлёй (вызовы модели не жгутся); возвращается в работу
-по каждому из протоколов сброса — правка пары, смена лучшего кандидата,
-успешный стук слота, старт со сменой отпечатка конфигурации. Транзиентные
-исходы счётчик не замораживают.
+Unit test on the host: the counter grows only on non-transient pair outcomes; on
+exhausting `SLOT_MAX_ATTEMPTS` the task freezes (`attention_at`), but stays
+`pending` and is not taken by the loop (model calls are not burned); it returns to work
+by each of the reset protocols — editing the pair, changing the best candidate,
+a successful slot knock, a start with a changed configuration fingerprint. Transient
+outcomes do not freeze the counter.
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def _judge_job_id(settings, note_id: int) -> int:
 
 
 def _only_job(settings, keep_id: int) -> None:
-    """Оставить в очереди одну работу (прочие — done): чистая выборка."""
+    """Leave one job in the queue (the rest — done): a clean selection."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "UPDATE worker_jobs SET status = 'done' "
@@ -118,7 +118,7 @@ def _worker_with_dedup_jobs(settings, judge, candidates, count: int = 3):
         RecordingDedup(candidates=list(candidates)),
         judge=judge,
     )
-    assert worker.process_pending() == count  # векторизация + dedup-работы
+    assert worker.process_pending() == count  # vectorization + dedup jobs
     return worker
 
 
@@ -131,14 +131,14 @@ def _attention_events(caplog, event: str) -> list:
 
 
 def _freeze(monkeypatch, start: float = 1000.0) -> dict:
-    """Заморозить часы (общий модуль `time`) — детерминированные паузы."""
+    """Freeze the clock (the shared `time` module) — deterministic pauses."""
     clock = {"t": start}
     monkeypatch.setattr("app.services.slot_breaker.time.time", lambda: clock["t"])
     return clock
 
 
 class ProbeJudge:
-    """Судья-фейк с управляемым дешёвым `probe()`."""
+    """Fake judge with a controllable cheap `probe()`."""
 
     def __init__(self, result: str = "ok") -> None:
         self._result = result
@@ -159,11 +159,11 @@ class ProbeJudge:
         return None
 
 
-# --- счётчик попыток ---------------------------------------------------------
+# --- attempt counter ---------------------------------------------------------
 
 
 def test_attempts_grow_on_off_contract(tmp_path, monkeypatch) -> None:
-    """Три нетранзиентных отказа → attempts=3, last_outcome='off_contract'."""
+    """Three non-transient failures → attempts=3, last_outcome='off_contract'."""
     settings = _settings(tmp_path, monkeypatch)
     worker = _worker(settings)
     job_id = _seed_job(settings, note_id=1)
@@ -177,7 +177,7 @@ def test_attempts_grow_on_off_contract(tmp_path, monkeypatch) -> None:
 
 
 def test_transient_does_not_freeze(tmp_path, monkeypatch) -> None:
-    """unavailable/timeout/auth не растят счётчик и не ставят attention_at."""
+    """unavailable/timeout/auth do not grow the counter and do not set attention_at."""
     settings = _settings(tmp_path, monkeypatch, SLOT_MAX_ATTEMPTS="1")
     worker = _worker(settings)
     job_id = _seed_job(settings, note_id=1)
@@ -194,7 +194,7 @@ def test_transient_does_not_freeze(tmp_path, monkeypatch) -> None:
 
 
 def test_attention_after_max_attempts(tmp_path, monkeypatch, caplog) -> None:
-    """При slot_max_attempts=3 третий отказ ставит attention_at и job_attention."""
+    """With slot_max_attempts=3 the third failure sets attention_at and job_attention."""
     settings = _settings(tmp_path, monkeypatch, SLOT_MAX_ATTEMPTS="3")
     caplog.set_level(logging.INFO, logger="app")
     worker = _worker(settings)
@@ -209,11 +209,11 @@ def test_attention_after_max_attempts(tmp_path, monkeypatch, caplog) -> None:
     assert events[-1].job == "judge"
 
 
-# --- задание не берётся, но живо --------------------------------------------
+# --- job not taken, but alive --------------------------------------------
 
 
 def test_attention_job_not_taken(tmp_path, monkeypatch) -> None:
-    """Задание с attention_at не попадает в выборку и не зовёт судью."""
+    """A job with attention_at does not get into the selection and does not call the judge."""
     settings = _settings(tmp_path, monkeypatch, SLOT_MAX_ATTEMPTS="1")
     judge = ScriptedJudge(default=False)
     worker = _worker_with_dedup_jobs(settings, judge, [(1, 0.94)], count=2)
@@ -223,11 +223,11 @@ def test_attention_job_not_taken(tmp_path, monkeypatch) -> None:
     _only_job(settings, job_id)
     assert job_id not in [int(row["id"]) for row in worker._pending_jobs("judge", "dedup", 10)]
     assert worker.process_judge_pending() == 0
-    assert judge.judge_calls == []  # вызовов модели нет
+    assert judge.judge_calls == []  # no model calls
 
 
 def test_attention_stays_pending(tmp_path, monkeypatch) -> None:
-    """Замороженное задание — не «мёртвое»: строка остаётся status='pending'."""
+    """A frozen job is not "dead": the row stays status='pending'."""
     settings = _settings(tmp_path, monkeypatch, SLOT_MAX_ATTEMPTS="1")
     judge = ScriptedJudge(default=False)
     worker = _worker_with_dedup_jobs(settings, judge, [(1, 0.94)], count=2)
@@ -238,11 +238,11 @@ def test_attention_stays_pending(tmp_path, monkeypatch) -> None:
     assert row["status"] == "pending"
 
 
-# --- протоколы сброса --------------------------------------------------------
+# --- reset protocols --------------------------------------------------------
 
 
 def test_candidate_change_resets(tmp_path, monkeypatch) -> None:
-    """Новый лучший кандидат → другая пара: attempts=0, attention_at=NULL."""
+    """A new best candidate → a different pair: attempts=0, attention_at=NULL."""
     settings = _settings(tmp_path, monkeypatch)
     judge = ScriptedJudge(default=False)
     worker = _worker_with_dedup_jobs(settings, judge, [(1, 0.94)], count=3)
@@ -254,7 +254,7 @@ def test_candidate_change_resets(tmp_path, monkeypatch) -> None:
         attention_at="2026-01-01T00:00:00Z",
         payload=json.dumps({"candidate_id": 1}),
     )
-    worker._dedup.candidates = [(2, 0.9)]  # лучший кандидат сменился
+    worker._dedup.candidates = [(2, 0.9)]  # the best candidate changed
     worker.process_judge_pending()
     row = _job_row(settings, job_id)
     assert row["attempts"] == 0
@@ -262,7 +262,7 @@ def test_candidate_change_resets(tmp_path, monkeypatch) -> None:
 
 
 def test_note_edit_resets(tmp_path, monkeypatch, caplog) -> None:
-    """Правка updated_at заметки → _release_attention(..., 'edit') + событие."""
+    """Editing the note's updated_at → _release_attention(..., 'edit') + event."""
     settings = _settings(tmp_path, monkeypatch)
     caplog.set_level(logging.INFO, logger="app")
     judge = ScriptedJudge(default=False)
@@ -290,13 +290,13 @@ def test_note_edit_resets(tmp_path, monkeypatch, caplog) -> None:
 
 
 def test_probe_success_releases_slot(tmp_path, monkeypatch) -> None:
-    """Стук снимает разрыв СЛОТА, но НЕ снимает внимание ПАРЫ (no39-04).
+    """The knock lifts the SLOT gap, but does NOT lift the PAIR attention (no39-04).
 
-    «Слот ожил» — не «причина пары ушла»: успешный стук закрывает паузу
-    слота и пускает партию, но работу с `attention_at` снимают только
-    протоколы правки пары, оператора и смены отпечатка конфигурации. Здесь
-    закреплено решение О. 2026-10-12 (постановка no39-04), отменяющее прежнее
-    ожидание no39-02 — счёт пары стуком не обнуляется.
+    "The slot came alive" is not "the pair's reason is gone": a successful knock closes the slot
+    pause and lets the batch through, but a job with `attention_at` is lifted only by
+    the pair edit protocols, the operator and the configuration fingerprint change. Here
+    the decision of O. 2026-10-12 (spec no39-04) is fixed, cancelling the previous
+    expectation of no39-02 — the pair count is not reset by a knock.
     """
     settings = _settings(tmp_path, monkeypatch)
     job_id = _seed_job(settings, slot="judge", kind="dedup", note_id=1)
@@ -311,18 +311,18 @@ def test_probe_success_releases_slot(tmp_path, monkeypatch) -> None:
     judge = ProbeJudge(result="ok")
     worker = _worker(settings, judge=judge)
     worker._breakers["judge"].note_failure(SlotOutcome.AUTH)
-    assert worker._slot_gate("judge", "judge") is False  # стук ещё не наступил
+    assert worker._slot_gate("judge", "judge") is False  # the knock has not come yet
     clock["t"] += settings.slot_pause_sec + 1
-    assert worker._slot_gate("judge", "judge") is True  # разрыв слота снят
+    assert worker._slot_gate("judge", "judge") is True  # the slot gap is lifted
     assert judge.probe_calls == 1
     assert worker._breakers["judge"].is_paused() is False
     row = _job_row(settings, job_id)
-    assert row["attention_at"] is not None  # внимание пары сохранено
+    assert row["attention_at"] is not None  # pair attention preserved
     assert row["attempts"] == 8
 
 
 def test_startup_resets_on_config_change(tmp_path, monkeypatch) -> None:
-    """Смена отпечатка конфигурации → внимание снято, отпечаток перезаписан."""
+    """Configuration fingerprint change → attention lifted, fingerprint overwritten."""
     settings = _settings(tmp_path, monkeypatch)
     job_id = _seed_job(settings, note_id=1)
     _set_job(

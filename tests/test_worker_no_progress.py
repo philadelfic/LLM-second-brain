@@ -1,19 +1,21 @@
-"""Отказ джобы не считается прогрессом петли (№39, no39-05; arch §6.9/§13.9).
+"""A refused job is not a progress of the loop (no. 39, no39-05; arch §6.9/§13.9).
 
-Живой случай 12.10.2026: режим «decision-слот недоступен + `DECISION_FALLBACK=false`»
-— задание остаётся `pending`, но петля считала его «берущимся сейчас» и била в
-слот без back-off (2687 событий `decision_fallback` за 4 минуты, classify 1797 /
-judge 890). Класс дефекта — тот же, что lsbdef-0011 (холостая петля без
-фактической правки — не прогресс).
+The live case of 12.10.2026: the "decision slot unavailable +
+`DECISION_FALLBACK=false`" mode — the job stays `pending`, but the loop counted
+it as "being taken now" and hit the slot without a back-off (2687
+`decision_fallback` events in 4 minutes, classify 1797 / judge 890). The defect
+class is the same as lsbdef-0011 (an idle loop without an actual edit — not a
+progress).
 
-Здесь проверяем контракт: работа, которой слот отказывает, для петли — НЕ работа
-(`_judge_queue_empty`/`_summary_queue_empty`/`_nodes_queue_empty` возвращают
-истину), в `/health.queues` она видна как `waiting` (`pending == 0`), петля уходит
-в ожидание по back-off, после возврата слота очередь разгружается без рестарта,
-а замороженная пара (no39-04, `attention_at`) не берётся, как и раньше.
+The contract checked here: the work the slot refuses is NOT work for the loop
+(`_judge_queue_empty`/`_summary_queue_empty`/`_nodes_queue_empty` return true),
+in `/health.queues` it is visible as `waiting` (`pending == 0`), the loop goes
+into waiting by the back-off, after the slot returns the queue drains without
+a restart, and a frozen pair (no39-04, `attention_at`) is not taken, as before.
 
-Юнит без сети: decision-клиент — на `httpx.MockTransport`; в режиме отказа он не
-дёргается вовсе (каждый вызов — один `decision_fallback`, счётчик честный).
+A unit without the network: the decision client is on `httpx.MockTransport`;
+in the refusal mode it is not poked at all (each call — one
+`decision_fallback`, the counter is honest).
 """
 
 from __future__ import annotations
@@ -50,7 +52,7 @@ TEXT_OLD = "купил молоко и хлеб по дороге домой"
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """БД во временной папке + decision-слот включён, переключение выключено."""
+    """A DB in a temp folder + the decision slot enabled, the fallback off."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     monkeypatch.setenv("DECISION_ENABLED", "true")
@@ -64,10 +66,10 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 class DecisionTransport:
-    """Транспорт decision-слота: «не дубль» по умолчанию, журнал запросов.
+    """The decision slot transport: "not a duplicate" by default, a request journal.
 
-    В режиме «слот недоступен» запросов быть не должно — журнал это показывает
-    (`requests == []`), а не только счётчик сервиса.
+    In the "slot unavailable" mode there must be no requests — the journal
+    shows that (`requests == []`), not only the service counter.
     """
 
     def __init__(self, noul: float = 0.02) -> None:
@@ -82,12 +84,12 @@ class DecisionTransport:
 
 
 def _no_network(request: httpx.Request) -> httpx.Response:  # pragma: no cover
-    """Генеративный путь судьи в этих тестах зван быть не должен."""
+    """The judge generative path must not be called in these tests."""
     raise AssertionError("генеративный путь судьи не должен вызываться")
 
 
 def make_decision(settings, *, ok: bool) -> tuple[DecisionService, DecisionTransport]:
-    """Decision-слот: `ok=False` — «недоступен» (`can_decide()` ложно, как при `disable()`)."""
+    """The decision slot: `ok=False` — "unavailable" (`can_decide()` false, as with `disable()`)."""
     transport = DecisionTransport()
     service = DecisionService(
         settings,
@@ -102,9 +104,10 @@ def make_decision(settings, *, ok: bool) -> tuple[DecisionService, DecisionTrans
 def make_worker(
     settings, decision: DecisionService, *, candidates: tuple = ()
 ) -> BackgroundWorker:
-    """Воркер с суммаризатором и судьёй на том же decision-слоте (как в проде).
+    """A worker with the summarizer and the judge on the same decision slot (as in prod).
 
-    `candidates` — заранее известные косинус-кандидаты для пары-«почти-дубля».
+    `candidates` — the known in advance cosine candidates for the
+    near-duplicate pair.
     """
     judge = JudgeService(
         settings,
@@ -125,12 +128,13 @@ def make_worker(
 
 
 def seed_judge_job(settings, worker: BackgroundWorker) -> int:
-    """Ровно одна пара-«почти-дубль» в очереди judge: две заметки с векторами.
+    """Exactly one near-duplicate pair in the judge queue: two notes with vectors.
 
-    Заметка берётся в работу только с готовым вектором — вектора гоняем фейковым
-    кодировщиком, как это делает воркер (он же ставит judge-работу на каждую
-    свежую заметку: их снимаем, очередь наполняем сами — одна пара, один
-    вердикт за прогон). Косинус-кандидат задан фейком дедупа при сборке воркера.
+    A note is taken into work only with a ready vector — the vectors are made
+    by the fake encoder, as the worker does (it also enqueues a judge job for
+    every fresh note: we dismiss those and fill the queue ourselves — one
+    pair, one verdict per run). The cosine candidate is set by the dedup fake
+    at the worker assembly.
     """
     notes = NoteService(settings, HashEmbedder(DIM))
     notes.save(TEXT_OLD, title="Покупки")
@@ -160,7 +164,7 @@ def _pending_judge_jobs(settings) -> int:
 
 
 def _pending_judge_id(settings) -> int:
-    """Id единственной ожидающей judge-работы (очередь наполняет сам тест)."""
+    """The id of the only pending judge job (the test fills the queue itself)."""
     with session(settings) as conn:
         row = conn.execute(
             "SELECT id FROM worker_jobs WHERE slot = 'judge' AND status = 'pending'"
@@ -170,7 +174,7 @@ def _pending_judge_id(settings) -> int:
 
 
 def _freeze(settings, job_id: int) -> None:
-    """Заморозить пару (`attention_at`) — «ждёт вмешательства человека» (no39-04)."""
+    """Freeze the pair (`attention_at`) — "waits for a human intervention" (no39-04)."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "UPDATE worker_jobs SET attention_at = datetime('now'), attempts = 8 "
@@ -180,7 +184,7 @@ def _freeze(settings, job_id: int) -> None:
 
 
 async def wait_until(predicate, timeout: float = 2.0) -> None:
-    """Дождаться условия живой петли (опрос с yield'ами)."""
+    """Wait for the condition of the live loop (polling with yields)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -190,7 +194,7 @@ async def wait_until(predicate, timeout: float = 2.0) -> None:
 
 
 async def _run(job, *, seconds: float):
-    """Прогнать петлю джобы окно времени и мягко остановить её."""
+    """Run the job loop for a window of time and stop it softly."""
     task = asyncio.create_task(job)
     try:
         await asyncio.sleep(seconds)
@@ -201,18 +205,19 @@ async def _run(job, *, seconds: float):
     return task
 
 
-# --- «работа не берётся»: очередь для петли пуста ----------------------------
+# --- "the work is not taken": the queue is empty for the loop -----------------
 
 
 @pytest.mark.asyncio
 async def test_unreachable_decision_no_fallback_is_waiting(settings, caplog) -> None:
-    """Слот недоступен + переключение выключено: работа ждёт, петля спит по back-off.
+    """The slot unavailable + the fallback off: the job waits, the loop sleeps by the back-off.
 
-    Пара-«почти-дубль» лежит в очереди judge, но вердикта ей взять негде:
-    очередь для петли ПУСТА (`_judge_queue_empty()`), в `/health.queues` она
-    видна как `waiting` (`pending == 0`), а петля уходит в ожидание — счётчик
-    `decision_fallback` за окно не превышает одной честной попытки, шквала
-    `dedup_judge_failed` нет, задание не теряется (остаётся `pending`).
+    The near-duplicate pair sits in the judge queue, but there is nowhere to
+    take a verdict from: the queue is EMPTY for the loop
+    (`_judge_queue_empty()`), in `/health.queues` it is visible as `waiting`
+    (`pending == 0`), and the loop goes into waiting — the `decision_fallback`
+    counter over the window does not exceed one honest attempt, there is no
+    storm of `dedup_judge_failed`, the job is not lost (stays `pending`).
     """
     decision, transport = make_decision(settings, ok=False)
     worker = make_worker(settings, decision, candidates=[(1, 0.9)])
@@ -228,17 +233,18 @@ async def test_unreachable_decision_no_fallback_is_waiting(settings, caplog) -> 
 
     assert len(_events(caplog, "decision_fallback")) <= 1
     assert len(_events(caplog, "dedup_judge_failed")) <= 1
-    assert transport.requests == []  # слот погашен — вызова не было
-    assert _pending_judge_jobs(settings) == 1  # задание не потеряно
+    assert transport.requests == []  # the slot is down — no call happened
+    assert _pending_judge_jobs(settings) == 1  # the job is not lost
 
 
 def test_summary_and_nodes_wait_when_decision_unreachable(settings) -> None:
-    """Классификатору нужен decision: очереди `summary` и `nodes` тоже пусты для петли.
+    """The classifier needs the decision: the `summary` and `nodes` queues are empty for the loop too.
 
-    Заметка без выжимки ждёт слот summary, кандидат классификаторного пула — слот
-    summary с classification через decision: при недоступном решении и
-    выключенном переключении ни та, ни другая работа не берётся, но обе видны в
-    `/health.queues` как `waiting` (`pending == 0`).
+    A note without a summary waits for the summary slot; a candidate of the
+    classifier pool — the summary slot with classification through the
+    decision: with the decision unavailable and the fallback off neither work
+    is taken, but both are visible in `/health.queues` as `waiting`
+    (`pending == 0`).
     """
     decision, _ = make_decision(settings, ok=False)
     worker = make_worker(settings, decision)
@@ -250,25 +256,30 @@ def test_summary_and_nodes_wait_when_decision_unreachable(settings) -> None:
             ("Готовая выжимка заметки.",),
         )
 
-    assert worker._summary_queue_empty() is True
+    # LSBN-S-21 (the single mode): the decision governs only the `judge`/
+    # `classify` operations (3.9.0, LSBN-S-7) — the summary (`summarize`) goes
+    # and does not wait for the decision: its queue is NOT empty.
+    assert worker._summary_queue_empty() is False
+    assert worker._summarize_queue_empty() is False
     assert worker._nodes_queue_empty() is True
 
     summary = worker.queues_health()["summary"]
     nodes = worker.queues_health()["nodes"]
-    assert summary["pending"] == 0
-    assert summary["waiting"] == 1  # заметка без выжимки ждёт слот
+    assert summary["pending"] == 1  # the note without a summary waits for its time
+    assert summary["waiting"] == 0
     assert nodes["pending"] == 0
-    assert nodes["waiting"] == 1  # кандидат классификаторного пула ждёт слот
+    assert nodes["waiting"] == 1  # the classifier pool candidate waits for the slot
 
 
 @pytest.mark.asyncio
 async def test_live_scenario_no_fallback_storm(settings, caplog) -> None:
-    """Живой сценарий 12.10.2026: за окно 2 с — не больше одной попытки на back-off.
+    """The live scenario of 12.10.2026: over a 2 s window — at most one attempt per back-off.
 
-    Было ≈11 вызовов/с (2687 событий за 4 минуты); здесь judge-петля гоняется на
-    фейковом транспорте 2 с при недоступном decision и `DECISION_FALLBACK=false`:
-    счётчик переключений растёт не быстрее back-off (≤ 2 за окно), шквала
-    `dedup_judge_failed` в журнале нет.
+    It was ~11 calls/s (2687 events in 4 minutes); here the judge loop runs on
+    the fake transport for 2 s with the decision unavailable and
+    `DECISION_FALLBACK=false`: the fallback counter grows no faster than the
+    back-off (≤ 2 over the window), no storm of `dedup_judge_failed` in the
+    journal.
     """
     decision, _ = make_decision(settings, ok=False)
     worker = make_worker(settings, decision, candidates=[(1, 0.9)])
@@ -284,11 +295,12 @@ async def test_live_scenario_no_fallback_storm(settings, caplog) -> None:
 
 @pytest.mark.asyncio
 async def test_recovery_drains_queue(settings, monkeypatch) -> None:
-    """Слот «починили» (`can_decide()` истинно) → очередь разгружается без рестарта.
+    """The slot is "fixed" (`can_decide()` true) → the queue drains without a restart.
 
-    Пока решения нет, петля спит; сигнал `notify_judge_pending` будит её, и тот же
-    прогон с живым слотом снимает работу (`waiting` падает до 0) — перезапуска
-    воркера для возврата слота не требуется.
+    While there is no decision the loop sleeps; the `notify_judge_pending`
+    signal wakes it, and the same run with the live slot takes the work
+    (`waiting` falls to 0) — a worker restart is not needed for the slot
+    return.
     """
     decision, transport = make_decision(settings, ok=False)
     worker = make_worker(settings, decision, candidates=[(1, 0.9)])
@@ -298,9 +310,9 @@ async def test_recovery_drains_queue(settings, monkeypatch) -> None:
     task = asyncio.create_task(worker._run_judge())
     try:
         await asyncio.sleep(0.05)
-        monkeypatch.setattr(decision, "can_decide", lambda: True)  # слот вернулся
+        monkeypatch.setattr(decision, "can_decide", lambda: True)  # the slot is back
         assert worker._judge_queue_empty() is False
-        worker.notify_judge_pending()  # сигнал будит петлю, рестарта нет
+        worker.notify_judge_pending()  # the signal wakes the loop, no restart
         await wait_until(
             lambda: worker.queues_health()["judge"]["pending"] == 0
             and worker.queues_health()["judge"]["waiting"] == 0
@@ -311,15 +323,16 @@ async def test_recovery_drains_queue(settings, monkeypatch) -> None:
             task.cancel()
             await task
 
-    assert len(transport.requests) == 1  # вердикт взят у живого слота
+    assert len(transport.requests) == 1  # the verdict is taken from the live slot
     assert _pending_judge_jobs(settings) == 0
 
 
 def test_attention_pair_still_waits(settings) -> None:
-    """Регресс no39-04: замороженная пара (`attention_at`) не берётся, как и раньше.
+    """The no39-04 regression: a frozen pair (`attention_at`) is not taken, as before.
 
-    Слот decision при этом жив — очередь пуста именно из-за внимания: работа
-    остаётся `pending` в таблице, но `attention`/`waiting` — 1, `pending` — 0.
+    The decision slot is alive here — the queue is empty exactly because of
+    the attention: the job stays `pending` in the table, but `attention`/
+    `waiting` — 1, `pending` — 0.
     """
     decision, _ = make_decision(settings, ok=True)
     worker = make_worker(settings, decision)

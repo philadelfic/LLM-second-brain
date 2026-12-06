@@ -1,10 +1,10 @@
-"""LSBN-F-22, M3: union-чтение (search/get/list/dedup), записи в legacy,
-прерывание миграции, сверка счётчиков.
+"""LSBN-F-22, M3: union reads (search/get/list/dedup), writes to legacy,
+migration abort, counter reconciliation.
 
-tmp_path (test_env), без сети: спуск 20000→1500 примитивами M1
-(run_startup_migration), нарезка — FixedSummarizer (паттерн M2),
-union-контекст — refresh_migration_context (в юнит-тестах lifespan не
-запускается: контекст None = нулевой оверхед, проверяется явно).
+tmp_path (test_env), no network: the descent 20000 -> 1500 with M1 primitives
+(run_startup_migration), splitting — FixedSummarizer (the M2 pattern),
+the union context — refresh_migration_context (in unit tests lifespan does not
+start: a None context = zero overhead, checked explicitly).
 """
 
 from __future__ import annotations
@@ -52,16 +52,16 @@ def _env(monkeypatch: pytest.MonkeyPatch, limit: int) -> None:
     get_settings.cache_clear()
 
 
-# Сброс процессного union-контекста между тестами делает autouse test_env
-# (conftest): holder переживает тесты, lifespan миграционных его ставит.
+# The process-wide union context is reset between tests by the autouse test_env
+# (conftest): the holder outlives tests, the migration lifespan sets it.
 
 
 def _seed_legacy(settings) -> None:
-    """Прежняя база (CHECK 20000): 2 короткие + 3 длинные (50 — TTL истёк).
+    """The former base (CHECK 20000): 2 short + 3 long (50 — TTL expired).
 
-    id с запасом (10..50): после перелива активная база выдаёт новым
-    заметкам max(id)+1 = 31 — вне id исходников; коллизия проверяется
-    отдельным тестом явной вставкой id 20 (см. TestAbort).
+    The ids have headroom (10..50): after the pour the active base hands new
+    notes max(id)+1 = 31 — outside the source ids; the collision is checked by
+    a separate test with an explicit insert of id 20 (see TestAbort).
     """
     init_db(settings, note_chars=20000)
     with session(settings) as conn, transaction(conn):
@@ -86,13 +86,13 @@ def _seed_legacy(settings) -> None:
             "VALUES (50, ?, 'Просроченный чертёж', '2020-01-01T00:00:00Z')",
             (_LONG_TTL,),
         )
-        # Порядок листинга детерминирован: заметка 20 заметно старше прочих.
+        # The listing order is deterministic: note 20 is noticeably older than the rest.
         conn.execute(
             "UPDATE notes SET updated_at = '2020-01-01T00:00:00Z' WHERE id = 20"
         )
-        # Боевая прежняя база обслуживалась воркером — очередь worker_jobs в
-        # ней есть (создаётся лениво при старте воркера, не init_db); без неё
-        # /health после abort не читает очереди (REST e2e).
+        # The production former base was served by the worker — the worker_jobs queue
+        # exists there (created lazily at worker start, not by init_db); without it
+        # /health does not read the queues after an abort (REST e2e).
         conn.execute(
             "CREATE TABLE IF NOT EXISTS worker_jobs ("
             "  id           INTEGER PRIMARY KEY,"
@@ -114,7 +114,7 @@ def _seed_legacy(settings) -> None:
 
 
 def _migrate_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Полный спуск 20000 → 1500 (перелив + swap): активная база + 'ожидает'."""
+    """The full descent 20000 -> 1500 (pour + swap): the active base + the "waiting" ones."""
     settings = get_settings()
     _seed_legacy(settings)
     _env(monkeypatch, 1500)
@@ -150,52 +150,52 @@ def _note_ids(results: list[dict]) -> list[int]:
     return [int(item["id"]) for item in results]
 
 
-# --- union-чтение: search / search_title -------------------------------------
+# --- union reads: search / search_title -------------------------------------
 
 
 class TestSearchUnion:
     def test_union_finds_waiting_and_hides_split_source(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Поиск по обеим базам: 'ожидает' виден из legacy, 'нарезана'/'expired'
-        — нет (исходник заменён частями), влезающие — без дублей из legacy."""
+        """Search over both bases: "waiting" is visible from legacy, "split"/"expired"
+        — not (the source is replaced by parts), fitting ones — without legacy duplicates."""
         _migrate_down(monkeypatch)
         search = SearchService(get_settings())
-        # Контекста ещё нет — прежняя база невидима (нулевой оверхед).
+        # There is no context yet — the former base is invisible (zero overhead).
         assert migration_context() is None
         assert 20 not in _note_ids(search.search("длинный план")["results"])
 
         refresh_migration_context(get_settings())
         assert migration_context() is not None
         assert 20 in _note_ids(search.search("длинный план")["results"])
-        # Сплит: 20/40 нарезаны, 50 expired — исходники больше не отдаются.
+        # Split: 20/40 are split, 50 is expired — the sources are no longer served.
         assert _service().process_batch() == 3
         assert _statuses() == {20: "нарезана", 40: "нарезана", 50: "expired"}
         assert 20 not in _note_ids(search.search("длинный план")["results"])
         assert 40 not in _note_ids(search.search("чертёж заливки")["results"])
         assert 50 not in _note_ids(search.search("просроченный чертёж")["results"])
-        # Части нарезки доступны в активной базе.
+        # The split parts are available in the active base.
         assert search.search("самодостаточная часть")["results"]
-        # Влезающая заметка встречается ровно один раз: перелита в обе базы,
-        # слияние fuse_rrf склеивает её по id (дублей из legacy нет).
+        # A fitting note is met exactly once: it is poured into both bases,
+        # the fuse_rrf merge joins it by id (no legacy duplicates).
         core = search.search("короткая заметка про ядро")["results"]
         assert _note_ids(core).count(10) == 1
 
     def test_title_search_union(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Title-поиск тоже union: заголовок 'ожидает'-заметки живёт в legacy."""
+        """Title search is a union too: the title of a "waiting" note lives in legacy."""
         _migrate_down(monkeypatch)
         search = SearchService(get_settings())
         assert 20 not in _note_ids(search.search_title("длинный план")["results"])
         refresh_migration_context(get_settings())
         assert 20 in _note_ids(search.search_title("длинный план")["results"])
-        # Перелитая — без дубля.
+        # A poured note — without a duplicate.
         core = search.search_title("ядро")["results"]
         assert _note_ids(core).count(10) == 1
 
     def test_union_context_gates_on_phase(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """phase=done/aborted — union выключен (контекст None)."""
+        """phase=done/aborted — the union is off (a None context)."""
         _migrate_down(monkeypatch)
         refresh_migration_context(get_settings())
         assert migration_context() is not None  # phase=pour
@@ -211,36 +211,36 @@ class TestSearchUnion:
     def test_job_flips_phase_done_when_drained(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Фаза 7: очередь нарезки пуста → джоба ставит phase=done, union выкл."""
+        """Phase 7: the split queue is empty -> the job sets phase=done, the union is off."""
         _migrate_down(monkeypatch)
         refresh_migration_context(get_settings())
-        assert _service().process_batch() == 3  # 20/40 нарезаны, 50 expired
-        assert _service().process_batch() == 0  # пустой прогон — свёртка
+        assert _service().process_batch() == 3  # 20/40 are split, 50 is expired
+        assert _service().process_batch() == 0  # an empty run — the collapse
         with session(get_settings()) as conn:
             state = read_state(conn)
         assert state is not None and state["phase"] == "done"
         assert migration_context() is None
-        # Прервать после обнуления нечего — мягкий отказ.
+        # There is nothing to abort after the collapse — a soft refusal.
         assert abort_migration(get_settings())["aborted"] is False
 
 
-# --- union-чтение: get / list -------------------------------------------------
+# --- union reads: get / list -------------------------------------------------
 
 
 class TestGetListUnion:
     def test_get_fallback_to_legacy_and_split_refusal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """get: fallback по id в legacy; после 'нарезана' исходник не отдаётся."""
+        """get: a fallback by id into legacy; after "split" the source is not served."""
         _migrate_down(monkeypatch)
         notes = NoteService(get_settings())
-        assert notes.get([20])["notes"] == []  # без контекста legacy невидима
+        assert notes.get([20])["notes"] == []  # without a context legacy is invisible
         refresh_migration_context(get_settings())
         found = notes.get([10, 20, 30])
         assert [note["id"] for note in found["notes"]] == [10, 20, 30]
         assert found["notes"][1]["text"] == _LONG_PLAN
         assert found["notes"][1]["chars"] == len(_LONG_PLAN)
-        _service().process_batch()  # 20/40 нарезаны, 50 expired
+        _service().process_batch()  # 20/40 are split, 50 is expired
         gone = notes.get([20])
         assert gone["notes"] == []
         assert "memory_list" in gone["hint"]
@@ -248,29 +248,29 @@ class TestGetListUnion:
     def test_list_merges_pages_and_totals(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """list: слияние по updated_at, total = сумма обеих баз, пагинация."""
+        """list: a merge by updated_at, total = the sum of both bases, pagination."""
         _migrate_down(monkeypatch)
         notes = NoteService(get_settings())
-        assert notes.list(limit=50)["total"] == 2  # без контекста legacy нет
+        assert notes.list(limit=50)["total"] == 2  # without a context there is no legacy
         refresh_migration_context(get_settings())
         whole = notes.list(limit=50)
         assert whole["total"] == 5
         assert [item["id"] for item in whole["items"]] == [50, 40, 30, 10, 20]
-        assert whole["items"][-1]["id"] == 20  # самая старая — из legacy
+        assert whole["items"][-1]["id"] == 20  # the oldest one — from legacy
         page = notes.list(limit=3, offset=3)
         assert page["total"] == 5 and page["has_more"] is False
         assert [item["id"] for item in page["items"]] == [10, 20]
-        # 20/40 нарезаны, 50 expired: legacy-страница пуста, total = активной.
+        # 20/40 are split, 50 is expired: the legacy page is empty, total = the active one.
         _service().process_batch()
         after = notes.list(limit=50)
-        assert after["total"] == 6  # 10, 30 + по 2 части от 20 и 40
+        assert after["total"] == 6  # 10, 30 + 2 parts each from 20 and 40
         ids = [item["id"] for item in after["items"]]
         assert 20 not in ids and 40 not in ids
 
     def test_legacy_visible_ids_exclude_shadowed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Затенённый id (активная база выдала его новой заметке) не виден."""
+        """A shadowed id (the active base gave it to a new note) is not visible."""
         _migrate_down(monkeypatch)
         refresh_migration_context(get_settings())
         assert legacy_visible_ids(get_settings()) == {20, 40, 50}
@@ -282,27 +282,27 @@ class TestGetListUnion:
         assert legacy_visible_ids(get_settings()) == {40, 50}
 
 
-# --- дедуп и записи: обе базы / маршрут в legacy -------------------------------
+# --- dedup and writes: both bases / the route into legacy -----------------------
 
 
 class TestDedupAndWrites:
     def test_save_duplicate_of_waiting_source_soft_refused(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Повторная запись длинного исходника при спуске — мягкий отказ:
-        валидация АКТИВНОГО лимита (env) идёт до дедупа (LSBN-T-26). Текст
-        'ожидает'-заметки 40 живёт только в legacy и длиннее активного
-        лимита — повторно его записать нельзя; правки идут в прежнюю базу
-        через update (см. test_update_delete_route_to_legacy)."""
+        """Re-saving of a long source during the descent — a soft refusal:
+        the validation of the ACTIVE limit (env) runs before the dedup (LSBN-T-26). The text
+        of the "waiting" note 40 lives only in legacy and is longer than the active
+        limit — it cannot be saved again; edits go to the former base
+        via update (see test_update_delete_route_to_legacy)."""
         _migrate_down(monkeypatch)
         notes = NoteService(get_settings())
-        # Активный путь цел: дубль перелитой заметки находится в активной базе.
+        # The active path is intact: a duplicate of a poured note is found in the active base.
         core = notes.save("короткая заметка про ядро хранилища")
         assert core["duplicated"] is True and core["id"] == 10
         refresh_migration_context(get_settings())
         with pytest.raises(NoteValidationError):
             notes.save(_LONG_CHART)
-        # Вставки нет — в активной базе исходника по-прежнему нет.
+        # There is no insert — the source is still absent from the active base.
         with session(get_settings()) as conn:
             assert (
                 conn.execute("SELECT COUNT(*) c FROM notes WHERE id = 40").fetchone()["c"]
@@ -312,12 +312,12 @@ class TestDedupAndWrites:
     def test_update_delete_route_to_legacy(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Правка/удаление 'ожидает'-заметки идут в прежнюю базу; после
-        'нарезана' — мягкий отказ с hint."""
+        """Editing/deleting a "waiting" note goes to the former base; after
+        "split" — a soft refusal with a hint."""
         _migrate_down(monkeypatch)
         refresh_migration_context(get_settings())
         notes = NoteService(get_settings())
-        # Текст длиннее мягкого лимита активной базы: потолок — CHECK legacy.
+        # The text is longer than the soft limit of the active base: the ceiling is the legacy CHECK.
         long_edit = "поправленный длинный план миграции хранилища " * 100
         assert len(long_edit) > 1500
         assert notes.update(20, text=long_edit) == {
@@ -328,7 +328,7 @@ class TestDedupAndWrites:
         with session(get_settings()) as conn:
             assert conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE id = 20"
-            ).fetchone()[0] == 0  # в активной базе её нет
+            ).fetchone()[0] == 0  # not in the active base
         with session(_legacy_settings()) as legacy:
             assert str(
                 legacy.execute("SELECT text FROM notes WHERE id = 20").fetchone()[0]
@@ -338,7 +338,7 @@ class TestDedupAndWrites:
             assert legacy.execute(
                 "SELECT deleted_at FROM notes WHERE id = 20"
             ).fetchone()[0] is not None
-        # После нарезки исходник закрыт для правки и удаления.
+        # After the splitting the source is closed for editing and deletion.
         _service().process_batch()
         update_outcome = notes.update(40, text="любой текст")
         assert update_outcome["updated"] is False
@@ -348,22 +348,22 @@ class TestDedupAndWrites:
         assert delete_outcome["hint"] == HINT_SOURCE_SPLIT
 
 
-# --- прерывание и сверка -------------------------------------------------------
+# --- abort and reconciliation --------------------------------------------------
 
 
 class TestAbort:
     def test_abort_returns_delta_and_stays_on_previous_base(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Abort: дельта вернулась, части и затенённые id — нет; сервис на
-        прежней базе; рестарт с прежним env не мигрирует заново."""
+        """Abort: the delta is returned, the parts and the shadowed ids are not; the service stays on the
+        former base; a restart with the same env does not migrate again."""
         _migrate_down(monkeypatch)
         notes = NoteService(get_settings())
         saved = notes.save("написано после миграции", title="Послемиграционное")
         assert saved["stored"] is True
-        post_id = int(saved["id"])  # 31: вне id исходников (20/40/50)
-        # Нарезка идёт частично: 20 нарезана, 40/50 ещё ждут — abort есть
-        # чего останавливать (после полного слива джоба сама ставит done).
+        post_id = int(saved["id"])  # 31: outside the source ids (20/40/50)
+        # Splitting runs partially: 20 is split, 40/50 still wait — there is something for the abort
+        # to stop (after a complete drain the job sets done itself).
         assert _service().process_batch(limit=1) == 1
         assert _statuses()[20] == "нарезана"
         refresh_migration_context(get_settings())
@@ -373,9 +373,9 @@ class TestAbort:
         assert outcome["aborted"] is True
         assert outcome["phase"] == "aborted"
         assert outcome["prev_file"] == "notes.20000.db"
-        assert outcome["counters"]["kept_parts"] == 2  # части 20 не перелиты
+        assert outcome["counters"]["kept_parts"] == 2  # note 20 parts not poured
 
-        # Сервис на прежней базе (CHECK 20000), union выключен.
+        # The service is on the former base (CHECK 20000), the union is off.
         assert migration_context() is None
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 20000
@@ -386,55 +386,55 @@ class TestAbort:
             state = read_state(conn)
             assert conn.execute(
                 f"SELECT COUNT(*) FROM {MIGRATION_NOTES_TABLE}"
-            ).fetchone()[0] == 0  # очередь нарезки в прежней базе пуста
-        # Всё вернулось целым, дельта (новая заметка) прилилась.
+            ).fetchone()[0] == 0  # the split queue in the former base is empty
+        # Everything came back intact, the delta (a new note) was poured.
         assert set(rows) == {10, 20, 30, 40, 50, post_id}
         assert rows[20] == _LONG_PLAN
         assert rows[40] == _LONG_CHART
         assert rows[post_id] == "написано после миграции"
         assert state is not None and state["phase"] == "aborted"
-        # Новая база не удаляется.
+        # The new base is not deleted.
         assert pathlib.Path(
             sibling_db_path(get_settings().db_path, 1500)
         ).is_file()
-        # Повторный abort — уже прервано.
+        # A repeated abort — already aborted.
         assert abort_migration(get_settings())["aborted"] is False
-        # Рестарт с прежним env (1500) поверх CHECK 20000 НЕ мигрирует заново.
+        # A restart with the same env (1500) on top of CHECK 20000 does NOT migrate again.
         plan = startup_plan(get_settings())
         assert plan["mode"] == "none" and plan.get("aborted") is True
 
     def test_abort_leaves_shadowed_new_note_in_kept_base(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Дельта-заметка, чей id совпал с id исходника (max+1), не переливается:
-        апсерт затёр бы оригинал прежней базы. Она остаётся в уходящем файле."""
+        """A delta note whose id coincided with a source id (max+1) is not poured:
+        an upsert would overwrite the original of the former base. It stays in the leaving file."""
         _migrate_down(monkeypatch)
         with session(get_settings()) as conn, transaction(conn):
             conn.execute(
                 "INSERT INTO notes(id, text, title) VALUES "
                 "(20, 'коллизия на чужом id', 'Тень')"
             )
-        assert _service().process_batch(limit=1) == 1  # 20 нарезана, 40/50 ждут
+        assert _service().process_batch(limit=1) == 1  # 20 is split, 40/50 wait
         assert abort_migration(get_settings())["aborted"] is True
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 20000
             assert str(
                 conn.execute("SELECT text FROM notes WHERE id = 20").fetchone()[0]
-            ) == _LONG_PLAN  # оригинал не затёрт
+            ) == _LONG_PLAN  # the original is not overwritten
 
     def test_rest_abort_and_health_migration(
         self, monkeypatch: pytest.MonkeyPatch, test_env: dict
     ) -> None:
-        """REST e2e: /health.migration при pour, POST /migration/abort, phase."""
+        """REST e2e: /health.migration during pour, POST /migration/abort, phase."""
         settings = get_settings()
         _seed_legacy(settings)
         _env(monkeypatch, 1500)
         headers = {"Authorization": f"Bearer {test_env['MCP_AUTH_TOKEN']}"}
         with TestClient(create_app()) as client:
             health = client.get("/health").json()
-            # Фаза старта: 'pour' до первой партии джобы, 'split' — как только
-            # она взяла работу (DEF-7a); обе валидны до abort (живой воркер
-            # под TestClient может успеть взять партию).
+            # The startup phase: "pour" before the first job batch, "split" — as soon as
+            # it took work (DEF-7a); both are valid before the abort (a live worker
+            # under TestClient may manage to take a batch).
             assert health["migration"]["phase"] in ("pour", "split")
             assert health["migration"]["counters"] == {
                 "old_total": 5,
@@ -460,25 +460,25 @@ class TestHealthCounters:
     def test_counters_and_invariant_after_split(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Сверка (решение пилота — счётчики в ЗАМЕТКАХ) и инвариант."""
+        """Reconciliation (the pilot decision — the counters live in the NOTES) and the invariant."""
         _migrate_down(monkeypatch)
         assert _service().process_batch() == 3
         block = migration_health(get_settings())
-        # Фаза 'split', пока очередь не обнулена (DEF-7a); done ставит
-        # пустой прогон джобы.
+        # Phase "split" while the queue is not drained (DEF-7a); done is set by
+        # an empty job run.
         assert block["phase"] == "split"
         assert block["counters"] == {
             "old_total": 5,
-            "poured": 2,  # заметки 10 и 30 — перелиты 1:1
-            "split_notes": 2,  # 20 и 40
-            "parts": 4,  # по 2 части FixedSummarizer
+            "poured": 2,  # notes 10 and 30 — poured 1:1
+            "split_notes": 2,  # 20 and 40
+            "parts": 4,  # 2 parts each by FixedSummarizer
             "quarantine": 0,
             "expired": 1,  # 50
             "waiting": 0,
             "attention": 0,
         }
         assert block["invariant_ok"] is True
-        # Инвариант в лоб: old_total = poured + split + waiting + карантин
+        # The invariant in plain words: old_total = poured + split + waiting + quarantine
         # + expired + attention.
         c = block["counters"]
         assert c["old_total"] == (
@@ -493,11 +493,11 @@ class TestHealthCounters:
     def test_reverse_health_block_is_interpretable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """DEF-7b (LSBN-D-11): после возврата вверх блок честно помечен
-        reverse — poured прямого хода отсутствует, строки дельты и неперелитые
-        части названы своими именами, forward-инвариант не считается."""
+        """DEF-7b (LSBN-D-11): after the return upwards the block is honestly marked
+        reverse — the forward pour is absent, the delta rows and the not-poured
+        parts are called by their names, the forward invariant is not computed."""
         _migrate_down(monkeypatch)
-        _env(monkeypatch, 20000)  # поднять цель обратно — возврат по цепочке
+        _env(monkeypatch, 20000)  # raise the target back — a return along the chain
         plan = startup_plan(get_settings())
         assert plan["mode"] == "up_chain"
         run_startup_migration(get_settings(), plan)
@@ -505,15 +505,15 @@ class TestHealthCounters:
         assert block["direction"] == "reverse"
         assert block["phase"] == "done"
         c = block["counters"]
-        assert c["poured"] is None  # счётчик прямого перелива не существует
-        assert c["poured_rows"] > 0  # строки ВСЕХ таблиц дельты
-        assert c["kept_parts"] == 0  # спуск без нарезки — частей нет
+        assert c["poured"] is None  # the forward pour counter does not exist
+        assert c["poured_rows"] > 0  # rows of ALL tables of the delta
+        assert c["kept_parts"] == 0  # a descent without splitting — no parts
         assert block["invariant_ok"] is None
 
     def test_forward_health_block_is_marked_forward(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Прямой ход: direction=forward, поля reverse-режима не появляются."""
+        """The forward direction: direction=forward, the reverse-mode fields do not appear."""
         _migrate_down(monkeypatch)
         block = migration_health(get_settings())
         assert block["direction"] == "forward"
@@ -524,34 +524,34 @@ class TestHealthCounters:
     def test_quarantine_counts_and_keeps_phase(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Карантин виден в счётчиках, фаза остаётся split (очередь не пуста)."""
+        """The quarantine is visible in the counters, the phase stays split (the queue is not empty)."""
         _migrate_down(monkeypatch)
         summarizer = FixedSummarizer()
         summarizer.split_mode = "incomplete"
-        assert _service(summarizer).process_batch() == 3  # 20/40 карантин + 50 expired
+        assert _service(summarizer).process_batch() == 3  # 20/40 quarantined + 50 expired
         block = migration_health(get_settings())
         assert block["counters"]["quarantine"] == 2
         assert block["counters"]["split_notes"] == 0
         assert block["counters"]["expired"] == 1
         assert block["invariant_ok"] is True
-        # Джоба не сворачивает миграцию: карантин — ещё работа (DEF-7a:
-        # фаза нарезки 'split', done придёт только после обнуления очереди).
+        # The job does not collapse the migration: the quarantine is still work (DEF-7a:
+        # the split phase is "split", done comes only after the queue is drained).
         with session(get_settings()) as conn:
             assert read_state(conn)["phase"] == "split"
 
 
-# --- резерв диапазона id (design §8.1) -----------------------------------------
+# --- the id range reserve (design §8.1) -----------------------------------------
 
 
 class TestIdFloor:
     def test_floor_in_state_and_new_ids_above_legacy_max(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """id_floor (= MAX(id) прежней базы + 1) живёт в state; новые заметки
-        и части нарезки получают id строго выше прежнего диапазона."""
+        """id_floor (= MAX(id) of the former base + 1) lives in state; new notes
+        and split parts get ids strictly above the former range."""
         _migrate_down(monkeypatch)
         with session(get_settings()) as conn:
-            assert read_state(conn)["id_floor"] == 51  # max прежней (50) + 1
+            assert read_state(conn)["id_floor"] == 51  # max of the former (50) + 1
         refresh_migration_context(get_settings())
         ctx = migration_context()
         assert ctx is not None and ctx.id_floor == 51
@@ -559,17 +559,17 @@ class TestIdFloor:
         assert int(notes.save("заметка после перелива", title="Дельта")["id"]) > 50
         with session(get_settings()) as conn:
             before = {int(r["id"]) for r in conn.execute("SELECT id FROM notes")}
-        assert _service().process_batch() == 3  # 20/40 нарезаны, 50 expired
+        assert _service().process_batch() == 3  # 20/40 are split, 50 is expired
         with session(get_settings()) as conn:
             after = {int(r["id"]) for r in conn.execute("SELECT id FROM notes")}
         parts = after - before
-        assert len(parts) == 4  # по 2 части FixedSummarizer от 20 и 40
+        assert len(parts) == 4  # 2 parts each by FixedSummarizer from 20 and 40
         assert all(part_id > 50 for part_id in parts)
 
     def test_union_sees_new_note_and_waiting_source(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Затенения нет: get/search видят и новую заметку, и ждущий исходник."""
+        """There is no shadowing: get/search see both the new note and the waiting source."""
         _migrate_down(monkeypatch)
         refresh_migration_context(get_settings())
         notes = NoteService(get_settings())
@@ -581,15 +581,15 @@ class TestIdFloor:
             search.search("резерв диапазона идентификаторов")["results"]
         )
         assert 20 in _note_ids(search.search("длинный план")["results"])
-        # Ни один old_id ждущих исходников не затенён.
+        # Not a single old_id of the waiting sources is shadowed.
         assert legacy_visible_ids(get_settings()) == {20, 40, 50}
 
     def test_abort_returns_new_notes_and_sources(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Новые заметки добираются до зоны коллизии и выше (без резерва 10-я
-        получила бы id 40 == old_id ждущего исходника и потерялась бы при
-        abort); abort возвращает и их, и исходники целыми."""
+        """New notes reach the collision zone and above (without the reserve the 10th one
+        would get id 40 == the old_id of a waiting source and would be lost on
+        abort); the abort returns both them and the sources intact."""
         _migrate_down(monkeypatch)
         refresh_migration_context(get_settings())
         notes = NoteService(get_settings())
@@ -599,7 +599,7 @@ class TestIdFloor:
             assert outcome["stored"] is True
             new_ids.append(int(outcome["id"]))
         assert all(note_id > 50 for note_id in new_ids)
-        assert _service().process_batch(limit=1) == 1  # 20 нарезана, 40/50 ждут
+        assert _service().process_batch(limit=1) == 1  # 20 is split, 40/50 wait
         assert abort_migration(get_settings())["aborted"] is True
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 20000
@@ -614,18 +614,18 @@ class TestIdFloor:
 
 
 class TestAwayNameCollision:
-    """Коллизия имён при swap (LSBN-D-12, находка приёмки 3.4.1).
+    """The away-name collision on swap (LSBN-D-12, a 3.4.1 acceptance find).
 
-    Цикл «вниз-вверх» оставляет базу-родственника с тем же CHECK, что у
-    активной; раньше второй возврат упирался в «имя прежней базы занято
-    посторонним файлом» (fail-closed). Теперь имя уходящей базы решается ДО
-    перелива: занятое имя получает суффикс `.away`, базы не удаляются,
-    цепочка документирует фактическое имя.
+    The "down-up" cycle leaves a sibling base with the same CHECK as
+    the active one; earlier the second return ran into "the former base name is taken
+    by a foreign file" (fail-closed). Now the name of the leaving base is decided BEFORE
+    the pour: a taken name gets the `.away` suffix, the bases are not deleted,
+    the chain documents the actual name.
     """
 
     @staticmethod
     def _cycle_base(monkeypatch: pytest.MonkeyPatch) -> None:
-        """Засеять базу и пройти спуск-подъём-спуск (коллизия готова)."""
+        """Seed a base and walk down-up-down (the collision is ready)."""
         settings = get_settings()
         init_db(settings, note_chars=20000)
         with session(settings) as conn, transaction(conn):
@@ -647,18 +647,18 @@ class TestAwayNameCollision:
     def test_second_up_survives_same_check_orphan(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Второй подъём при занятом имени уходящей базы: суффикс .away."""
+        """A second raise with the leaving base name taken: the .away suffix."""
         self._cycle_base(monkeypatch)
         settings = get_settings()
         occupied = sibling_db_path(settings.db_path, 1500)
-        assert pathlib.Path(occupied).is_file()  # база-родственник с тем же CHECK
+        assert pathlib.Path(occupied).is_file()  # a sibling base with the same CHECK
         _env(monkeypatch, 20000)
         plan = startup_plan(get_settings())
         assert plan["mode"] == "up_chain"
-        run_startup_migration(get_settings(), plan)  # раньше — MigrationError
+        run_startup_migration(get_settings(), plan)  # earlier — MigrationError
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 20000
-        # Посторонний файл не тронут; уходящая база — под свободным именем.
+        # The foreign file is untouched; the leaving base is under a free name.
         assert pathlib.Path(occupied).is_file()
         assert pathlib.Path(occupied + ".away").is_file()
         with session(get_settings()) as conn:
@@ -668,19 +668,19 @@ class TestAwayNameCollision:
     def test_abort_survives_same_check_orphan(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Прерывание при занятом имени уходящей базы — не падает (D-12):
-        уходящая база уходит под .away, сервис остаётся на прежней."""
+        """An abort with the leaving base name taken does not crash (D-12):
+        the leaving base goes under .away, the service stays on the former one."""
         self._cycle_base(monkeypatch)
         settings = get_settings()
         occupied = sibling_db_path(settings.db_path, 1500)
         outcome = abort_migration(get_settings())
         assert outcome["aborted"] is True
-        # Активная база — прежняя (CHECK 20000); посторонний файл цел,
-        # уходящая база нарезки — под свободным именем.
+        # The active base is the former one (CHECK 20000); the foreign file is intact,
+        # the leaving split base is under a free name.
         with session(get_settings()) as conn:
             assert note_chars_limit(conn) == 20000
         assert pathlib.Path(occupied).is_file()
         assert pathlib.Path(occupied + ".away").is_file()
-        # Рестарт с прежним env: миграция не возобновляется (aborted).
+        # A restart with the same env: the migration is not resumed (aborted).
         _env(monkeypatch, 1500)
         assert startup_plan(get_settings()).get("aborted") is True

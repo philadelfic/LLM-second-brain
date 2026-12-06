@@ -1,24 +1,24 @@
-"""Заметка с таймером (TTL) никогда не сливается (no46-03, релиз 3.2.0).
+"""A note with a timer (TTL) is never merged (no46-03, release 3.2.0).
 
-Правило О. (2026-10-10): заметка с `expires_at IS NOT NULL`
+Rule O. (2026-10-10): a note with `expires_at IS NOT NULL`
 
-1. не участвует в дедупе ни как новая, ни как кандидат — судья для неё не
-   вызывается, `merge_pair` по ней не проходит;
-2. при физическом удалении её связи не остаются (см. test_expiration_cleanup).
+1. does not take part in the dedup neither as a new one nor as a candidate — the judge is not
+   called for it, `merge_pair` does not pass for it;
+2. on a physical deletion its links do not remain (see test_expiration_cleanup).
 
-Здесь проверяются четыре точки:
+Four points are checked here:
 
-* `DeduplicationService.find_candidates`/`find_by_text` исключают TTL-заметку
-  SQL-стороной (и KNN-ветка, и текстовый фоллбек);
-* свежая заметка с TTL не запускает проверку кандидатов: ранний выход
-  `process_judge_pending` до судьи, событие `dedup_skipped` с причиной
-  `reason="note has a lifetime"`, модели не вызываются;
-* второй барьер `process_merge_pending`: если у любой заметки пары есть TTL —
-  слияния нет (обе заметки целы, суммаризатор не вызван);
-* регресс: пара без TTL сливается как раньше.
+* `DeduplicationService.find_candidates`/`find_by_text` exclude the TTL note
+  on the SQL side (both the KNN branch and the text fallback);
+* a fresh note with a TTL does not start the candidate check: an early exit
+  of `process_judge_pending` before the judge, the `dedup_skipped` event with the reason
+  `reason="note has a lifetime"`, the models are not called;
+* the second barrier `process_merge_pending`: if any note of the pair has a TTL —
+  there is no merge (both notes are intact, the summarizer is not called);
+* a regression: a pair without a TTL merges as before.
 
-Связи (`links`) TTL-заметке разрешены — это отдельный тест прочистки при
-физическом удалении (tests/test_expiration_cleanup.py).
+Links (`links`) are allowed for a TTL note — that is a separate test about the cleanup on
+physical deletion (tests/test_expiration_cleanup.py).
 """
 
 from __future__ import annotations
@@ -56,21 +56,21 @@ def dim8(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _set_vector(settings, note_id: int, vector: list[float]) -> None:
-    """Записать готовый полный вектор заметки (юнит слоя дедупа)."""
+    """Write the ready full vector of the note (a unit of the dedup layer)."""
     with session(settings) as conn, transaction(conn):
         vectors.upsert(conn, note_id, vector)
 
 
 def test_ttl_note_is_not_a_candidate(dim8) -> None:
-    """TTL-заметка не кандидат: ни KNN-ветка, ни текстовый фоллбек её не видят."""
+    """A TTL note is not a candidate: neither the KNN branch nor the text fallback sees it."""
     notes = NoteService(dim8, HashEmbedder(8), DeduplicationService(dim8))
     ttl_text = "заметка с таймером и своим уникальным текстом"
     ttl_id = notes.save(ttl_text, expires_at="1d")["id"]
     _set_vector(dim8, ttl_id, E1)
     dedup = DeduplicationService(dim8)
-    assert dedup.find_candidates(E1) == []       # SQL-сторона: TTL не кандидат
-    assert dedup.find_by_text(ttl_text) is None  # и в дословном фоллбеке
-    # Заметка без таймера кандидатом быть не перестала (регресс).
+    assert dedup.find_candidates(E1) == []       # the SQL side: TTL is not a candidate
+    assert dedup.find_by_text(ttl_text) is None  # and not in the verbatim fallback
+    # A note without a timer has not stopped being a candidate (regression).
     plain_text = "обычная заметка без таймера"
     plain_id = notes.save(plain_text)["id"]
     _set_vector(dim8, plain_id, E1)
@@ -80,30 +80,31 @@ def test_ttl_note_is_not_a_candidate(dim8) -> None:
 
 
 def test_ttl_note_skips_judge(dim8, caplog) -> None:
-    """Свежая заметка с TTL: ранний выход до судьи, событие dedup_skipped.
+    """A fresh note with a TTL: an early exit before the judge, the dedup_skipped event.
 
-    Судья (ScriptedJudge) намеренно отвечает «ДУБЛЬ» — без раннего выхода
-    он был бы вызван и создал бы merge-работу. Проверяем, что модели не
-    дёргались и кандидаты для TTL-заметки не искались.
+    The judge (ScriptedJudge) deliberately gives the duplicate verdict — without
+    the early exit it would have been called and would have created merge work.
+    We check that the models were not poked and that no candidates were looked
+    for the TTL note.
     """
-    notes = NoteService(dim8, FailingEmbedder())  # save → pending, без векторов
+    notes = NoteService(dim8, FailingEmbedder())  # save → pending, without vectors
     notes.save("ранняя заметка без таймера")
     ttl = notes.save("поздняя заметка с таймером", expires_at="1d")
     judge = ScriptedJudge([True])
     dedup = RecordingDedup(candidates=[(1, 0.95)])
     worker = BackgroundWorker(dim8, HashEmbedder(8), dedup=dedup, judge=judge)
-    assert worker.process_pending() == 2          # векторизация → judge-работы
+    assert worker.process_pending() == 2          # vectorization → judge jobs
     with caplog.at_level(logging.INFO, logger="app"):
-        assert worker.process_judge_pending() == 2  # обе работы обработаны
-    assert judge.judge_calls == []                # судью не спросили ни разу
-    # Кандидатов искали только для заметки без таймера: у TTL — ранний выход.
+        assert worker.process_judge_pending() == 2  # both jobs are processed
+    assert judge.judge_calls == []                # the judge was never asked
+    # Candidates were looked for only for the note without a timer: the TTL one has an early exit.
     assert [call[0] for call in dedup.calls] == [1]
     with session(dim8) as conn:
         merge_jobs = conn.execute(
             "SELECT COUNT(*) FROM worker_jobs "
             "WHERE slot = 'summary' AND kind = 'merge'"
         ).fetchone()[0]
-    assert merge_jobs == 0                        # слияние не запускалось
+    assert merge_jobs == 0                        # the merge did not start
     events = [
         record
         for record in caplog.records
@@ -116,17 +117,17 @@ def test_ttl_note_skips_judge(dim8, caplog) -> None:
 
 @pytest.mark.parametrize("ttl_on", ["older", "newer"])
 def test_merge_refused_for_ttl_note(dim8, caplog, ttl_on) -> None:
-    """Второй барьер: у любой заметки пары TTL → merge_pair не выполняется.
+    """The second barrier: if any note of the pair has a TTL → merge_pair is not performed.
 
-    Merge-работа ставится напрямую (как это делала бы judge-петля): проверяем
-    именно барьер пути слияния, а не ранний выход judge-петли.
+    The merge job is set directly (as the judge loop would do it): we check
+    the barrier of the merge path itself, not the early exit of the judge loop.
     """
     notes = NoteService(dim8, FailingEmbedder())
     older = notes.save("ранняя заметка пары")
     newer = notes.save("поздняя заметка пары")
     target = older["id"] if ttl_on == "older" else newer["id"]
     with session(dim8) as conn, transaction(conn):
-        # Сентинел TTL на одной из сторон пары (абсолютный ISO-8601 UTC).
+        # A TTL sentinel on one side of the pair (absolute ISO-8601 UTC).
         conn.execute(
             "UPDATE notes SET expires_at = '2999-01-01T00:00:00Z' WHERE id = ?",
             (target,),
@@ -140,14 +141,14 @@ def test_merge_refused_for_ttl_note(dim8, caplog, ttl_on) -> None:
         payload=json.dumps({"older_id": older["id"], "cosine": 0.95}),
     )
     with caplog.at_level(logging.INFO, logger="app"):
-        assert worker.process_merge_pending() == 1  # работа снята
-    assert summarizer.merge_calls == []             # суммаризатор не звали
+        assert worker.process_merge_pending() == 1  # the job is taken
+    assert summarizer.merge_calls == []             # the summarizer was not called
     with session(dim8) as conn:
         rows = conn.execute(
             "SELECT id, text, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert rows[0]["text"] == "ранняя заметка пары"   # ранняя не изменена
-    assert rows[1]["text"] == "поздняя заметка пары"  # поздняя не удалена
+    assert rows[0]["text"] == "ранняя заметка пары"   # the early one is unchanged
+    assert rows[1]["text"] == "поздняя заметка пары"  # the late one is not deleted
     assert rows[0]["deleted_at"] is None and rows[1]["deleted_at"] is None
     events = [
         record
@@ -160,7 +161,7 @@ def test_merge_refused_for_ttl_note(dim8, caplog, ttl_on) -> None:
 
 
 def test_plain_notes_still_merge(dim8) -> None:
-    """Регресс: пара без таймера сливается как раньше (барьер не срабатывает)."""
+    """A regression: a pair without a timer merges as before (the barrier does not fire)."""
     notes = NoteService(dim8, FailingEmbedder())
     older = notes.save("ранняя заметка про бэкапы")
     notes.save("поздняя заметка про деплои")
@@ -178,9 +179,9 @@ def test_plain_notes_still_merge(dim8) -> None:
         rows = conn.execute(
             "SELECT id, text, deleted_at FROM notes ORDER BY id"
         ).fetchall()
-    assert len(rows) == 3  # две исходные + часть (F-23)
-    assert rows[0]["text"] == "ранняя заметка про бэкапы"  # исходники целы
-    assert rows[0]["deleted_at"] is not None       # ранняя — в корзине (п. 5)
-    assert rows[1]["deleted_at"] is not None       # поздняя — тоже
-    assert rows[2]["text"] == "слитый текст"       # текст живёт в части
+    assert len(rows) == 3  # two sources + a part (F-23)
+    assert rows[0]["text"] == "ранняя заметка про бэкапы"  # the sources are intact
+    assert rows[0]["deleted_at"] is not None       # the early one — in the trash (p. 5)
+    assert rows[1]["deleted_at"] is not None       # the late one — too
+    assert rows[2]["text"] == "слитый текст"       # the text lives in the part
     assert rows[2]["deleted_at"] is None

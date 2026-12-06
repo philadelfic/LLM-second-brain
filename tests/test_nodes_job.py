@@ -1,22 +1,24 @@
-"""lsb-0011: джоба `nodes` — подметание `default` и реклассификация после сшивания.
+"""lsb-0011: the `nodes` job — the `default` sweep and the reclassification after a merge.
 
-Фоновая джоба `nodes` обходит накопленный `default`: заметки с готовой
-разметкой (`hint_path` + `confidence` не ниже порога авто-переезда) переезжают
-БЕЗ вызова модели (быстрый пул); заметки без разметки с готовой суммари
-размечает классификатор (классификаторный пул) в жёстком бюджете
-`JOB_NODES_CLASSIFIER_BUDGET`. Узел, которого нет в реестре, не создаётся (это
-работа промоции — событие `hint_unknown`). Маркер `node_order_at` —
-анти-зацикливание: ставится при любом исходе обхода, сбрасывается при правке
-`text`/`title` и сшивании.
+The background `nodes` job sweeps the accumulated `default`: notes with a
+ready markup (`hint_path` + `confidence` not below the auto-move threshold)
+move WITHOUT a model call (the fast pool); notes without a markup but with a
+ready summary are marked by the classifier (the classifier pool) within the
+hard `JOB_NODES_CLASSIFIER_BUDGET`. A node absent from the registry is not
+created (that is the promotion work — the `hint_unknown` event). The
+`node_order_at` marker is an anti-loop: it is set at any sweep outcome, reset
+by a `text`/`title` edit and by a merge.
 
-lsb-0012: после успешного сшивания дубликатов ставится задание `reclass`
-(`worker_jobs(slot='nodes')`) и петля `nodes` будится событием — объединённая
-заметка получает узел ЗАНОВО (и никогда не понижается до `default`); задание,
-ждущее готовой суммари, остаётся pending и прогрессом не считается. Юниты на
-хосте: разметка/суммари задаются прямым SQL, классификатор — фейк-мок.
+lsb-0012: after a successful duplicate merge a `reclass` job is enqueued
+(`worker_jobs(slot='nodes')`) and the `nodes` loop is woken by an event —
+the merged note gets its node AGAIN (and is never demoted to `default`); a
+job waiting for a ready summary stays pending and is not counted as a
+progress. The units run on the host: the markup/summary are set by a direct
+SQL, the classifier — a fake mock.
 
-Механика переезда — одна функция `_apply_node_order`: её переиспользует
-существующий путь классификации после суммаризации (регресс — test_worker_classify).
+The move mechanics is one function `_apply_node_order`: the existing
+classification path after summarization reuses it (the regression —
+test_worker_classify).
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ DIM = 8
 
 @pytest.fixture
 def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """Схема в тестовой БД; размерность 8 — модели в обходе не участвуют."""
+    """The schema on a test DB; the dimension 8 — the models do not take part in the sweep."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -60,7 +62,7 @@ def settings(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Setti
 def make_worker(
     settings: Settings, classifier=None, promoter=None
 ) -> BackgroundWorker:
-    """Воркер с суммаризатором: реестр содержит все джобы (включая `nodes`)."""
+    """A worker with a summarizer: the registry holds all the jobs (including `nodes`)."""
     return BackgroundWorker(
         settings,
         HashEmbedder(DIM),
@@ -71,24 +73,24 @@ def make_worker(
 
 
 def nodes_spec(worker: BackgroundWorker, settings: Settings):
-    """Описание джобы `nodes` из реестра каркаса."""
+    """The `nodes` job spec from the framework registry."""
     specs = {spec.name: spec for spec in build_job_specs(worker, settings)}
     return specs[NODES_JOB]
 
 
 def _run(spec) -> int:
-    """Один прогон джобы (её `process` — async: синхронный SQL в потоке)."""
+    """One job run (its `process` is async: a synchronous SQL in a thread)."""
     return asyncio.run(spec.process())
 
 
 def _ts(seconds_ago: int) -> str:
-    """ISO-8601 UTC-метка «N секунд назад» — как пишут её таблицы."""
+    """An ISO-8601 UTC stamp "N seconds ago" — the way the tables write it."""
     moment = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 async def _wait_until(predicate, timeout: float = 1.0) -> None:
-    """Дождаться условия живого цикла (опрос с yield'ами)."""
+    """Wait for the condition of the live loop (polling with yields)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -98,16 +100,17 @@ async def _wait_until(predicate, timeout: float = 1.0) -> None:
 
 
 def patch_wait_event_timeout(monkeypatch: pytest.MonkeyPatch) -> list[float]:
-    """Мгновенный таймаут ожидания события с записью запрошенных пауз.
+    """An instant event wait timeout with a record of the requested pauses.
 
-    Форма «по интервалу + событие» ждёт `wait_for(event.wait(), timeout)`:
-    реальный таймаут (3600 с) тест не переживёт — ожидание подменяется
-    мгновенным `TimeoutError`, пауза записана, петля растит back-off.
+    The "by interval + an event" shape waits `wait_for(event.wait(),
+    timeout)`: a real timeout (3600 s) would outlive the test — the wait is
+    replaced by an instant `TimeoutError`, the pause is recorded, the loop
+    grows the back-off.
     """
     delays: list[float] = []
 
     async def spy(awaitable, timeout=None, *args: object, **kwargs: object):
-        awaitable.close()  # корутину event.wait() не ждём — как при таймауте
+        awaitable.close()  # we do not await the event.wait() coroutine — as at a timeout
         delays.append(float(timeout))
         raise asyncio.TimeoutError
 
@@ -116,7 +119,7 @@ def patch_wait_event_timeout(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 def _seed(settings: Settings, rows: list[tuple]) -> None:
-    """default-заметки прямым SQL: (id, text, hint_path, confidence, updated_at)."""
+    """Default notes by a direct SQL: (id, text, hint_path, confidence, updated_at)."""
     with session(settings) as conn, transaction(conn):
         for note_id, text, hint_path, confidence, updated_at in rows:
             conn.execute(
@@ -127,10 +130,10 @@ def _seed(settings: Settings, rows: list[tuple]) -> None:
 
 
 def _seed_unmarked(settings: Settings, rows: list[tuple]) -> None:
-    """Заметки без разметки прямым SQL: (id, text, namespace, summary_status).
+    """Notes without a markup by a direct SQL: (id, text, namespace, summary_status).
 
-    `title` = «Заметка N»; `summary` = «Сводка N» только у статуса `ok` —
-    у ждущей суммаризации пусто (так их пишет `merge_pair`).
+    `title` = "Note N"; `summary` = "Summary N" only at the `ok` status —
+    empty at the summarization wait (that is how `merge_pair` writes them).
     """
     with session(settings) as conn, transaction(conn):
         for note_id, text, namespace, summary_status in rows:
@@ -150,11 +153,15 @@ def _seed_unmarked(settings: Settings, rows: list[tuple]) -> None:
 
 
 def _jobs(settings: Settings, slot: str = NODES_JOB) -> list:
-    """Строки очереди слота (`worker_jobs`) — порядок по id."""
+    """The queue rows of the slot (`worker_jobs`) — the order by id.
+
+    LSBN-S-21: a job row carries the OPERATION name (`classify` — the
+    reclassification), not the slot group name; we read both values.
+    """
     with session(settings) as conn:
         return conn.execute(
             "SELECT id, kind, note_id, status FROM worker_jobs "
-            "WHERE slot = ? ORDER BY id",
+            "WHERE slot IN (?, 'classify') ORDER BY id",
             (slot,),
         ).fetchall()
 
@@ -169,7 +176,7 @@ def _row(settings: Settings, note_id: int):
 
 
 def _node_order_records(caplog) -> list:
-    """События `node_order` из журнала джоб (FR-4.2)."""
+    """The `node_order` events from the job journal (FR-4.2)."""
     return [
         record
         for record in caplog.records
@@ -177,30 +184,30 @@ def _node_order_records(caplog) -> list:
     ]
 
 
-# --- регистрация и расписание из окружения -----------------------------------
+# --- the registration and the schedule from the environment ---------------------
 
 
 def test_nodes_job_is_registered(settings: Settings) -> None:
-    """Джоба зарегистрирована описанием: очередь, интервал, батч, форма, снимок."""
+    """The job is registered by a spec: the queue, the interval, the batch, the shape, the snapshot."""
     spec = nodes_spec(make_worker(settings), settings)
     assert spec.queue == NODES_JOB
     assert spec.interval_sec == 3600 == settings.job_nodes_interval_sec
     assert spec.batch == 20 == settings.job_nodes_batch
     assert spec.enabled is True
-    # Форма «по интервалу + событие `nodes` + перепроверка очереди» (lsb-0012,
-    # пул 6 с 2026-09-20): сигнал `nodes` будит петлю сразу после сшивания, а
-    # `queue_empty` закрывает окно lost wakeup — берущееся задание не ждёт
-    # интервала.
+    # The shape "by interval + the `nodes` event + a queue recheck"
+    # (lsb-0012, pool 6 since 2026-09-20): the `nodes` signal wakes the loop
+    # right after a merge, and `queue_empty` closes the lost wakeup window —
+    # a takeable job does not wait for the interval.
     assert spec.wait_event is not None
     assert spec.queue_empty is not None
-    assert spec.queue_stat is not None  # снимок очереди для /health
-    assert settings.job_nodes_classifier_budget == 10  # бюджет модели
+    assert spec.queue_stat is not None  # the queue snapshot for /health
+    assert settings.job_nodes_classifier_budget == 10  # the model budget
 
 
 def test_job_env_overrides_schedule(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Четыре env джобы (FR-1.1/FR-1.2): интервал/батч/бюджет/выключение."""
+    """The four job envs (FR-1.1/FR-1.2): the interval/the batch/the budget/the disable."""
     monkeypatch.setenv("JOB_NODES_INTERVAL_SEC", "45")
     monkeypatch.setenv("JOB_NODES_BATCH", "7")
     monkeypatch.setenv("JOB_NODES_CLASSIFIER_BUDGET", "5")
@@ -214,11 +221,11 @@ def test_job_env_overrides_schedule(
     assert spec.enabled is False
 
 
-# --- быстрый пул: переезд без модели -----------------------------------------
+# --- the fast pool: a move without a model --------------------------------------
 
 
 def test_known_hint_moves_without_classifier(settings: Settings) -> None:
-    """hint_path есть, узел зарегистрирован → переезд без единого вызова модели."""
+    """A hint_path exists, the node is registered → a move without a single model call."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed(settings, [(1, "заметка про работу", "work", 0.95, _ts(0))])
     classifier = FixedClassifier(Classification("work", 0.95))
@@ -226,24 +233,24 @@ def test_known_hint_moves_without_classifier(settings: Settings) -> None:
 
     assert _run(spec) == 1
     row = _row(settings, 1)
-    assert row["namespace"] == "work"  # переезд по готовой разметке
-    assert row["vector_status"] == "pending"  # пере-кодировка в новую партицию
-    assert row["classified_at"] is not None  # разметка не менялась по значению
-    assert row["node_order_at"] is not None  # маркер обхода поставлен
-    assert classifier.calls == []  # классификатор не звали ни разу
+    assert row["namespace"] == "work"  # the move by the ready markup
+    assert row["vector_status"] == "pending"  # a re-encoding into the new partition
+    assert row["classified_at"] is not None  # the markup did not change by value
+    assert row["node_order_at"] is not None  # the sweep marker is set
+    assert classifier.calls == []  # the classifier was never called
 
 
 def test_unknown_hint_kept_and_node_not_created(settings: Settings, caplog) -> None:
-    """hint_path на незарегистрированный узел → kept/hint_unknown, узел не создан."""
+    """A hint_path to an unregistered node → kept/hint_unknown, the node is not created."""
     _seed(settings, [(1, "специфичная тема без узла", "work/newleaf", 0.9, _ts(0))])
     spec = nodes_spec(make_worker(settings), settings)
 
     with caplog.at_level(logging.INFO, logger="app"):
         assert _run(spec) == 1
     row = _row(settings, 1)
-    assert row["namespace"] == "default"  # не двигаем
-    assert row["node_order_at"] is not None  # маркер поставлен (анти-зацикливание)
-    assert NamespaceService(settings).exists("work") is False  # узел не создан
+    assert row["namespace"] == "default"  # we do not move it
+    assert row["node_order_at"] is not None  # the marker is set (the anti-loop)
+    assert NamespaceService(settings).exists("work") is False  # the node is not created
     records = _node_order_records(caplog)
     assert len(records) == 1
     assert records[0].job == NODES_JOB
@@ -254,24 +261,24 @@ def test_unknown_hint_kept_and_node_not_created(settings: Settings, caplog) -> N
 
 
 def test_low_confidence_not_in_fast_pool(settings: Settings, caplog) -> None:
-    """confidence ниже порога авто-переезда → заметка в пул обхода не попадает."""
+    """A confidence below the auto-move threshold → the note does not get into the sweep pool."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed(settings, [(1, "неуверенная заметка", "work", 0.5, _ts(0))])
     spec = nodes_spec(make_worker(settings), settings)
 
     assert _run(spec) == 0
     assert _row(settings, 1)["namespace"] == "default"
-    assert _row(settings, 1)["node_order_at"] is None  # не разбирали — маркера нет
+    assert _row(settings, 1)["node_order_at"] is None  # not swept — no marker
     assert _node_order_records(caplog) == []
 
 
-# --- guard: операторский переезд в полёте ------------------------------------
+# --- the guard: an operator move in flight --------------------------------------
 
 
 def test_operator_move_not_overwritten(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    """namespace изменён между решением и UPDATE → rowcount 0 → kept/node_changed."""
+    """The namespace changed between the decision and the UPDATE → rowcount 0 → kept/node_changed."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     NamespaceService(settings).create("other", "Другие заметки.")
     _seed(
@@ -281,10 +288,10 @@ def test_operator_move_not_overwritten(
     worker = make_worker(settings)
     spec = nodes_spec(worker, settings)
 
-    real_target = worker._auto_move_target  # bound-метод до подмены
+    real_target = worker._auto_move_target  # the bound method before the substitution
 
     def mid_move(result):
-        # Оператор перекладывает заметку между решением и UPDATE.
+        # The operator moves the note between the decision and the UPDATE.
         NoteService(settings, FailingEmbedder()).update(1, namespace="other")
         return real_target(result)
 
@@ -292,29 +299,29 @@ def test_operator_move_not_overwritten(
     with caplog.at_level(logging.INFO, logger="app"):
         assert _run(spec) == 1
 
-    assert _row(settings, 1)["namespace"] == "other"  # фон не перебил оператора
+    assert _row(settings, 1)["namespace"] == "other"  # the background did not override the operator
     records = _node_order_records(caplog)
     assert len(records) == 1
     assert records[0].outcome == "kept"
     assert records[0].reason == "node_changed"
 
 
-# --- анти-зацикливание и бюджет ----------------------------------------------
+# --- the anti-loop and the budget ------------------------------------------------
 
 
 def test_swept_note_not_reselected_and_edit_returns_it(settings: Settings) -> None:
-    """Оставленная заметка не выедает бюджет повторно; правка text возвращает."""
+    """A kept note does not eat the budget again; a text edit returns it."""
     _seed(settings, [(1, "заметка с неизвестным hint", "work/newleaf", 0.9, _ts(0))])
     spec = nodes_spec(make_worker(settings), settings)
 
     assert _run(spec) == 1
     assert _row(settings, 1)["node_order_at"] is not None
-    assert _run(spec) == 0  # разобранная (в т.ч. оставленная) не выбирается снова
+    assert _run(spec) == 0  # a swept one (including a kept one) is not selected again
 
-    # Правка текста сбрасывает маркер обхода (вместе с разметкой причёски).
+    # A text edit resets the sweep marker (together with the grooming markup).
     NoteService(settings, FailingEmbedder()).update(1, "обновлённый текст заметки")
     assert _row(settings, 1)["node_order_at"] is None
-    # Повторная разметка (как это сделал бы классификатор) возвращает в выборку.
+    # A re-markup (as the classifier would do) returns it into the selection.
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "UPDATE notes SET hint_path = 'work/newleaf', confidence = 0.9 WHERE id = 1"
@@ -325,7 +332,7 @@ def test_swept_note_not_reselected_and_edit_returns_it(settings: Settings) -> No
 def test_budget_limits_per_run_and_continues_backlog(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Не более JOB_NODES_BATCH обработок за прогон; backlog продолжают."""
+    """At most JOB_NODES_BATCH processed per run; the backlog continues."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     monkeypatch.setenv("JOB_NODES_BATCH", "2")
     monkeypatch.setenv("JOB_NODES_CLASSIFIER_BUDGET", "2")
@@ -342,50 +349,53 @@ def test_budget_limits_per_run_and_continues_backlog(
     spec = nodes_spec(make_worker(overridden), overridden)
     assert spec.batch == 2
 
-    assert _run(spec) == 2  # три заметки в очереди — потолок батча держит
-    assert _row(overridden, 3)["namespace"] == "work"  # свежие первыми
+    assert _run(spec) == 2  # three notes in the queue — the batch cap holds
+    assert _row(overridden, 3)["namespace"] == "work"  # the fresh ones first
     assert _row(overridden, 2)["namespace"] == "work"
     assert _row(overridden, 1)["namespace"] == "default"
-    assert _run(spec) == 1  # остаток разобран следующим прогоном
+    assert _run(spec) == 1  # the rest is swept by the next run
     assert _row(overridden, 1)["namespace"] == "work"
-    assert _run(spec) == 0  # backlog опустел
+    assert _run(spec) == 0  # the backlog is empty
 
 
-# --- порядок прогона: промоция до обхода -------------------------------------
+# --- the run order: the promotion before the sweep -------------------------------
 
 
 class _CreatingPromoter:
-    """Фейк-промоция: во время прогона создаёт узел и отчитывается о нём."""
+    """A fake promotion: during the run it creates a node and reports it."""
 
     def __init__(self, settings: Settings, path: str) -> None:
         self._settings = settings
         self._path = path
         self.calls = 0
 
-    def run(self) -> dict:
+    def run(self, **kwargs) -> dict:
+        # LSBN-S-21: in the single mode the promotion is called with the
+        # operation flags (`judge_enabled`, `describe_enabled`).
         self.calls += 1
         NamespaceService(self._settings).create(self._path, "Рабочие заметки.")
         return {"created": [self._path], "merged": [], "rejected": []}
 
 
 class _FailingPromoter:
-    """Фейк-отказ промоции: run() падает — обход всё равно работает (FR-3.2)."""
+    """A fake promotion failure: run() falls — the sweep still works (FR-3.2)."""
 
     def __init__(self) -> None:
         self.calls = 0
 
-    def run(self) -> dict:
+    def run(self, **kwargs) -> dict:
+        # LSBN-S-21: in the single mode the promotion is called with the operation flags.
         self.calls += 1
         raise RuntimeError("promotion boom")
 
 
 def test_promotion_runs_before_sweep(settings: Settings) -> None:
-    """Узел, созданный промоцией в этом же прогоне, уже виден обходу (FR-3.1)."""
+    """A node created by the promotion in the same run is already visible to the sweep (FR-3.1)."""
     _seed(settings, [(1, "заметка про работу", "work", 0.95, _ts(0))])
     promoter = _CreatingPromoter(settings, "work")
     spec = nodes_spec(make_worker(settings, promoter=promoter), settings)
 
-    # До прогона узла нет — без промоции заметка осталась бы в kept/hint_unknown.
+    # Before the run there is no node — without the promotion the note would stay kept/hint_unknown.
     assert NamespaceService(settings).exists("work") is False
     assert _run(spec) == 1
     assert promoter.calls == 1
@@ -393,13 +403,13 @@ def test_promotion_runs_before_sweep(settings: Settings) -> None:
 
 
 def test_promotion_failure_does_not_kill_sweep(settings: Settings, caplog) -> None:
-    """Отказ промоции не роняет джобу: обход выполняется, warning с job=nodes."""
+    """A promotion failure does not drop the job: the sweep runs, a warning with job=nodes."""
     _seed(settings, [(1, "заметка с неизвестным hint", "work/newleaf", 0.9, _ts(0))])
     promoter = _FailingPromoter()
     spec = nodes_spec(make_worker(settings, promoter=promoter), settings)
 
     with caplog.at_level(logging.WARNING, logger="app"):
-        assert _run(spec) == 1  # обход выполнен
+        assert _run(spec) == 1  # the sweep executed
     assert promoter.calls == 1
     failed = [
         record
@@ -409,11 +419,11 @@ def test_promotion_failure_does_not_kill_sweep(settings: Settings, caplog) -> No
     assert failed and failed[0].job == NODES_JOB
 
 
-# --- снимок очереди (FR-2.2) -------------------------------------------------
+# --- the queue snapshot (FR-2.2) -------------------------------------------------
 
 
 def test_queue_stat_matches_direct_sql(settings: Settings) -> None:
-    """Снимок совпадает с прямым SQL: кандидаты обхода и возраст старейшего."""
+    """The snapshot matches the direct SQL: the sweep candidates and the oldest age."""
     _seed(
         settings,
         [
@@ -430,12 +440,12 @@ def test_queue_stat_matches_direct_sql(settings: Settings) -> None:
     spec = nodes_spec(make_worker(settings), settings)
 
     stat = spec.queue_stat()
-    assert stat["pending"] == 2  # низкая уверенность и разобранная не считаются
+    assert stat["pending"] == 2  # the low confidence and the swept one are not counted
     assert stat["oldest_pending_sec"] == pytest.approx(120, abs=2)
 
 
 def test_queue_stat_empty_is_null(settings: Settings) -> None:
-    """Пустая очередь: pending 0, oldest_pending_sec — null."""
+    """An empty queue: pending 0, oldest_pending_sec — null."""
     spec = nodes_spec(make_worker(settings), settings)
     assert spec.queue_stat() == {
         "pending": 0, "oldest_pending_sec": None, "waiting": 0, "attention": 0
@@ -446,7 +456,7 @@ def test_queue_stat_empty_is_null(settings: Settings) -> None:
 async def test_disabled_job_not_started_but_queue_visible(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """JOB_NODES_ENABLED=false: джоба не запускается, но очередь видна в /health."""
+    """JOB_NODES_ENABLED=false: the job does not start but the queue is visible in /health."""
     monkeypatch.setenv("JOB_NODES_ENABLED", "false")
     get_settings.cache_clear()
     disabled = get_settings()
@@ -459,21 +469,21 @@ async def test_disabled_job_not_started_but_queue_visible(
     spec = nodes_spec(worker, disabled)
 
     assert spec.enabled is False
-    queues = worker.queues_health()  # реестр джобу сохраняет
+    queues = worker.queues_health()  # the registry keeps the job
     assert "nodes" in queues
-    assert queues["nodes"]["pending"] == 1  # накопление видно даже выключенной
+    assert queues["nodes"]["pending"] == 1  # the accumulation is visible even disabled
 
     await asyncio.wait_for(
         run_loop(spec, lambda: False, BackoffState(3600)), timeout=0.5
     )
-    assert called == []  # выключенная джоба не запускается
+    assert called == []  # a disabled job does not start
 
 
-# --- классификаторный пул обхода (lsb-0011-02, FR-2.3/FR-2.4) ----------------
+# --- the classifier pool of the sweep (lsb-0011-02, FR-2.3/FR-2.4) ---------------
 
 def test_classifier_pool_moves_with_ready_summary(settings: Settings, caplog) -> None:
-    """Нет разметки + готовая суммари → классификатор получает title+summary;
-    уверенный выбор существующего узла → переезд одним UPDATE."""
+    """No markup + a ready summary → the classifier gets title+summary;
+    a confident choice of an existing node → a move by one UPDATE."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "заметка про встречи", "default", "ok")])
     classifier = FixedClassifier(Classification("work", 0.95))
@@ -483,13 +493,13 @@ def test_classifier_pool_moves_with_ready_summary(settings: Settings, caplog) ->
         assert _run(spec) == 1
 
     assert classifier.calls[0][0] == "Заметка 1\nСводка 1"  # title + "\n" + summary
-    assert classifier.calls[0][1]  # известные узлы реестра переданы
+    assert classifier.calls[0][1]  # the known registry nodes are passed
     row = _row(settings, 1)
-    assert row["namespace"] == "work"  # переезд
-    assert row["vector_status"] == "pending"  # пере-кодировка в новую партицию
+    assert row["namespace"] == "work"  # the move
+    assert row["vector_status"] == "pending"  # a re-encoding into the new partition
     assert row["hint_path"] == "work" and row["confidence"] == 0.95
-    assert row["classified_at"] is not None  # разметка записана тем же UPDATE
-    assert row["node_order_at"] is not None  # маркер разбора
+    assert row["classified_at"] is not None  # the markup is written by the same UPDATE
+    assert row["node_order_at"] is not None  # the sweep marker
     records = _node_order_records(caplog)
     assert len(records) == 1
     assert records[0].source == "sweep"
@@ -498,7 +508,7 @@ def test_classifier_pool_moves_with_ready_summary(settings: Settings, caplog) ->
 
 
 def test_classifier_pool_low_confidence_keeps_default(settings: Settings, caplog) -> None:
-    """Неуверенный выбор → kept/low_confidence, заметка остаётся в default."""
+    """An unsure choice → kept/low_confidence, the note stays in default."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "неуверенная заметка", "default", "ok")])
     classifier = FixedClassifier(Classification("work", 0.5))
@@ -508,13 +518,13 @@ def test_classifier_pool_low_confidence_keeps_default(settings: Settings, caplog
         assert _run(spec) == 1
 
     row = _row(settings, 1)
-    assert row["namespace"] == "default"  # не двигаем
-    assert row["node_order_at"] is not None  # разбор состоялся (анти-зацикливание)
+    assert row["namespace"] == "default"  # we do not move it
+    assert row["node_order_at"] is not None  # the sweep happened (the anti-loop)
     assert _node_order_records(caplog)[0].reason == "low_confidence"
 
 
 def test_classifier_pool_skips_unready_summary(settings: Settings, caplog) -> None:
-    """Суммари не готова (статус/пустая) → в пул не попадает, маркер не ставится."""
+    """The summary is not ready (the status/an empty one) → not into the pool, no marker."""
     _seed_unmarked(
         settings,
         [
@@ -530,7 +540,7 @@ def test_classifier_pool_skips_unready_summary(settings: Settings, caplog) -> No
     with caplog.at_level(logging.INFO, logger="app"):
         assert _run(spec) == 0
 
-    assert classifier.calls == []  # ни одного вызова модели
+    assert classifier.calls == []  # not a single model call
     for note_id in (1, 2):
         assert _row(settings, note_id)["node_order_at"] is None
     assert _node_order_records(caplog) == []
@@ -539,7 +549,7 @@ def test_classifier_pool_skips_unready_summary(settings: Settings, caplog) -> No
 def test_classifier_budget_limits_calls_per_run(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Вызовов классификатора за прогон — не больше бюджета; backlog продолжают."""
+    """The classifier calls per run — no more than the budget; the backlog continues."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     monkeypatch.setenv("JOB_NODES_CLASSIFIER_BUDGET", "3")
     get_settings.cache_clear()
@@ -552,20 +562,20 @@ def test_classifier_budget_limits_calls_per_run(
     spec = nodes_spec(make_worker(overridden, classifier=classifier), overridden)
 
     assert overridden.job_nodes_classifier_budget == 3
-    assert _run(spec) == 3  # бюджет модели держит прогон
+    assert _run(spec) == 3  # the model budget holds the run
     assert len(classifier.calls) == 3
-    assert _run(spec) == 2  # остаток разобран следующим прогоном
+    assert _run(spec) == 2  # the rest is swept by the next run
     assert _run(spec) == 0
 
 
 def test_classifier_failure_leaves_note_as_candidate(settings: Settings, caplog) -> None:
-    """Отказ классификатора: маркер не ставится, заметка снова кандидат обхода."""
+    """A classifier failure: no marker, the note is a sweep candidate again."""
     _seed_unmarked(settings, [(1, "заметка без узла", "default", "ok")])
     classifier = FixedClassifier(Classification("work", 0.95), fail=True)
     spec = nodes_spec(make_worker(settings, classifier=classifier), settings)
 
     with caplog.at_level(logging.WARNING, logger="app"):
-        assert _run(spec) == 0  # отказ — не прогресс
+        assert _run(spec) == 0  # a refusal is not a progress
 
     row = _row(settings, 1)
     assert row["namespace"] == "default" and row["node_order_at"] is None
@@ -575,18 +585,18 @@ def test_classifier_failure_leaves_note_as_candidate(settings: Settings, caplog)
         if getattr(record, "event", None) == "classify_failed"
     ]
     assert failed and failed[0].job == NODES_JOB
-    assert spec.queue_stat()["pending"] == 1  # кандидат остался в очереди
+    assert spec.queue_stat()["pending"] == 1  # the candidate stayed in the queue
 
 
-# --- задания после сшивания (lsb-0012, FR-1…FR-3) ---------------------------
+# --- the after-merge jobs (lsb-0012, FR-1..FR-3) --------------------------------
 
 def _enqueue_reclass(worker: BackgroundWorker, note_id: int) -> None:
-    """Поставить задание `reclass` так, как это делает сшивание (FR-1.1)."""
+    """Enqueue a `reclass` job the way the merge does it (FR-1.1)."""
     worker._ensure_job(NODES_JOB, "reclass", note_id)
 
 
 def test_reclass_job_moves_merged_note(settings: Settings, caplog) -> None:
-    """Готовая суммари + уверенный выбор другого узла → переезд (source=after_merge)."""
+    """A ready summary + a confident choice of another node → a move (source=after_merge)."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     namespaces.create("other", "Другие заметки.")
@@ -600,7 +610,7 @@ def test_reclass_job_moves_merged_note(settings: Settings, caplog) -> None:
         assert _run(spec) == 1
 
     row = _row(settings, 1)
-    assert row["namespace"] == "work"  # узел ранней пересмотрен
+    assert row["namespace"] == "work"  # the early node is re-decided
     assert row["vector_status"] == "pending"
     assert row["node_order_at"] is not None
     records = _node_order_records(caplog)
@@ -608,11 +618,11 @@ def test_reclass_job_moves_merged_note(settings: Settings, caplog) -> None:
     assert records[0].source == "after_merge"
     assert records[0].outcome == "moved"
     assert records[0].reason == "hint_exists"
-    assert [job["status"] for job in _jobs(settings)] == ["done"]  # задание снято
+    assert [job["status"] for job in _jobs(settings)] == ["done"]  # the job is taken
 
 
 def test_reclass_job_waits_for_ready_summary(settings: Settings, caplog) -> None:
-    """Суммари не готова: задание остаётся pending, счётчик его не учитывает."""
+    """The summary is not ready: the job stays pending, the counter does not count it."""
     namespaces = NamespaceService(settings)
     namespaces.create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "pending")])
@@ -622,13 +632,13 @@ def test_reclass_job_waits_for_ready_summary(settings: Settings, caplog) -> None
     spec = nodes_spec(worker, settings)
 
     with caplog.at_level(logging.INFO, logger="app"):
-        assert _run(spec) == 0  # отложенное задание — не прогресс
+        assert _run(spec) == 0  # a deferred job is not a progress
 
-    assert classifier.calls == []  # решение по усечению не принимается
+    assert classifier.calls == []  # no decision over the truncation is made
     row = _row(settings, 1)
-    assert row["namespace"] == "work"  # узел ранней сохранён
+    assert row["namespace"] == "work"  # the early node is kept
     assert row["node_order_at"] is None and row["classified_at"] is None
-    assert [job["status"] for job in _jobs(settings)] == ["pending"]  # ждёт back-off
+    assert [job["status"] for job in _jobs(settings)] == ["pending"]  # it waits by the back-off
     records = _node_order_records(caplog)
     assert len(records) == 1
     assert records[0].reason == "summary_pending"
@@ -636,7 +646,7 @@ def test_reclass_job_waits_for_ready_summary(settings: Settings, caplog) -> None
 
 
 def test_reclass_result_default_does_not_demote(settings: Settings, caplog) -> None:
-    """Результат `default` → kept/result_default: заметка НЕ понижается (FR-2.4)."""
+    """A `default` result → kept/result_default: the note is NOT demoted (FR-2.4)."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "ok")])
     classifier = FixedClassifier(Classification(None, 0.95))
@@ -648,8 +658,8 @@ def test_reclass_result_default_does_not_demote(settings: Settings, caplog) -> N
         assert _run(spec) == 1
 
     row = _row(settings, 1)
-    assert row["namespace"] == "work"  # узел ранней сохранён
-    assert row["node_order_at"] is not None  # разбор состоялся
+    assert row["namespace"] == "work"  # the early node is kept
+    assert row["node_order_at"] is not None  # the sweep happened
     assert _node_order_records(caplog)[0].reason == "result_default"
     assert [job["status"] for job in _jobs(settings)] == ["done"]
 
@@ -657,7 +667,7 @@ def test_reclass_result_default_does_not_demote(settings: Settings, caplog) -> N
 def test_reclass_same_node_kept_without_revectorization(
     settings: Settings, caplog
 ) -> None:
-    """Тот же узел → kept/same_node, лишней пере-векторизации нет."""
+    """The same node → kept/same_node, no extra re-vectorization."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "ok")])
     with session(settings) as conn, transaction(conn):
@@ -672,14 +682,14 @@ def test_reclass_same_node_kept_without_revectorization(
 
     row = _row(settings, 1)
     assert row["namespace"] == "work"
-    assert row["vector_status"] == "ok"  # переезда не было — вектор не сброшен
+    assert row["vector_status"] == "ok"  # no move happened — the vector is not reset
     assert _node_order_records(caplog)[0].reason == "same_node"
 
 
 def test_reclass_guard_keeps_operator_move(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    """Узел изменён в полёте → kept/node_changed, оператор не перебит (FR-2.5)."""
+    """The node changed in flight → kept/node_changed, the operator is not overridden (FR-2.5)."""
     namespaces = NamespaceService(settings)
     for path in ("work", "other", "third"):
         namespaces.create(path, "Заметки узла.")
@@ -689,10 +699,10 @@ def test_reclass_guard_keeps_operator_move(
     _enqueue_reclass(worker, 1)
     spec = nodes_spec(worker, settings)
 
-    real_target = worker._auto_move_target  # bound-метод до подмены
+    real_target = worker._auto_move_target  # the bound method before the substitution
 
     def mid_move(result):
-        # Оператор перекладывает заметку между решением и UPDATE.
+        # The operator moves the note between the decision and the UPDATE.
         NoteService(settings, FailingEmbedder()).update(1, namespace="third")
         return real_target(result)
 
@@ -700,7 +710,7 @@ def test_reclass_guard_keeps_operator_move(
     with caplog.at_level(logging.INFO, logger="app"):
         assert _run(spec) == 1
 
-    assert _row(settings, 1)["namespace"] == "third"  # фон не перебил оператора
+    assert _row(settings, 1)["namespace"] == "third"  # the background did not override the operator
     records = _node_order_records(caplog)
     assert records[0].outcome == "kept"
     assert records[0].reason == "node_changed"
@@ -710,13 +720,13 @@ def test_reclass_guard_keeps_operator_move(
 def test_merge_jobs_first_and_shared_batch_budget(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Задания после сшивания идут первыми; обход получает остаток общего бюджета."""
+    """The after-merge jobs go first; the sweep gets the rest of the common budget."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     monkeypatch.setenv("JOB_NODES_BATCH", "3")
     monkeypatch.setenv("JOB_NODES_CLASSIFIER_BUDGET", "1")
     get_settings.cache_clear()
     overridden = get_settings()
-    # Два задания после сшивания (узел тот же → same_node) и три кандидата обхода.
+    # Two after-merge jobs (the same node → same_node) and three sweep candidates.
     _seed_unmarked(
         overridden,
         [(1, "объединённая", "work", "ok"), (2, "объединённая", "work", "ok")],
@@ -735,40 +745,41 @@ def test_merge_jobs_first_and_shared_batch_budget(
     _enqueue_reclass(worker, 2)
     spec = nodes_spec(worker, overridden)
 
-    assert _run(spec) == 3  # общий бюджет исчерпан заданиями и остатком обхода
+    assert _run(spec) == 3  # the common budget is spent by the jobs and the rest of the sweep
     assert [job["status"] for job in _jobs(overridden)] == ["done", "done"]
-    assert _row(overridden, 3)["namespace"] == "work"  # обход: свежий первым
+    assert _row(overridden, 3)["namespace"] == "work"  # the sweep: the fresh one first
     assert _row(overridden, 4)["namespace"] == "default"
     assert _row(overridden, 5)["namespace"] == "default"
 
 
 def test_merge_then_reclass_moves_merged_note(settings: Settings) -> None:
-    """Сценарий «merge → реклассификация»: объединённая заметка получает узел заново."""
+    """The "merge → reclassification" scenario: the merged note gets its node again."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая отложенная заметка")
     notes.save("вторая отложенная заметка")
     summarizer = FixedSummarizer("Фикс.", merged="Объединённая заметка про встречу.")
-    worker = BackgroundWorker(settings, HashEmbedder(DIM), summarizer)  # без классификатора
+    worker = BackgroundWorker(settings, HashEmbedder(DIM), summarizer)  # without a classifier
     assert worker.process_pending() == 2
     assert worker.process_judge_pending() == 2
-    assert worker.process_merge_pending() == 1  # сшивание состоялось
+    assert worker.process_merge_pending() == 1  # the merge happened
     assert [(job["kind"], job["status"]) for job in _jobs(settings)] == [
         ("reclass", "pending")
     ]
-    assert worker.process_summary_pending() == 1  # суммари части пересчитана
+    assert worker.process_summary_pending() == 1  # the part summary is recomputed
 
-    # Задание после сшивания разбирается ДО обхода default (приоритет, FR-3.3):
-    # та же заметка — кандидат классификаторного пула, но задание идёт первым.
+    # The after-merge job is served BEFORE the default sweep (the priority,
+    # FR-3.3): the same note is a classifier pool candidate, but the job goes
+    # first.
     worker._classifier = FixedClassifier(Classification("work", 0.9))
     assert worker.process_nodes() == 1
-    row = _row(settings, 3)  # F-23: слияние создаёт ЧАСТЬ (id=3) — рекласс её
-    assert row["namespace"] == "work"  # узел получен заново
+    row = _row(settings, 3)  # F-23: the merge creates a PART (id=3) — reclass it
+    assert row["namespace"] == "work"  # the node is received again
     assert [job["status"] for job in _jobs(settings)] == ["done"]
 
 
 def test_merge_enqueues_reclass_job_and_wakes_nodes(settings: Settings) -> None:
-    """Успешное сшивание ставит задание `reclass` и будит петлю `nodes` (FR-1.1)."""
+    """A successful merge enqueues a `reclass` job and wakes the `nodes` loop (FR-1.1)."""
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая отложенная заметка")
     notes.save("вторая отложенная заметка")
@@ -780,16 +791,16 @@ def test_merge_enqueues_reclass_job_and_wakes_nodes(settings: Settings) -> None:
     assert worker.process_merge_pending() == 1
     jobs = _jobs(settings)
     assert [(job["note_id"], job["kind"], job["status"]) for job in jobs] == [
-        (3, "reclass", "pending")  # F-23: задание на созданную часть, не на раннюю
+        (3, "reclass", "pending")  # F-23: the job on the created part, not on the early one
     ]
-    assert worker._nodes_event.is_set()  # событие `nodes` — петля проснётся сразу
+    assert worker._nodes_event.is_set()  # the `nodes` event — the loop will wake at once
 
 
 @pytest.mark.asyncio
 async def test_nodes_event_wakes_loop_immediately(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Сигнал `nodes` будит петлю немедленно, не дожидаясь часового интервала."""
+    """The `nodes` signal wakes the loop immediately, without waiting the hourly interval."""
     worker = make_worker(settings)
     spec = nodes_spec(worker, settings)
     calls: list[int] = []
@@ -805,8 +816,8 @@ async def test_nodes_event_wakes_loop_immediately(
     try:
         await _wait_until(lambda: len(calls) >= 1)
         await asyncio.sleep(0.05)
-        assert calls == [1]  # интервал 3600 с: сама петля не проснётся
-        worker.notify_nodes_pending()  # сшивание поставило задание
+        assert calls == [1]  # the interval is 3600 s: the loop itself will not wake
+        worker.notify_nodes_pending()  # the merge enqueued the job
         await _wait_until(lambda: len(calls) >= 2, timeout=0.5)
     finally:
         task.cancel()
@@ -814,17 +825,18 @@ async def test_nodes_event_wakes_loop_immediately(
             await task
 
 
-# --- событие `nodes`: готовая суммари будит петлю (gate 2026-09-20) ----------
+# --- the `nodes` event: a ready summary wakes the loop (gate 2026-09-20) ---------
 
 
 def test_summary_ready_wakes_nodes_event(settings: Settings) -> None:
-    """Готовая суммари поднимает ждущее задание `reclass` — и будит петлю.
+    """A ready summary lifts the waiting `reclass` job — and wakes the loop.
 
-    Сценарий приёмки 3.1.0 (сценарий 5): задание поставлено сшиванием, когда
-    выжимка объединённой заметки ещё не готова, — оно законно ждёт и работой не
-    считается. Доведённая до `ok` суммари (`process_summary_pending`) делает
-    задание берущимся И сразу даёт сигнал `notify_nodes_pending` — без него
-    петля ждала бы конца паузы back-off.
+    The 3.1.0 acceptance scenario (scenario 5): the job was enqueued by the
+    merge while the merged note summary was not ready yet — it legitimately
+    waits and is not counted as work. The summary brought to `ok`
+    (`process_summary_pending`) makes the job takeable AND gives the
+    `notify_nodes_pending` signal at once — without it the loop would wait
+    for the end of the back-off pause.
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "pending")])
@@ -832,48 +844,49 @@ def test_summary_ready_wakes_nodes_event(settings: Settings) -> None:
     worker = make_worker(settings, classifier=classifier)
     _enqueue_reclass(worker, 1)
     spec = nodes_spec(worker, settings)
-    assert spec.queue_empty() is True  # ждущее суммари задание — не работа
+    assert spec.queue_empty() is True  # a summary-waiting job is not work
 
-    assert worker.process_summary_pending() == 1  # заметка доведена до 'ok'
-    assert worker._nodes_event.is_set()  # сигнал готовности суммари
-    assert spec.queue_empty() is False  # задание стало берущимся
+    assert worker.process_summary_pending() == 1  # the note is brought to 'ok'
+    assert worker._nodes_event.is_set()  # the summary readiness signal
+    assert spec.queue_empty() is False  # the job became takeable
     assert _run(spec) == 1
-    assert classifier.calls != []  # решение принято по готовой выжимке
+    assert classifier.calls != []  # the decision is made over the ready summary
     assert [job["status"] for job in _jobs(settings)] == ["done"]
 
 
 def test_summary_failure_does_not_wake_nodes(settings: Settings) -> None:
-    """Отказ суммаризации: сигнала нет, задание `reclass` ждёт по back-off (NFR-3)."""
+    """A summarization failure: no signal, the `reclass` job waits by the back-off (NFR-3)."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
-    # LSBN-T-37: текст длиннее порога короткой выжимки — заметка идёт в модель.
+    # LSBN-T-37: the text is longer than the short summary threshold — the note goes to the model.
     long_text = "объединённая заметка: " + "детали слияния и решения по встрече. " * 12
     _seed_unmarked(settings, [(1, long_text, "work", "pending")])
     worker = BackgroundWorker(settings, HashEmbedder(DIM), FailingSummarizer())
     _enqueue_reclass(worker, 1)
     spec = nodes_spec(worker, settings)
 
-    assert worker.process_summary_pending() == 0  # модели недоступны, статус pending
-    assert worker._nodes_event.is_set() is False  # петлю `nodes` не будили
-    assert spec.queue_empty() is True  # задание по-прежнему ждёт выжимку
-    assert spec.queue_stat()["pending"] == 0  # и работой не считается
+    assert worker.process_summary_pending() == 0  # the models are unavailable, the status pending
+    assert worker._nodes_event.is_set() is False  # the `nodes` loop was not woken
+    assert spec.queue_empty() is True  # the job still waits for the summary
+    assert spec.queue_stat()["pending"] == 0  # and is not counted as work
     assert [job["status"] for job in _jobs(settings)] == ["pending"]
 
 
 def test_summary_run_without_work_does_not_wake_nodes(settings: Settings) -> None:
-    """Пустой прогон summary-джобы петлю `nodes` не будит (не на каждый прогон)."""
+    """An empty summary job run does not wake the `nodes` loop (not on every run)."""
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "ok")])
     worker = make_worker(settings)
     _enqueue_reclass(worker, 1)
 
-    assert worker.process_summary_pending() == 0  # очередь суммари пуста
-    assert worker._nodes_event.is_set() is False  # сигнала нет
+    assert worker.process_summary_pending() == 0  # the summary queue is empty
+    assert worker._nodes_event.is_set() is False  # no signal
 
 
 def test_merge_summary_ready_wakes_nodes_event(settings: Settings) -> None:
-    """Полный путь: сшивание ставит `reclass`, готовая выжимка будит петлю.
+    """The full path: the merge enqueues a `reclass`, the ready summary wakes the loop.
 
-    События второго воркера чисты — проверить можно именно сигнал готовности
-    суммари (в первом воркере событие выставлено ещe сшиванием).
+    The second worker events are clean — exactly the summary readiness signal
+    can be checked (in the first worker the event was set already by the
+    merge).
     """
     notes = NoteService(settings, FailingEmbedder())
     notes.save("первая отложенная заметка")
@@ -882,26 +895,27 @@ def test_merge_summary_ready_wakes_nodes_event(settings: Settings) -> None:
     merger = BackgroundWorker(settings, HashEmbedder(DIM), summarizer)
     assert merger.process_pending() == 2
     assert merger.process_judge_pending() == 2
-    assert merger.process_merge_pending() == 1  # сшивание состоялось
-    assert [job["status"] for job in _jobs(settings)] == ["pending"]  # ждёт выжимки
+    assert merger.process_merge_pending() == 1  # the merge happened
+    assert [job["status"] for job in _jobs(settings)] == ["pending"]  # it waits for the summary
 
     worker = BackgroundWorker(settings, HashEmbedder(DIM), summarizer)
     assert worker._nodes_event.is_set() is False
-    assert worker.process_summary_pending() == 1  # выжимка объединённой -> 'ok'
-    assert worker._nodes_event.is_set()  # петля `nodes` разбудена
+    assert worker.process_summary_pending() == 1  # the merged summary -> 'ok'
+    assert worker._nodes_event.is_set()  # the `nodes` loop is woken
 
 
 @pytest.mark.asyncio
 async def test_summary_ready_wakes_nodes_loop_immediately(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Готовая суммари будит петлю `nodes` немедленно — задание не ждёт интервала.
+    """A ready summary wakes the `nodes` loop immediately — the job does not wait the interval.
 
-    Петля уже ушла в сон по back-off с ждущим заданием `reclass` (интервал суток:
-    сама она не проснётся). Фоновая джоба `summary` доводит выжимку до 'ok' — и
-    тем же действием будит `nodes`, поэтому задание разбирается сразу, а не в
-    конце паузы (в приёмочном контуре база 60 с, рост до 15 мин — то самое
-    залипание из сценария 5).
+    The loop has already gone to sleep by the back-off with a waiting
+    `reclass` job (the interval is a day: it will not wake by itself). The
+    background `summary` job brings the summary to 'ok' — and by the same
+    action wakes `nodes`, so the job is served at once, not at the end of
+    the pause (in the acceptance contour the base is 60 s, the growth to
+    15 min — that very sticking of scenario 5).
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "pending")])
@@ -909,7 +923,7 @@ async def test_summary_ready_wakes_nodes_loop_immediately(
     worker = make_worker(settings, classifier=classifier)
     _enqueue_reclass(worker, 1)
     spec = nodes_spec(worker, settings)
-    real_process = worker.process_nodes  # bound-метод до подмены
+    real_process = worker.process_nodes  # the bound method before the substitution
     calls: list[int] = []
 
     def counting(budget: int | None = None) -> int:
@@ -923,10 +937,10 @@ async def test_summary_ready_wakes_nodes_loop_immediately(
     try:
         await _wait_until(lambda: len(calls) >= 1)
         await asyncio.sleep(0.05)
-        assert calls == [1]  # интервал 3600 с: петля спит, задание ждёт суммари
+        assert calls == [1]  # the interval is 3600 s: the loop sleeps, the job waits for the summary
         assert [job["status"] for job in _jobs(settings)] == ["pending"]
 
-        assert worker.process_summary_pending() == 1  # выжимка готова — сигнал
+        assert worker.process_summary_pending() == 1  # the summary is ready — the signal
         await _wait_until(
             lambda: [job["status"] for job in _jobs(settings)] == ["done"],
             timeout=0.5,
@@ -935,42 +949,44 @@ async def test_summary_ready_wakes_nodes_loop_immediately(
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-    assert classifier.calls != []  # задание разобрано: классификатор спрошен
-    assert _row(settings, 1)["node_order_at"] is not None  # разбор состоялся
+    assert classifier.calls != []  # the job is served: the classifier is asked
+    assert _row(settings, 1)["node_order_at"] is not None  # the sweep happened
 
 
-# --- снимок очереди (FR-2.2) -------------------------------------------------
+# --- the queue snapshot (FR-2.2) -------------------------------------------------
 
 def test_queue_stat_sums_jobs_and_sweep_pools(settings: Settings) -> None:
-    """Снимок: берущиеся задания + кандидаты обоих пулов; возраст — старейший.
+    """The snapshot: the takeable jobs + the candidates of both pools; the age — the oldest.
 
-    Задание, ждущее суммари, в счётчик не входит (решение гейта 2026-09-19):
-    джоба его не берёт, заметка видна в очереди `summary` — см.
+    A job waiting for a summary is not in the counter (the gate decision of
+    2026-09-19): the job does not take it, the note is visible in the
+    `summary` queue — see
     `test_queue_stat_skips_reclass_job_waiting_for_summary`.
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
-    _seed(settings, [(1, "готовая разметка", "work", 0.95, _ts(300))])  # быстрый пул
-    _seed_unmarked(settings, [(2, "без разметки", "default", "ok")])  # классификаторный
-    _seed_unmarked(settings, [(3, "ждёт суммари", "default", "pending")])  # не кандидат
-    _seed_unmarked(settings, [(4, "объединена", "work", "ok")])  # готова к решению
+    _seed(settings, [(1, "готовая разметка", "work", 0.95, _ts(300))])  # the fast pool
+    _seed_unmarked(settings, [(2, "без разметки", "default", "ok")])  # the classifier one
+    _seed_unmarked(settings, [(3, "ждёт суммари", "default", "pending")])  # not a candidate
+    _seed_unmarked(settings, [(4, "объединена", "work", "ok")])  # ready for the decision
     worker = make_worker(settings)
-    _enqueue_reclass(worker, 3)  # задание ждёт суммари — не работа прогона
-    _enqueue_reclass(worker, 4)  # задание с готовой суммари — работа прогона
+    _enqueue_reclass(worker, 3)  # the job waits for a summary — not the run work
+    _enqueue_reclass(worker, 4)  # the job with a ready summary — the run work
     spec = nodes_spec(worker, settings)
 
     stat = spec.queue_stat()
-    assert stat["pending"] == 3  # 1 берущееся задание + 2 кандидата обхода
+    assert stat["pending"] == 3  # 1 takeable job + 2 sweep candidates
     assert stat["oldest_pending_sec"] == pytest.approx(300, abs=5)
 
 
 def test_queue_stat_ignores_classified_note_without_hint(settings: Settings) -> None:
-    """Заметка с `classified_at`, но без `hint_path` — не работа обхода (ноль).
+    """A note with `classified_at` but without `hint_path` is not the sweep work (zero).
 
-    Живая база после апгрейда на 3.1.0: заметки размечены причёской ДО
-    появления маркера `node_order_at` (у них он пуст), `hint_path` пуст,
-    `classified_at` проставлен. Обход такую заметку не берёт: быстрый пул
-    требует `hint_path IS NOT NULL`, классификаторный — `classified_at IS NULL`.
-    Очередь обязана возвращаться в ноль (FAIL приёмки 3.1.0, гейт 2026-09-19).
+    A live base after the 3.1.0 upgrade: the notes were marked by the
+    grooming BEFORE the `node_order_at` marker appeared (it is empty for
+    them), `hint_path` is empty, `classified_at` is set. The sweep does not
+    take such a note: the fast pool requires `hint_path IS NOT NULL`, the
+    classifier one — `classified_at IS NULL`. The queue must return to zero
+    (the 3.1.0 acceptance FAIL, the gate of 2026-09-19).
     """
     _seed_unmarked(settings, [(1, "размечена причёской", "default", "ok")])
     with session(settings) as conn, transaction(conn):
@@ -989,10 +1005,10 @@ def test_queue_stat_ignores_classified_note_without_hint(settings: Settings) -> 
 def test_queue_stat_counts_both_pools_and_drains_after_run(
     settings: Settings,
 ) -> None:
-    """Оба пула в счётчике — и после прогона очередь снова пуста.
+    """Both pools are in the counter — and after a run the queue is empty again.
 
-    Быстрый пул: `hint_path` + `confidence` не ниже порога авто-переезда;
-    классификаторный: разметки нет, но есть готовая непустая суммари.
+    The fast pool: `hint_path` + `confidence` not below the auto-move
+    threshold; the classifier one: no markup but a ready non-empty summary.
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed(settings, [(1, "готовая разметка", "work", 0.95, _ts(10))])
@@ -1003,30 +1019,31 @@ def test_queue_stat_counts_both_pools_and_drains_after_run(
     assert spec.queue_stat()["pending"] == 2
     assert spec.queue_stat()["oldest_pending_sec"] is not None
 
-    assert _run(spec) == 2  # оба кандидата взяты одним прогоном
+    assert _run(spec) == 2  # both candidates are taken by one run
     assert spec.queue_stat() == {
         "pending": 0, "oldest_pending_sec": None, "waiting": 0, "attention": 0
     }
 
 
 def _age_jobs(settings: Settings, seconds_ago: int) -> None:
-    """Удревнить задания слота `nodes`: возраст снимка берётся по `created_at`."""
+    """Age the `nodes` slot jobs: the snapshot age is taken over `created_at`."""
     with session(settings) as conn, transaction(conn):
+        # LSBN-S-21: a job row carries the operation name (`classify`).
         conn.execute(
             "UPDATE worker_jobs SET created_at = ?, updated_at = ? "
-            "WHERE slot = ? AND status = 'pending'",
+            "WHERE slot IN (?, 'classify') AND status = 'pending'",
             (_ts(seconds_ago), _ts(seconds_ago), NODES_JOB),
         )
 
 
 def test_queue_stat_oldest_is_earliest_source(settings: Settings) -> None:
-    """Возраст старейшего — минимальный timestamp по источникам снимка."""
+    """The oldest age — the minimal timestamp over the snapshot sources."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
-    _seed(settings, [(1, "готовая разметка", "work", 0.95, _ts(20))])  # свежий кандидат
+    _seed(settings, [(1, "готовая разметка", "work", 0.95, _ts(20))])  # a fresh candidate
     _seed_unmarked(settings, [(2, "объединена", "work", "ok")])
     worker = make_worker(settings)
     _enqueue_reclass(worker, 2)
-    _age_jobs(settings, 400)  # задание ждёт дольше кандидата
+    _age_jobs(settings, 400)  # the job waits longer than the candidate
     spec = nodes_spec(worker, settings)
 
     assert spec.queue_stat()["pending"] == 2
@@ -1036,13 +1053,14 @@ def test_queue_stat_oldest_is_earliest_source(settings: Settings) -> None:
 def test_queue_stat_skips_reclass_job_waiting_for_summary(
     settings: Settings,
 ) -> None:
-    """Задание `reclass`, ждущее суммари, — НЕ работа прогона (arch §3.5).
+    """A `reclass` job waiting for a summary is NOT the run work (arch §3.5).
 
-    Джоба `nodes` узел решить не может: задание остаётся pending и прогрессом
-    не считается — значит, и очередь его не считает: иначе счётчик показывает
-    работу, которой у джобы нет (FAIL приёмки 3.1.0: `pending=1` держался 7
-    минут, пока объединённая заметка ждала суммари). Сама заметка видна в
-    очереди `summary`; как только суммари готова — задание входит в счётчик.
+    The `nodes` job cannot decide the node: the job stays pending and is not
+    counted as a progress — so the queue does not count it either: otherwise
+    the counter shows work the job does not have (the 3.1.0 acceptance FAIL:
+    `pending=1` held for 7 minutes while the merged note waited for its
+    summary). The note itself is visible in the `summary` queue; as soon as
+    the summary is ready the job enters the counter.
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "ждёт суммари", "work", "pending")])
@@ -1065,30 +1083,30 @@ def test_queue_stat_skips_reclass_job_waiting_for_summary(
 def test_queue_stat_counts_reclass_job_without_live_note(
     settings: Settings,
 ) -> None:
-    """Задание `reclass` без живой заметки берётся и снимается сразу — в счётчике."""
+    """A `reclass` job without a live note is taken and served at once — in the counter."""
     worker = make_worker(settings)
-    _enqueue_reclass(worker, 999)  # заметки нет — решать нечего
+    _enqueue_reclass(worker, 999)  # no note — nothing to decide
     spec = nodes_spec(worker, settings)
 
     assert spec.queue_stat()["pending"] == 1
 
 
-# --- пул 6: потерянный будильник (lost wakeup) -------------------------------
+# --- pool 6: the lost wakeup ------------------------------------------------------
 
 
 def test_queue_empty_false_for_fast_pool_candidate(settings: Settings) -> None:
-    """Кандидат быстрого пула — работа: перепроверка очереди не даёт уснуть."""
+    """A fast pool candidate is work: the queue recheck does not let the loop sleep."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed(settings, [(1, "готовая разметка", "work", 0.95, _ts(0))])
     spec = nodes_spec(make_worker(settings), settings)
 
-    assert spec.queue_empty() is False  # переезд без модели — джоба берёт сейчас
+    assert spec.queue_empty() is False  # a move without a model — the job takes it now
     assert _run(spec) == 1
-    assert spec.queue_empty() is True  # очередь опустела вместе с выборкой
+    assert spec.queue_empty() is True  # the queue drained together with the selection
 
 
 def test_queue_empty_false_for_classifier_pool_candidate(settings: Settings) -> None:
-    """Кандидат классификаторного пула — работа при готовой непустой суммари."""
+    """A classifier pool candidate is work at a ready non-empty summary."""
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "без разметки", "default", "ok")])
     classifier = FixedClassifier(Classification("work", 0.95))
@@ -1100,10 +1118,10 @@ def test_queue_empty_false_for_classifier_pool_candidate(settings: Settings) -> 
 
 
 def test_queue_empty_false_for_takeable_reclass_job(settings: Settings) -> None:
-    """Берущееся задание `reclass` (готовая непустая суммари) — работа.
+    """A takeable `reclass` job (a ready non-empty summary) is work.
 
-    Именно это задание висело pending >300 с на приёмке 3.1.0 (сценарий 5):
-    с перепроверкой очереди сигнал после сшивания задание не теряет.
+    Exactly this job hung pending >300 s at the 3.1.0 acceptance (scenario
+    5): with the queue recheck the post-merge signal does not lose the job.
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "ok")])
@@ -1122,15 +1140,15 @@ def test_queue_empty_false_for_takeable_reclass_job(settings: Settings) -> None:
 async def test_pending_reclass_waiting_for_summary_does_not_spin_loop(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Задание, чья заметка ждёт суммари, работой НЕ считается: петля спит.
+    """A job whose note waits for a summary is NOT counted as work: the loop sleeps.
 
-    `queue_empty` берёт тот же источник, что `queue_stat` (arch §3.7): ждущее
-    суммари задание очередь непустой не делает (сама заметка видна в очереди
-    `summary`) — вместо busy-loop петля уходит в ожидание события и растит
-    back-off, а задание догонит следующий пробой. Классификатор не зовём: у
-    джобы нет работы.
+    `queue_empty` takes the same source as `queue_stat` (arch §3.7): a
+    summary-waiting job does not make the queue non-empty (the note itself
+    is visible in the `summary` queue) — instead of a busy-loop the loop
+    goes into the event wait and grows the back-off, and the next probe will
+    catch up the job. We do not call the classifier: the job has no work.
     """
-    monkeypatch.setenv("JOB_NODES_INTERVAL_SEC", "60")  # интервал приёмки 3.1.0
+    monkeypatch.setenv("JOB_NODES_INTERVAL_SEC", "60")  # the 3.1.0 acceptance interval
     get_settings.cache_clear()
     overridden = get_settings()
     NamespaceService(overridden).create("work", "Рабочие заметки.")
@@ -1139,29 +1157,30 @@ async def test_pending_reclass_waiting_for_summary_does_not_spin_loop(
     worker = make_worker(overridden, classifier=classifier)
     _enqueue_reclass(worker, 1)
     spec = nodes_spec(worker, overridden)
-    real_wait_for = asyncio.wait_for  # ожидание теста — до подмены атрибута
-    delays = patch_wait_event_timeout(monkeypatch)  # ждём мгновенно, пауза записана
+    real_wait_for = asyncio.wait_for  # the test wait — before the attribute substitution
+    delays = patch_wait_event_timeout(monkeypatch)  # we wait instantly, the pause is recorded
     state = BackoffState(60)
 
     await real_wait_for(run_loop(spec, lambda: len(delays) >= 2, state), timeout=2.0)
-    assert spec.queue_empty() is True  # ждущее суммари задание — не очередь
-    assert [job["status"] for job in _jobs(overridden)] == ["pending"]  # ждёт модель
-    assert classifier.calls == []  # работы нет — модель не звали
-    assert delays[:2] == [60.0, 120.0]  # ушла в сон и растит back-off
+    assert spec.queue_empty() is True  # a summary-waiting job is not a queue
+    assert [job["status"] for job in _jobs(overridden)] == ["pending"]  # it waits for the model
+    assert classifier.calls == []  # no work — the model was not called
+    assert delays[:2] == [60.0, 120.0]  # it went to sleep and grows the back-off
 
 
 @pytest.mark.asyncio
 async def test_lost_wakeup_window_closed(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Работа, появившаяся до `clear()`, не теряется: задание берётся сразу.
+    """Work that appeared before `clear()` is not lost: the job is taken at once.
 
-    Окно гонки — между пустым прогоном и `clear()` события: объединённая заметка
-    получает готовую суммари, и сигнал `notify_nodes_pending` уже выставлен (без
-    перепроверки очереди `clear()` стёр бы сигнал, и задание ждало бы
-    интервал/back-off — сценарий 5 приёмки 3.1.0). Перепроверка `queue_empty`
-    после `clear()` видит берущееся задание — петля НЕ уходит в сон, а разбирает
-    его сразу же.
+    The race window is between the empty run and the event `clear()`: the
+    merged note receives a ready summary, and the `notify_nodes_pending`
+    signal is already set (without the queue recheck `clear()` would erase
+    the signal, and the job would wait the interval/back-off — scenario 5 of
+    the 3.1.0 acceptance). The `queue_empty` recheck after `clear()` sees
+    the takeable job — the loop does NOT go to sleep and serves it right
+    away.
     """
     NamespaceService(settings).create("work", "Рабочие заметки.")
     _seed_unmarked(settings, [(1, "объединённая заметка", "work", "pending")])
@@ -1169,13 +1188,13 @@ async def test_lost_wakeup_window_closed(
     worker = make_worker(settings, classifier=classifier)
     _enqueue_reclass(worker, 1)
     spec = nodes_spec(worker, settings)
-    assert spec.queue_empty() is True  # суммари ещё не готова — работа ждёт модель
+    assert spec.queue_empty() is True  # the summary is not ready yet — the work waits for the model
 
-    real_process = worker.process_nodes  # bound-метод до подмены
+    real_process = worker.process_nodes  # the bound method before the substitution
     calls: list[int] = []
 
     def deliver(budget: int | None = None) -> int:
-        # Сигнал приходит ровно в окне: прогон вернул 0, а `clear()` ещё впереди.
+        # The signal arrives exactly in the window: the run returned 0, the `clear()` is still ahead.
         calls.append(1)
         if len(calls) == 1:
             with session(settings) as conn, transaction(conn):
@@ -1183,15 +1202,15 @@ async def test_lost_wakeup_window_closed(
                     "UPDATE notes SET summary_status = 'ok', "
                     "summary = 'Готовая сводка' WHERE id = 1"
                 )
-            worker.notify_nodes_pending()  # сшивание выставило сигнал
+            worker.notify_nodes_pending()  # the merge set the signal
             return 0
         return real_process(budget)
 
     monkeypatch.setattr(worker, "process_nodes", deliver)
-    slept_early: list[bool] = []  # уснула ли петля до разбора очереди
+    slept_early: list[bool] = []  # whether the loop slept before the queue recheck
 
     async def spy_wait_for(awaitable, timeout=None, *args: object, **kwargs: object):
-        awaitable.close()  # корутину event.wait() не ждём — как при таймауте
+        awaitable.close()  # we do not await the event.wait() coroutine — as at a timeout
         slept_early.append(_jobs(settings)[0]["status"] == "pending")
         raise asyncio.TimeoutError
 
@@ -1205,6 +1224,6 @@ async def test_lost_wakeup_window_closed(
         ),
         timeout=2.0,
     )
-    assert slept_early == []  # ни одного сна: задание разобрано сразу же
+    assert slept_early == []  # not a single sleep: the job is served right away
     assert _jobs(settings)[0]["status"] == "done"
     assert spec.queue_empty() is True

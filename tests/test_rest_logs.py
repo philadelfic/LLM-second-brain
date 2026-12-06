@@ -1,19 +1,19 @@
-"""Тесты операторской REST-поверхности области «Логи ассистента» (LSBN-F-10, f10-03).
+"""The tests of the operator's REST surface of the «Assistant logs» area (LSBN-F-10, f10-03).
 
-Тот же Bearer и тот же сервисный слой, что у MCP-ручек области
+The same Bearer and the same service layer as at the MCP handles of the area
 (`logs_save`/`logs_get`/`logs_update`/`logs_delete`/`logs_search`/`logs_list`),
-но выдачи ПОЛНЫЕ: тело записи оператору не режется (срез белыми списками —
-только у агента, §7.2). Коды: 201 — создание, 200 — чтение/правка/удаление/
-листинг, 422 — валидация формы и мягкие отказы сервиса (текст — дословный hint
-канона §7.3), 404 — записи нет или она мягко удалена.
+but the outputs are FULL: the body of a record is not cut for the operator (the white-list slicing —
+only for the agent, §7.2). The codes: 201 — a creation, 200 — a read/an edit/a deletion/
+a listing, 422 — the validation of the form and the soft refusals of the service (the text — a verbatim hint
+of the canon §7.3), 404 — there is no record or it is softly deleted.
 
-Область работает при ЛЮБОМ значении `AREA_LOGS_ENABLED` (§13.11): флаг гейтит
-агентскую поверхность, а не оператора — иначе причину правки не увидеть в
-журнале без выдачи области модели.
+The area works with ANY value of `AREA_LOGS_ENABLED` (§13.11): the flag gates
+the agent surface, and not the operator — otherwise the reason of an edit is not visible in
+the journal without the output of the area to the model.
 
-Кодировщик в тестовом окружении недоступен (NFR-3, loopback:1): REST-ручки
-области кодирование не вызывают (смысловой поиск — MCP `logs_search`), поэтому
-поверхность проверяется детерминированно.
+The embedder is unavailable in the test environment (NFR-3, loopback:1): the REST handles
+of the area do not call the embedding (a search by the meaning — the MCP `logs_search`), therefore
+the surface is checked deterministically.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def _headers(token: str, session: str | None = None) -> dict[str, str]:
 
 
 def log(**overrides: Any) -> dict[str, Any]:
-    """Валидная запись лога (обязательные `action`/`reason` — §7.3)."""
+    """A valid log record (the mandatory `action`/`reason` — §7.3)."""
     payload: dict[str, Any] = {
         "action": "Свёл счётчики очередей в /health.slots",
         "reason": "Приёмка 3.2.0: очередь должна быть видна оператору",
@@ -71,11 +71,11 @@ def _list(client: TestClient, token: str, **params: Any) -> dict[str, Any]:
 def logs_off_client(
     test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[TestClient]:
-    """Приложение, собранное при `AREA_LOGS_ENABLED=false` (§13.11).
+    """An application assembled with `AREA_LOGS_ENABLED=false` (§13.11).
 
-    Поверхность REST замыкает `settings` на момент сборки, поэтому выключенную
-    область проверяем на отдельном приложении (штатный путь эксплуатации —
-    конфигурация контура), как это делает фикстура `history_off_client`.
+    The REST surface closes the `settings` at the moment of the assembly, therefore the disabled
+    area is checked on a separate application (the standard way of operation —
+    the configuration of the contour), as the `history_off_client` fixture does.
     """
     monkeypatch.setenv("AREA_LOGS_ENABLED", "false")
     get_settings.cache_clear()
@@ -91,7 +91,7 @@ def logs_off_client(
 
 class TestLogsCrud:
     def test_create_returns_full_record(self, client: TestClient, token: str) -> None:
-        """POST /logs → 201 и ПОЛНАЯ запись (`action`/`reason` не срезаны)."""
+        """POST /logs → 201 and a FULL record (the `action`/`reason` are not cut)."""
         created = _create(
             client,
             token,
@@ -109,8 +109,8 @@ class TestLogsCrud:
         assert created["entity_version"] == 2
         assert created["outcome"] == "счётчики и очередь видны"
         assert created["verified"] == "unit"
-        # Источник — путь правки: REST-роутер держит bind_origin("rest") (§13.4);
-        # сессию человекоподобно не выдумываем — её несёт X-LSB-Session.
+        # The source — the path of the edit: the REST router holds bind_origin("rest") (§13.4);
+        # we do not make up a human-like session — it is carried by X-LSB-Session.
         assert created["source"] == "rest"
         assert created["session"] is None
         assert created["entity_ref"] is None
@@ -125,10 +125,10 @@ class TestLogsCrud:
         assert missing.json()["detail"] == HINT_NOT_FOUND
 
     def test_session_comes_from_header(self, client: TestClient, token: str) -> None:
-        """Сессия — из заголовка `X-LSB-Session` (модель её не придумывает)."""
+        """The session — from the `X-LSB-Session` header (the model does not make it up)."""
         created = _create(client, token, session=None)
         assert created["session"] is None
-        # Явное поле тела сильнее контекста вызова (арх-док §7.1).
+        # An explicit field of the body is stronger than the context of the call (the arch doc §7.1).
         sessioned = client.post(
             "/logs",
             json=log(),
@@ -138,8 +138,8 @@ class TestLogsCrud:
         assert sessioned.json()["session"] == "op-1"
 
     def test_form_violations_are_422(self, client: TestClient, token: str) -> None:
-        """Форма: 422 без записи; текст отказа — hint §7.3 (непустоту и лимиты
-        проверяет сервис, недостающее поле ловит схема)."""
+        """The form: 422 without a record; the text of the refusal — a hint §7.3 (the non-emptiness and the limits
+        are checked by the service, the missing field is caught by the schema)."""
         missing = client.post(
             "/logs",
             json={"action": "что-то сделал"},
@@ -169,7 +169,7 @@ class TestLogsCrud:
     def test_update_partial_and_soft_delete(
         self, client: TestClient, token: str
     ) -> None:
-        """PUT — частичная правка («не передано = оставить»), DELETE — мягкое."""
+        """PUT — a partial edit («not passed = keep»), DELETE — soft."""
         created = _create(client, token)
         log_id = created["id"]
 
@@ -180,7 +180,7 @@ class TestLogsCrud:
         assert updated.json() == {"id": log_id, "updated": True}
         after = client.get(f"/logs/{log_id}", headers=_headers(token)).json()
         assert after["outcome"] == "проверено на стенде"
-        assert after["action"] == created["action"]  # остальное не тронуто
+        assert after["action"] == created["action"]  # the rest is untouched
         assert after["reason"] == created["reason"]
 
         too_long = client.put(
@@ -209,7 +209,7 @@ class TestLogsCrud:
         assert _list(client, token)["total"] == 0
 
     def test_requires_bearer_token(self, client: TestClient, token: str) -> None:
-        """NFR-2: /logs — не исключение, без Bearer 401 (исключение — /health)."""
+        """NFR-2: /logs — not an exception, without the Bearer it is 401 (the exception — /health)."""
         _create(client, token)
         assert client.get("/logs").status_code == 401
         assert client.post("/logs", json=log()).status_code == 401
@@ -220,7 +220,7 @@ class TestLogsListing:
     def test_list_slices_paging_and_ceiling(
         self, client: TestClient, token: str
     ) -> None:
-        """Листинг: срезы, пагинация по контракту lsb-0013, потолок REST."""
+        """The listing: the slices, the pagination by the contract lsb-0013, the REST ceiling."""
         first = _create(client, token, action="Первый")
         second = _create(client, token, action="Второй", outcome="ok")
         third = _create(client, token, action="Третий", entity="skill", entity_id=5)
@@ -235,14 +235,14 @@ class TestLogsListing:
         assert page["has_more"] is False
         assert page["next_offset"] is None
         assert page["next_cursor"] is None
-        # Элемент — компактный контракт §6.1: полного тела в списке нет.
+        # The item — the compact contract §6.1: there is no full body in the list.
         assert set(page["items"][0]) == {
             "id",
             "action",
             "entity",
             "entity_id",
             "created_at",
-            # f10-04 (§11): состояние объекта ссылки (навыка id=5 нет —
+            # f10-04 (§11): the state of the link object (there is no skill id=5 —
             # `unavailable`).
             "entity_state",
         }
@@ -268,7 +268,7 @@ class TestLogsListing:
     def test_reverse_lookup_by_object(
         self, client: TestClient, token: str
     ) -> None:
-        """Обратный запрос «почему изменился объект» — листинг с entity/entity_id."""
+        """A reverse query «why did the object change» — a listing with entity/entity_id."""
         _create(client, token, action="Перевёл слот эмбеддингов", reason="замер")
         current = _create(
             client,
@@ -306,14 +306,14 @@ class TestLogsListing:
     def test_date_slices_are_absolute_only(
         self, client: TestClient, token: str
     ) -> None:
-        """Срезы по дате — ISO-дни, включительно; относительные не принимаются."""
+        """The slices by the date — ISO days, inclusive; the relative ones are not accepted."""
         _create(client, token)
         today = datetime.now(timezone.utc).date().isoformat()
         yesterday = (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
 
         assert _list(client, token, date_from=today, date_to=today)["total"] == 1
         assert _list(client, token, date_from=yesterday, date_to=today)["total"] == 1
-        # Верхняя граница включительна: до вчерашнего дня запись не попадает.
+        # The upper bound is inclusive: until yesterday the record does not get in.
         assert _list(client, token, date_to=yesterday)["total"] == 0
         assert _list(client, token, date_from=today)["total"] == 1
 
@@ -334,7 +334,7 @@ class TestLogsOperatorKeptWhenDisabled:
     def test_rest_works_and_flag_is_visible(
         self, logs_off_client: TestClient, token: str
     ) -> None:
-        """§13.11: выключенный флаг убирает ручки АГЕНТА, оператор работает."""
+        """§13.11: the disabled flag removes the handles of the AGENT, the operator works."""
         created = _create(logs_off_client, token, outcome="операторская правка")
         assert created["source"] == "rest"
         page = _list(logs_off_client, token)
@@ -343,7 +343,7 @@ class TestLogsOperatorKeptWhenDisabled:
             logs_off_client.get(f"/logs/{created['id']}", headers=_headers(token)).status_code
             == 200
         )
-        # Флаг выключен, но данные и очередь живы: запись ждёт векторизации —
-        # её видно оператору, агентской поверхности нет (§13.11).
+        # The flag is off, but the data and the queue are alive: the record waits for the vectorization —
+        # it is visible to the operator, there is no agent surface (§13.11).
         areas = logs_off_client.get("/health").json()["areas"]
         assert areas["logs"] == {"enabled": False, "pending": 1}

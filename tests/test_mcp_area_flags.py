@@ -1,9 +1,9 @@
-"""Гейт MCP-поверхности по флагам областей (№40, FR-2.1/FR-2.4, FR-4.1).
+"""Gate of the MCP surface by area flags (№40, FR-2.1/FR-2.4, FR-4.1).
 
-Выключенная область в поверхность не попадает вовсе: её блок ручек не
-регистрируется, анонс навыков не вшивается по флагу области; включённые
-области и ядровые инструменты (память, история) на месте. Состав поверхности
-детерминирован одним набором env и совпадает с реестром `enabled_areas`.
+A disabled area does not get into the surface at all: its block of handlers is not
+registered, the skills announcement is not embedded by the area flag; enabled
+areas and the core tools (memory, history) are in place. The surface composition
+is deterministic with one set of env and matches the `enabled_areas` registry.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from app.transport.mcp import build_instructions, build_mcp
 
 DIM = 64
 
-# Ручек на область ровно столько, сколько объявлено (no40-01).
+# There are exactly as many handlers per area as declared (no40-01).
 AREA_TOOLS = {
     "skills": frozenset(
         {
@@ -46,7 +46,7 @@ _ANNOUNCE_MARKER = "Skills are stored procedures"
 
 
 def _settings(monkeypatch: pytest.MonkeyPatch, **flags: str):
-    """Настройки с заданным набором флагов (остальные — сняты, дефолт true)."""
+    """Settings with a given set of flags (the rest are unset, default true)."""
     for name in FLAG_NAMES:
         monkeypatch.delenv(name, raising=False)
     for name, value in flags.items():
@@ -59,7 +59,7 @@ def _settings(monkeypatch: pytest.MonkeyPatch, **flags: str):
 
 
 def _seed_skill(settings) -> None:
-    """Активный навык — чтобы анонс был непустым при включённой области."""
+    """An active skill — so that the announcement is non-empty when the area is enabled."""
     with session(settings) as conn, transaction(conn):
         conn.execute(
             "INSERT INTO skills (name, description, steps, text) "
@@ -69,7 +69,7 @@ def _seed_skill(settings) -> None:
 
 @pytest.mark.asyncio
 async def test_disabled_area_tools_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AREA_SKILLS_ENABLED=false: ручек skills_* нет, прочие области на месте."""
+    """AREA_SKILLS_ENABLED=false: no skills_* handlers, other areas are in place."""
     settings = _settings(monkeypatch, AREA_SKILLS_ENABLED="false")
     names = {
         tool.name
@@ -78,26 +78,26 @@ async def test_disabled_area_tools_absent(monkeypatch: pytest.MonkeyPatch) -> No
     assert not (AREA_TOOLS["skills"] & names)
     assert AREA_TOOLS["terms"] <= names
     assert AREA_TOOLS["user"] <= names
-    # Ядровые инструменты не трогаются гейтом области.
+    # Core tools are not affected by the area gate.
     assert {"memory_search", "memory_list", "memory_get"} <= names
     assert {"history_list", "history_get"} <= names
 
 
 @pytest.mark.asyncio
 async def test_disabled_area_announce_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Анонс навыков гасится ПО ФЛАГУ области (а не по None-сервису)."""
+    """The skills announcement is suppressed BY THE AREA FLAG (not by a None service)."""
     settings = _settings(monkeypatch, AREA_SKILLS_ENABLED="false")
     _seed_skill(settings)
     assert _ANNOUNCE_MARKER not in build_instructions(build_services(settings))
 
-    enabled = _settings(monkeypatch)  # флаг снят → дефолт true
+    enabled = _settings(monkeypatch)  # flag unset → default true
     _seed_skill(enabled)
     assert _ANNOUNCE_MARKER in build_instructions(build_services(enabled))
 
 
 @pytest.mark.asyncio
 async def test_surface_matches_services(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Для каждого набора флагов поверхность = реестр включённых областей."""
+    """For each set of flags the surface = the registry of enabled areas."""
     combos = (
         {},
         {"AREA_SKILLS_ENABLED": "false"},
@@ -112,7 +112,7 @@ async def test_surface_matches_services(monkeypatch: pytest.MonkeyPatch) -> None
     for flags in combos:
         settings = _settings(monkeypatch, **flags)
         services = build_services(settings)
-        # Сервисы собраны всегда (решение 2026-10-08) — флаг на сборку не влияет.
+        # Services are always assembled (decision 2026-10-08) — the flag does not affect assembly.
         assert services.skills is not None
         assert services.terms is not None
         assert services.user_facts is not None

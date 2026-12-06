@@ -1,11 +1,11 @@
-"""Тесты SkillsService (lsb-0007-01): форма и лимиты, extra, композит чтения,
-архив версий, soft delete, сид шаблона и pending-вектора области.
+"""Tests of SkillsService (lsb-0007-01): the form and the limits, extra, the reading composite,
+the version archive, the soft delete, the seed of the template and the pending vector of the area.
 
-ARCH lsb-0007 §3.1–3.4, §3.8: валидация формы обязательна (нарушение —
-`SkillValidationError` с дословным hint), правка пишет версию в общую историю
-(`record_versions`) одной транзакцией, удаление мягкое, глобальный
-`instruction_template` — сид `init_db` и композит `get`. Запись навыка
-кодировщик не зовёт: вектора догоняет петля `areas` воркера (субстрат §3.3).
+ARCH lsb-0007 §3.1–3.4, §3.8: the validation of the form is mandatory (a violation —
+`SkillValidationError` with a verbatim hint), an edit writes a version into the common history
+(`record_versions`) with one transaction, the deletion is soft, the global
+`instruction_template` — the seed of `init_db` and the composite of `get`. Writing a skill
+does not call the encoder: the vectors are caught up by the loop `areas` of the worker (the substrate §3.3).
 """
 
 from __future__ import annotations
@@ -41,10 +41,10 @@ from app.storage.db import (
 
 
 class RecordingEmbedder:
-    """Фейк-эмбеддер с журналом вызовов: запись навыка кодировщик НЕ зовёт.
+    """Fake embedder with a call log: writing a skill does NOT call the encoder.
 
-    Любой вызов — ошибка теста: синхронная векторизация при save/правке
-    запрещена (вектора догоняет петля `areas` воркера, субстрат §3.3).
+    Any call is a test failure: the synchronous vectorization on save/edit
+    is forbidden (the vectors are caught up by the loop `areas` of the worker, the substrate §3.3).
     """
 
     def __init__(self) -> None:
@@ -57,12 +57,12 @@ class RecordingEmbedder:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         return [self.embed(text) for text in texts]
 
-    def close(self) -> None:  # интерфейс-совместимость с EmbeddingService
+    def close(self) -> None:  # interface compatibility with EmbeddingService
         return None
 
 
 def form(**overrides: object) -> dict[str, object]:
-    """Валидная форма навыка; overrides правят отдельные поля."""
+    """A valid form of a skill; the overrides edit the separate fields."""
     payload: dict[str, object] = {
         "name": "Deploy the service",
         "description": "How to deploy this service",
@@ -75,22 +75,22 @@ def form(**overrides: object) -> dict[str, object]:
 
 @pytest.fixture
 def settings() -> Settings:
-    """Настройки тестового окружения (лимиты формы — из них)."""
+    """The settings of the test environment (the limits of the form come from them)."""
     return get_settings()
 
 
 @pytest.fixture
 def embedder() -> RecordingEmbedder:
-    """Фейк-кодировщик с журналом вызовов (ожидается пустым)."""
+    """Fake encoder with a call log (it is expected to be empty)."""
     return RecordingEmbedder()
 
 
 @pytest.fixture
 def service(settings: Settings, embedder: RecordingEmbedder) -> SkillsService:
-    """SkillsService над инициализированной БД (без сети, DI-эмбеддер).
+    """SkillsService over an initialized DB (no network, the DI embedder).
 
-    Сид skill-создателя (lsb-0007-04) снимаем: пул 01 проверяет форму,
-    версии и удаление на пустом реестре.
+    The skill-creator seed (lsb-0007-04) is removed: pool 01 checks the form,
+    the versions and the deletion on an empty registry.
     """
     init_db(settings)
     clear_seeded_skills(settings)
@@ -98,7 +98,7 @@ def service(settings: Settings, embedder: RecordingEmbedder) -> SkillsService:
 
 
 def _row(table: str, skill_id: int) -> dict | None:
-    """Прямая вычитка строки (проверки «строка жива», статусов и extra)."""
+    """A direct row read (checks of "the row is alive", the statuses and the extra)."""
     with session(get_settings()) as conn:
         row = conn.execute(
             f"SELECT * FROM {table} WHERE id = ?", (skill_id,)
@@ -107,7 +107,7 @@ def _row(table: str, skill_id: int) -> dict | None:
 
 
 class TestFormLimits:
-    """Лимиты формы (канон §3.8): граница — ок, граница+1 — отказ с hint."""
+    """The limits of the form (canon §3.8): the boundary — ok, boundary+1 — a refusal with a hint."""
 
     @pytest.mark.parametrize(
         ("field", "setting", "hint"),
@@ -128,11 +128,11 @@ class TestFormLimits:
         hint: str,
     ) -> None:
         limit = getattr(settings, setting)
-        created = service.save(**form(**{field: "x" * limit}))  # ровно лимит — ок
+        created = service.save(**form(**{field: "x" * limit}))  # exactly the limit — ok
         assert created["created"] is True
         with pytest.raises(SkillValidationError) as exc:
             service.save(**form(**{field: "x" * (limit + 1)}))
-        assert str(exc.value) == hint  # дословный hint канона §3.8
+        assert str(exc.value) == hint  # the verbatim hint of the canon §3.8
 
     @pytest.mark.parametrize("field", ["name", "description", "steps", "text"])
     def test_mandatory_field_empty_rejected(
@@ -142,7 +142,7 @@ class TestFormLimits:
             service.save(**form(**{field: "   "}))
 
     def test_example_empty_is_absent(self, service: SkillsService) -> None:
-        """Пустой example — как отсутствующий (секции в композите нет)."""
+        """An empty example — as an absent one (there is no section in the composite)."""
         assert service.save(**form(example="   "))["created"] is True
         assert "example" not in service.get(1)
 
@@ -155,21 +155,21 @@ class TestFormLimits:
 
 
 class TestRaisedLimits:
-    """Новые лимиты формы навыка (решение О. 12.10.2026; канон §6/§3.8).
+    """The new limits of the form of a skill (the decision of 12.10.2026; the canon §6/§3.8).
 
-    Лимиты подняты: `description` 250→400, `steps` 500→1000, `text` 4000→7500,
-    `example` 1000→2000, поле `extra` 500→1000 (сумма 2000→4000),
-    `instruction_template` 1000→2000; `name` (65) не трогали.
+    The limits are raised: `description` 250→400, `steps` 500→1000, `text` 4000→7500,
+    `example` 1000→2000, the field `extra` 500→1000 (the sum 2000→4000),
+    `instruction_template` 1000→2000; `name` (65) was not touched.
 
-    Числа заданы ЛИТЕРАЛАМИ, а не через настройки: тест ловит и «сервис читает
-    настройку», и «настройка равна согласованному числу». Прежняя граница
-    (250/500/4000/1000) теперь проходит молча — это и проверяется.
+    The numbers are given by LITERALS, and not through the settings: the test catches both
+    "the service reads the setting" and "the setting equals the agreed number". The previous boundary
+    (250/500/4000/1000) now passes silently — that is what is checked.
     """
 
     def test_description_300_saved_and_401_rejected(
         self, service: SkillsService
     ) -> None:
-        """Согласовано 400: 300 символов сохраняются, 401 — отказ с цифрой 400."""
+        """Agreed at 400: 300 characters are saved, 401 — a refusal with the number 400."""
         assert service.save(**form(description="d" * 300))["created"] is True
         with pytest.raises(SkillValidationError) as exc:
             service.save(**form(description="d" * 401))
@@ -177,7 +177,7 @@ class TestRaisedLimits:
         assert "400 characters" in str(exc.value)
 
     def test_steps_700_saved_and_1001_rejected(self, service: SkillsService) -> None:
-        """Согласовано 1000: 700 шагов сохраняются, 1001 — отказ с цифрой 1000."""
+        """Agreed at 1000: 700 steps are saved, 1001 — a refusal with the number 1000."""
         assert service.save(**form(steps="s" * 700))["created"] is True
         with pytest.raises(SkillValidationError) as exc:
             service.save(**form(steps="s" * 1001))
@@ -185,10 +185,10 @@ class TestRaisedLimits:
         assert "1000 characters" in str(exc.value)
 
     def test_text_7000_saved_and_7501_rejected(self, service: SkillsService) -> None:
-        """Согласовано 7500: тело 7000 символов сохраняется, 7501 — отказ.
+        """Agreed at 7500: the body of 7000 characters is saved, 7501 — a refusal.
 
-        Прежний лимит 4000: до решения такое тело было отказом (пример
-        требования — «тексты скиллов в 7000 символов сохраняются»).
+        The previous limit 4000: before the decision such a body was a refusal (an example
+        of the requirement — "the skill texts of 7000 characters are saved").
         """
         assert service.save(**form(text="t" * 7000))["created"] is True
         with pytest.raises(SkillValidationError) as exc:
@@ -199,7 +199,7 @@ class TestRaisedLimits:
     def test_example_1500_saved_and_2001_rejected(
         self, service: SkillsService
     ) -> None:
-        """Согласовано 2000: пример 1500 символов сохраняется, 2001 — отказ."""
+        """Agreed at 2000: the example of 1500 characters is saved, 2001 — a refusal."""
         assert service.save(**form(example="e" * 1500))["created"] is True
         with pytest.raises(SkillValidationError) as exc:
             service.save(**form(example="e" * 2001))
@@ -209,7 +209,7 @@ class TestRaisedLimits:
     def test_extra_field_1000_saved_and_1001_rejected(
         self, service: SkillsService
     ) -> None:
-        """Согласовано 1000 на поле класса: 1000 — ок, 1001 — отказ (§3.1)."""
+        """Agreed at 1000 for the field of the class: 1000 — ok, 1001 — a refusal (§3.1)."""
         assert service.save(**form(extra={"trigger": "x" * 1000}))[
             "created"
         ] is True
@@ -221,7 +221,7 @@ class TestRaisedLimits:
     def test_extra_total_4000_saved_and_4001_rejected(
         self, service: SkillsService
     ) -> None:
-        """Согласовано 4000 на сумму полей: 4×1000 — ок, 4001 — отказ (§3.1)."""
+        """Agreed at 4000 for the sum of the fields: 4×1000 — ok, 4001 — a refusal (§3.1)."""
         extra = {
             "trigger": "x" * 1000,
             "preconditions": "x" * 1000,
@@ -230,7 +230,7 @@ class TestRaisedLimits:
         }
         assert sum(len(value) for value in extra.values()) == 4000
         assert service.save(**form(extra=extra))["created"] is True
-        extra["exceptions"] = "x"  # сумма 4001 > 4000
+        extra["exceptions"] = "x"  # the sum 4001 > 4000
         with pytest.raises(SkillValidationError) as exc:
             service.save(**form(extra=extra))
         assert str(exc.value) == HINT_EXTRA_LIMIT
@@ -238,7 +238,7 @@ class TestRaisedLimits:
     def test_instruction_template_1500_saved_and_2001_rejected(
         self, service: SkillsService
     ) -> None:
-        """Согласовано 2000: шаблон 1500 символов сохраняется, 2001 — отказ."""
+        """Agreed at 2000: the template of 1500 characters is saved, 2001 — a refusal."""
         assert service.set_instruction_template("x" * 1500) == {
             "instruction_template": "x" * 1500,
             "updated": True,
@@ -250,7 +250,7 @@ class TestRaisedLimits:
 
 
 class TestExtra:
-    """`extra` — один JSON-объект только из известных полей класса (§3.1)."""
+    """`extra` — one JSON object only from the known fields of the class (§3.1)."""
 
     def test_valid_extra_saved_and_returned(self, service: SkillsService) -> None:
         extra = {
@@ -259,10 +259,10 @@ class TestExtra:
             "references": "runbook/deploy",
         }
         assert service.save(**form(extra=extra))["created"] is True
-        assert service.get(1)["extra"] == extra  # возвращен композитом
+        assert service.get(1)["extra"] == extra  # returned by the composite
         row = _row("skills", 1)
         assert row is not None
-        assert json.loads(row["extra"]) == extra  # и лежит одним JSON-объектом
+        assert json.loads(row["extra"]) == extra  # and it lies as one JSON object
 
     def test_autonomous_mode_is_valid(self, service: SkillsService) -> None:
         assert service.save(**form(extra={"mode": "autonomous"}))["created"] is True
@@ -274,7 +274,7 @@ class TestExtra:
         assert service.list()["total"] == 0
 
     def test_eleventh_field_rejected(self, service: SkillsService) -> None:
-        """11-е поле — за пределами класса навыка (известных ключей 10)."""
+        """The 11th field — beyond the class of the skill (10 known keys)."""
         extra = {field: "x" for field in EXTRA_FIELDS}
         assert len(extra) == 10
         extra["one_more"] = "x"
@@ -282,7 +282,7 @@ class TestExtra:
             service.save(**form(extra=extra))
 
     def test_all_ten_fields_within_budget_ok(self, service: SkillsService) -> None:
-        """Сумма ровно 4000 — граница бюджета extra (§3.1), сохранение ок."""
+        """The sum is exactly 4000 — the boundary of the extra budget (§3.1), the saving is ok."""
         extra = {
             "trigger": "x" * 1000,
             "preconditions": "x" * 1000,
@@ -303,7 +303,7 @@ class TestExtra:
             "preconditions": "x" * 1000,
             "fallbacks": "x" * 1000,
             "invariant": "x" * 1000,
-            "exceptions": "x" * 1,  # сумма 4001 > 4000
+            "exceptions": "x" * 1,  # the sum 4001 > 4000
         }
         with pytest.raises(SkillValidationError) as exc:
             service.save(**form(extra=extra))
@@ -316,7 +316,7 @@ class TestExtra:
 
 
 class TestGetComposite:
-    """Композит §3.1: секции формы + глобальный `instruction_template`."""
+    """The composite of §3.1: the sections of the form + the global `instruction_template`."""
 
     def test_composite_contains_template_and_all_sections(
         self, service: SkillsService
@@ -344,7 +344,7 @@ class TestGetComposite:
 
 
 class TestList:
-    """Листинг компактен: id/name/description, только активные (§3.3)."""
+    """The listing is compact: id/name/description, only the active ones (§3.3)."""
 
     def test_items_without_bodies(self, service: SkillsService) -> None:
         service.save(**form())
@@ -374,7 +374,7 @@ class TestList:
 
 
 class TestVersions:
-    """Правка пишет версию в общую историю; legacy-архив не наполняется."""
+    """An edit writes a version into the common history; the legacy archive is not filled."""
 
     def test_update_writes_history_delta(self, service: SkillsService) -> None:
         service.save(**form())
@@ -390,7 +390,7 @@ class TestVersions:
             ]
         assert [row["version"] for row in rows] == [1, 2]
         assert rows[0]["event"] == "baseline" and rows[1]["event"] == "content"
-        assert _row("skills", 1)["version"] == 2  # зеркало головной версии (§13.7)
+        assert _row("skills", 1)["version"] == 2  # the mirror of the head version (§13.7)
         assert _row("skills", 1)["name"] == "Deploy v2"
 
     def test_version_grows_on_each_update(self, service: SkillsService) -> None:
@@ -411,7 +411,7 @@ class TestVersions:
     def test_archive_invisible_in_get_and_list(self, service: SkillsService) -> None:
         service.save(**form())
         service.save(**form(id=1, name="Deploy v2"))
-        assert service.get(1)["name"] == "Deploy v2"  # выдача — только активная
+        assert service.get(1)["name"] == "Deploy v2"  # the output — only the active one
         listed = service.list()
         assert listed["total"] == 1
         assert [item["name"] for item in listed["items"]] == ["Deploy v2"]
@@ -428,7 +428,7 @@ class TestVersions:
                     "AND entity_id = 1 ORDER BY version"
                 )
             ]
-        # История — операторская: мягкое удаление её не стирает (§13.7, FR-6).
+        # The history — the operator's: a soft delete does not erase it (§13.7, FR-6).
         assert events == ["baseline", "content", "delete"]
 
     def test_update_unknown_id_returns_hint(self, service: SkillsService) -> None:
@@ -441,7 +441,7 @@ class TestVersions:
     def test_history_write_and_edit_are_one_transaction(
         self, service: SkillsService, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Сбой на записи версии откатывает и правку (одна транзакция, §13.5)."""
+        """A failure on the write of a version rolls back the edit too (one transaction, §13.5)."""
         service.save(**form())
 
         def boom(*args: object, **kwargs: object) -> int:
@@ -452,12 +452,12 @@ class TestVersions:
             service.save(**form(id=1, name="Deploy v2"))
         row = _row("skills", 1)
         assert row is not None
-        assert row["version"] == 1  # правка откатилась
+        assert row["version"] == 1  # the edit was rolled back
         assert row["name"] == "Deploy the service"
 
 
 class TestDelete:
-    """Soft delete (§3.4): навык исчезает из выдач, строка/индексы живы."""
+    """The soft delete (§3.4): the skill disappears from the outputs, the row/the indexes are alive."""
 
     def test_delete_hides_from_list_and_get(self, service: SkillsService) -> None:
         service.save(**form())
@@ -467,7 +467,7 @@ class TestDelete:
         assert listed["total"] == 0
         assert service.get(1) == {"id": 1, "hint": HINT_NOT_FOUND}
         row = _row("skills", 1)
-        assert row is not None  # строка жива (trash)
+        assert row is not None  # the row is alive (trash)
         assert row["deleted_at"] is not None
 
     def test_repeated_delete_returns_hint(self, service: SkillsService) -> None:
@@ -494,17 +494,17 @@ class TestDelete:
 
 
 class TestInstructionTemplate:
-    """Глобальный шаблон: сид идемпотентен, правка оператора не затирается."""
+    """The global template: the seed is idempotent, the edit of the operator is not overwritten."""
 
     def test_seed_present_and_idempotent(self, settings: Settings) -> None:
         init_db(settings)
-        init_db(settings)  # повторный старт — no-op
+        init_db(settings)  # a repeated start — a no-op
         with session(settings) as conn:
             rows = conn.execute(
                 "SELECT key, value FROM skills_meta WHERE key = ?",
                 (INSTRUCTION_TEMPLATE_KEY,),
             ).fetchall()
-        assert len(rows) == 1  # сид не дублируется
+        assert len(rows) == 1  # the seed is not duplicated
         assert rows[0]["value"] == INSTRUCTION_TEMPLATE_SEED
 
     def test_operator_edit_survives_reinit(self, service: SkillsService) -> None:
@@ -534,7 +534,7 @@ class TestInstructionTemplate:
         with pytest.raises(SkillValidationError) as exc:
             service.set_instruction_template("x" * 2001)
         assert str(exc.value) == HINT_TEMPLATE_LIMIT
-        # Отказ ничего не изменил: в БД — сид.
+        # The failure changed nothing: in the DB — the seed.
         assert service.instruction_template() == {
             "instruction_template": INSTRUCTION_TEMPLATE_SEED
         }
@@ -545,13 +545,13 @@ class TestInstructionTemplate:
 
 
 class TestVectorPending:
-    """Запись мгновенная: pending + ноль вызовов кодировщика (субстрат §3.3)."""
+    """The write is instant: pending + zero calls of the encoder (the substrate §3.3)."""
 
     def test_create_and_update_stay_pending(
         self, service: SkillsService, embedder: RecordingEmbedder
     ) -> None:
         service.save(**form())
-        assert embedder.calls == []  # синхронной векторизации нет
+        assert embedder.calls == []  # there is no synchronous vectorization
         assert _row("skills", 1)["vector_status"] == "pending"
         service.save(**form(id=1, name="Deploy v2"))
         assert embedder.calls == []
@@ -560,16 +560,16 @@ class TestVectorPending:
             vectors_count = conn.execute(
                 "SELECT COUNT(*) FROM skills_vec"
             ).fetchone()[0]
-        assert vectors_count == 0  # vec0 заполнит петля areas воркера
+        assert vectors_count == 0  # vec0 will be filled by the areas loop of the worker
 
     def test_notifier_called_on_success_only(
         self, service: SkillsService
     ) -> None:
-        """Сигнал петле areas: на создании/правке — да, на мягком отказе — нет."""
+        """The signal to the areas loop: on a creation/an edit — yes, on a soft refusal — no."""
         calls: list[int] = []
         service.set_areas_notifier(lambda: calls.append(1))
         service.save(**form())
         service.save(**form(id=1, name="Deploy v2"))
-        service.save(**form(id=999))  # навыка нет — сигнала нет
+        service.save(**form(id=999))  # there is no skill — there is no signal
         service.delete(999)
         assert calls == [1, 1]

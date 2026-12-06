@@ -1,15 +1,17 @@
-"""lsb-0010-02: связи заметок, уровень 1 — таблица `links`, расчёт без LLM.
+"""lsb-0010-02: the note links, level 1 — the `links` table, the calculation without LLM.
 
-Проверяется механика расчёта (джоба/backfill — постановка 8, выдача —
-постановка 10): три вида связи (`cosine`/`entities`/`mention`), приоритет
-вида на пару, идемпотентный пересчёт одной заметки, канонический порядок
-пары (`note_a < note_b`) и маркер `notes.links_at`, отсечения при расчёте
-(сама заметка, soft-deleted; «свой неймспейс» здесь НЕ отсекается), сбросы
-маркера в `NoteService`, `purge_orphans`.
+The calculation mechanics are checked (the job/backfill — statement 8, the
+issuance — statement 10): three link kinds (`cosine`/`entities`/`mention`),
+the kind priority for a pair, the idempotent recalculation of a single note,
+the canonical order of the pair (`note_a < note_b`) and the `notes.links_at`
+marker, the exclusions during the calculation (the note itself, soft-deleted;
+"its own namespace" is NOT excluded here), the marker resets in `NoteService`,
+`purge_orphans`.
 
-Ни одного вызова модели: векторы задаются явно (`app.storage.vectors`) —
-косинусы детерминированы; виды `entities`/`mention` работают и на заметке
-без вектора (`vector_status='pending'`), потому что их пул — FTS.
+Not a single model call: the vectors are set explicitly
+(`app.storage.vectors`) — the cosines are deterministic; the
+`entities`/`mention` kinds work even on a note without a vector
+(`vector_status='pending'`), because their pool is FTS.
 """
 
 from __future__ import annotations
@@ -25,18 +27,18 @@ from app.services.search import SearchService
 from app.storage import vectors
 from app.storage.db import init_db, session
 
-DIM = 8  # маленькая размерность: косинусы задаются вектором явно
+DIM = 8  # a small dimension: the cosines are set by the vector explicitly
 SOURCE = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
 def _vec(cosine: float) -> list[float]:
-    """Единичный вектор с заданным косинусом к SOURCE (второе измерение)."""
+    """A unit vector with a given cosine to SOURCE (the second dimension)."""
     return [cosine, (1.0 - cosine * cosine) ** 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
 @pytest.fixture
 def dim8(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Settings:
-    """Схема в тестовой БД; размерность 8 — вектора задаются литерально."""
+    """The schema in the test DB; the dimension is 8 — the vectors are set literally."""
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     get_settings.cache_clear()
     settings = get_settings()
@@ -45,7 +47,7 @@ def dim8(test_env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 
 def _seed(settings: Settings, rows: list[tuple]) -> None:
-    """Заметки прямым SQL: (id, title, text, summary, vector, deleted_at)."""
+    """The notes by direct SQL: (id, title, text, summary, vector, deleted_at)."""
     with session(settings) as conn:
         for note_id, title, text, summary, vector, deleted in rows:
             conn.execute(
@@ -67,7 +69,7 @@ def _seed(settings: Settings, rows: list[tuple]) -> None:
 
 
 def _links(monkeypatch: pytest.MonkeyPatch, **env: str) -> LinksService:
-    """LinksService на переопределённом окружении (пороги/пул)."""
+    """LinksService on the overridden environment (thresholds/pool)."""
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     get_settings.cache_clear()
@@ -76,7 +78,7 @@ def _links(monkeypatch: pytest.MonkeyPatch, **env: str) -> LinksService:
 
 
 def _rows() -> list[tuple[int, int, str, float | None]]:
-    """Строки `links` — (note_a, note_b, kind, score), по каноническому порядку."""
+    """The `links` rows — (note_a, note_b, kind, score), in the canonical order."""
     with session(get_settings()) as conn:
         return [
             (row["note_a"], row["note_b"], row["kind"], row["score"])
@@ -103,19 +105,19 @@ def _links_at(note_id: int) -> str | None:
 
 
 def _clear_links() -> None:
-    """Очистить таблицу `links` и сбросить маркеры — чистый прогон расчёта."""
+    """Clear the `links` table and reset the markers — a clean calculation run."""
     with session(get_settings()) as conn:
         conn.execute("DELETE FROM links")
         conn.execute("UPDATE notes SET links_at = NULL")
 
 
 class TestCosine:
-    """Вид `cosine`: KNN по вектору заметки, порог LINK_COSINE_THRESHOLD."""
+    """The `cosine` kind: the KNN by the note vector, the LINK_COSINE_THRESHOLD threshold."""
 
     def test_close_candidate_makes_a_link(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Кандидат выше порога (0.70) — связь, `score` = косинус."""
+        """A candidate above the threshold (0.70) — a link, `score` = the cosine."""
         _seed(
             dim8,
             [
@@ -129,10 +131,11 @@ class TestCosine:
     def test_threshold_boundary_is_inclusive(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Порог включительный: кандидат ровно на пороге остаётся.
+        """The threshold is inclusive: a candidate exactly at the threshold stays.
 
-        Порог берётся измеренным (`similar_notes`), а не литеральным 0.70:
-        vec0 хранит float32, и 0.70 по обратном пути даёт 0.6999999881.
+        The threshold is taken measured (`similar_notes`), not the literal
+        0.70: vec0 stores a float32, and 0.70 on the way back gives
+        0.6999999881.
         """
         _seed(
             dim8,
@@ -149,7 +152,7 @@ class TestCosine:
     def test_below_threshold_is_not_a_link(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Кандидат ниже порога (0.69) — связи нет (порог ленивого 0.50 ниже)."""
+        """A candidate below the threshold (0.69) — no link (the lazy threshold 0.50 is lower)."""
         _seed(
             dim8,
             [
@@ -161,35 +164,35 @@ class TestCosine:
         _, cosine = service._search.similar_notes(1, 20, 0.0)[0]
         assert service.compute_for_note(1) == 0
         assert _rows() == []
-        # Кандидат виден ленивому уровню — порог связи строже поискового.
+        # The candidate is visible to the lazy level — the link threshold is stricter than the search one.
         assert service._search.similar_notes(1, 20, 0.50)[0][0] == 2
         assert cosine < 0.70
 
 
 class TestEntities:
-    """Вид `entities`: общие значимые слова title+summary."""
+    """The `entities` kind: the common significant words of title+summary."""
 
     def test_two_shared_words_make_a_link(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """2 общих значимых слова → связь; `score` = общих / max(слов_a, слов_b)."""
+        """2 common significant words → a link; `score` = common / max(words_a, words_b)."""
         _seed(
             dim8,
             [
-                # Вектора нет: пул `entities` — FTS, KNN не нужен.
+                # No vector: the `entities` pool is FTS, the KNN is not needed.
                 (1, "Архитектура решений", "исходный текст", "", None, None),
                 (2, "Архитектура системы", "второй текст", "решений", None, None),
                 (3, "Архитектура системы", "третий текст", "сводка", None, None),
             ],
         )
         assert _links(monkeypatch).compute_for_note(1) == 1
-        # Общие: «архитектура» + «решений» (2 из 3 слов кандидата).
+        # Common: two of the three candidate words are shared with the note.
         assert _rows() == [(1, 2, "entities", pytest.approx(2 / 3, abs=1e-6))]
 
     def test_one_shared_word_is_not_a_link(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """1 общее слово < LINK_ENTITIES_MIN_COMMON (2) — связи нет."""
+        """1 common word < LINK_ENTITIES_MIN_COMMON (2) — no link."""
         _seed(
             dim8,
             [
@@ -203,11 +206,12 @@ class TestEntities:
     def test_short_and_stop_words_do_not_participate(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Слова < LINK_ENTITIES_MIN_WORD_CHARS и стоп-слова не считаются общими.
+        """The words shorter than LINK_ENTITIES_MIN_WORD_CHARS and the stop words are not counted as common.
 
-        Источник и кандидат делят 5 коротких/стоп-слов и 2 значимых: связь
-        возникает ровно по значимым (score = 1.0), а короткие и стоп-слова
-        счёт не меняют — иначе третий кандидат (только они) тоже дал бы связь.
+        The source and the candidate share 5 short/stop words and 2
+        significant ones: the link arises exactly by the significant words
+        (score = 1.0), and the short and stop words do not change the count —
+        otherwise the third candidate (only those) would also give a link.
         """
         _seed(
             dim8,
@@ -239,18 +243,18 @@ class TestEntities:
             ],
         )
         assert _links(monkeypatch).compute_for_note(1) == 1
-        # Общие значимые: «полностью» + «механически» (2 из 4); короткие
-        # («этот», «план», «тут») и стоп-слова («только», «можно») не считаются.
+        # Common significant: two of the four significant words; the short ones
+        # and the stop words are not counted.
         assert _rows() == [(1, 2, "entities", pytest.approx(0.5, abs=1e-6))]
 
 
 class TestMention:
-    """Вид `mention`: название другой заметки встречается в title/text этой."""
+    """The `mention` kind: the title of another note occurs in the title/text of this one."""
 
     def test_title_in_text_makes_a_link(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Название другой заметки в тексте → связь, `score` = NULL."""
+        """The title of another note in the text → a link, `score` = NULL."""
         _seed(
             dim8,
             [
@@ -273,7 +277,7 @@ class TestMention:
     def test_short_title_is_not_a_candidate(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Название короче 3 символов (предел триграммы) связью не становится."""
+        """A title shorter than 3 chars (the trigram limit) does not become a link."""
         _seed(
             dim8,
             [
@@ -287,7 +291,7 @@ class TestMention:
     def test_id_reference_is_not_a_link(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Упоминание по `id` (#4) связью не становится — правило про название."""
+        """A mention by `id` (#4) does not become a link — the rule is about the title."""
         _seed(
             dim8,
             [
@@ -295,19 +299,19 @@ class TestMention:
                 (4, "Отдельная заметка", "четвёртый текст", "", None, None),
             ],
         )
-        # Кандидат в пуле (общее слово «заметка»), но название в тексте не
-        # встречается: `mention` не срабатывает, `entities` — только 1 общее слово.
+        # The candidate is in the pool (one common word), but its title is
+        # not in the text: `mention` does not fire, `entities` — only 1 common word.
         assert _links(monkeypatch).compute_for_note(1) == 0
         assert _rows() == []
 
 
 class TestKindPriority:
-    """Приоритет вида на пару: mention > entities > cosine, одна строка на пару."""
+    """The kind priority for a pair: mention > entities > cosine, one row per pair."""
 
     def test_mention_wins_over_cosine(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Обе связи есть — хранится `mention` с score NULL, строка одна."""
+        """Both links exist — `mention` is stored with a NULL score, one row."""
         _seed(
             dim8,
             [
@@ -321,7 +325,7 @@ class TestKindPriority:
     def test_entities_wins_over_cosine(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Совпали entities и cosine — побеждает entities (score ≠ косинус)."""
+        """The entities and the cosine coincide — entities wins (the score ≠ the cosine)."""
         _seed(
             dim8,
             [
@@ -335,7 +339,7 @@ class TestKindPriority:
     def test_all_three_rules_give_one_row(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Совпали все три правила — ровно одна строка, вид `mention`."""
+        """All three rules coincide — exactly one row, the kind `mention`."""
         _seed(
             dim8,
             [
@@ -362,12 +366,12 @@ class TestKindPriority:
 
 
 class TestStorage:
-    """Хранение: канонический порядок, идемпотентность, отсечения, маркер."""
+    """Storage: the canonical order, the idempotency, the exclusions, the marker."""
 
     def test_pair_is_stored_in_canonical_order(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Пара хранится как note_a < note_b, даже когда расчёт идёт по большей."""
+        """The pair is stored as note_a < note_b, even when the calculation goes by the larger one."""
         _seed(
             dim8,
             [
@@ -381,7 +385,7 @@ class TestStorage:
     def test_recompute_is_idempotent_and_refreshes_marker(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Повторный расчёт не плодит строк и переписывает маркер `links_at`."""
+        """A repeated calculation does not spawn rows and rewrites the `links_at` marker."""
         _seed(
             dim8,
             [
@@ -397,17 +401,18 @@ class TestStorage:
 
         _set_links_at(1, "2000-01-01T00:00:00Z")
         assert service.compute_for_note(1) == 1
-        assert _rows() == first_rows  # ни новых строк, ни дублей
+        assert _rows() == first_rows  # neither new rows nor duplicates
         assert _links_at(1) != "2000-01-01T00:00:00Z"
 
     def test_stale_rows_are_replaced(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Строки заметки перезаписываются целиком: устаревшая пара исчезает.
+        """The rows of the note are overwritten completely: the stale pair disappears.
 
-        Сосед уже посчитан (маркер `links_at` проставлен) — судьбу пары решает
-        пересчёт этой заметки. Ждущий сосед (`links_at IS NULL`) пару бы
-        сохранил (решение гейта 2A) — это отдельный сценарий, см. ниже.
+        The neighbour is already calculated (the `links_at` marker is set) —
+        the fate of the pair is decided by the recalculation of this note. A
+        waiting neighbour (`links_at IS NULL`) would have saved the pair (the
+        2A gate decision) — that is a separate scenario, see below.
         """
         _seed(
             dim8,
@@ -428,7 +433,7 @@ class TestStorage:
     def test_soft_deleted_candidate_is_excluded(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Soft-deleted заметка (даже с близким вектором) в связи не идёт."""
+        """A soft-deleted note (even with a close vector) does not go into a link."""
         _seed(
             dim8,
             [
@@ -442,7 +447,7 @@ class TestStorage:
     def test_own_namespace_is_not_cut_off_at_compute(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Отсечение «своего» узла — при выдаче (arch §3.5), не при расчёте."""
+        """The exclusion of the "own" node happens at the issuance (arch §3.5), not at the calculation."""
         _seed(
             dim8,
             [
@@ -450,7 +455,7 @@ class TestStorage:
                 (2, "Сосед", "второй текст", "", _vec(0.90), None),
             ],
         )
-        with session(dim8) as conn:  # одна пара — один узел
+        with session(dim8) as conn:  # one pair — one node
             conn.execute("UPDATE notes SET namespace = 'work' WHERE id IN (1, 2)")
         assert _links(monkeypatch).compute_for_note(1) == 1
         assert _pairs() == {(1, 2)}
@@ -458,7 +463,7 @@ class TestStorage:
     def test_trashed_source_keeps_rows(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Расчёт по trash-заметке — 0 и без изменений: строки связей живут."""
+        """The calculation over a trash note — 0 and without changes: the link rows stay alive."""
         _seed(
             dim8,
             [
@@ -478,27 +483,29 @@ class TestStorage:
     def test_unknown_note_gives_zero(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Несуществующий id — 0 без ошибки и без строк."""
+        """A non-existent id — 0 without an error and without rows."""
         assert _links(monkeypatch).compute_for_note(999) == 0
         assert _rows() == []
 
 
 class TestDeterministicPairs:
-    """Решение гейта 2A: вид пары объединяется по приоритету, пару не теряем.
+    """The 2A gate decision: the kind of the pair is merged by the priority, the pair is not lost.
 
-    Вид пары — не «последний пересчёт», а максимум по приоритету (mention >
-    entities > cosine); пару, которую сама заметка больше не находит, но
-    подтверждает вторая сторона (или сосед ждёт своего пересчёта), пересчёт
-    не удаляет. Итог не зависит от порядка обхода очереди.
+    The kind of the pair is not the "last recalculation" but the maximum by
+    the priority (mention > entities > cosine); a pair that the note itself no
+    longer finds, but the second side confirms (or the neighbour waits for its
+    own recalculation), is not deleted by the recalculation. The result does
+    not depend on the order of the queue traversal.
     """
 
     def test_kind_is_not_downgraded_on_neighbour_recompute(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Вид пары не понижается при пересчёте второй заметки.
+        """The kind of the pair is not downgraded by the recalculation of the second note.
 
-        Заметка 1 находит соседа как `mention` (высший приоритет), а пересчёт
-        заметки 2 дал бы только `entities` — объединение сохраняет `mention`.
+        Note 1 finds the neighbour as `mention` (the highest priority), while
+        the recalculation of note 2 would give only `entities` — the merge
+        keeps `mention`.
         """
         _seed(
             dim8,
@@ -511,16 +518,17 @@ class TestDeterministicPairs:
         assert service.compute_for_note(1) == 1
         assert _rows() == [(1, 2, "mention", None)]
         assert service.compute_for_note(2) == 1
-        assert _rows() == [(1, 2, "mention", None)]  # не понизился до entities
+        assert _rows() == [(1, 2, "mention", None)]  # not downgraded to entities
 
     def test_pair_confirmed_by_second_side_survives(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Пару, которую подтверждает вторая сторона, пересчёт первой не теряет.
+        """A pair confirmed by the second side is not lost by the recalculation of the first one.
 
-        Пару создаёт заметка 2 (`mention`: её текст содержит название заметки 1);
-        заметка 1 такой связи сама не находит (вектора далеки, общих слов нет),
-        но сосед её подтверждает — пара остаётся.
+        The pair is created by note 2 (`mention`: its text contains the title
+        of note 1); note 1 does not find such a link by itself (the vectors are
+        far, there are no common words), but the neighbour confirms it — the
+        pair stays.
         """
         _seed(
             dim8,
@@ -530,15 +538,15 @@ class TestDeterministicPairs:
             ],
         )
         service = _links(monkeypatch)
-        assert service.compute_for_note(2) == 1  # пару создаёт вторая сторона
+        assert service.compute_for_note(2) == 1  # the second side creates the pair
         assert _rows() == [(1, 2, "mention", None)]
         assert service.compute_for_note(1) == 1
-        assert _rows() == [(1, 2, "mention", None)]  # подтверждение соседа сохранило
+        assert _rows() == [(1, 2, "mention", None)]  # the neighbour confirmation kept it
 
     def test_pair_confirmed_by_nobody_is_deleted(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Устаревшую пару, не подтверждённую ни одной стороной, удаляем."""
+        """A stale pair not confirmed by either side is deleted."""
         _seed(
             dim8,
             [
@@ -547,7 +555,7 @@ class TestDeterministicPairs:
             ],
         )
         _set_links_at(1, "2026-01-01T00:00:00Z")
-        _set_links_at(2, "2026-01-01T00:00:00Z")  # сосед уже посчитан, не ждёт
+        _set_links_at(2, "2026-01-01T00:00:00Z")  # the neighbour is already calculated, it does not wait
         with session(dim8) as conn:
             conn.execute(
                 "INSERT INTO links (note_a, note_b, kind, score) "
@@ -559,9 +567,10 @@ class TestDeterministicPairs:
     def test_pair_is_kept_while_neighbour_waits(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Пару сохраняем, пока сосед ждёт пересчёта (`links_at IS NULL`).
+        """We keep the pair while the neighbour waits for its recalculation (`links_at IS NULL`).
 
-        Судьбу такой пары решит пересчёт соседа; сейчас её терять нельзя.
+        The fate of such a pair will be decided by the recalculation of the
+        neighbour; it must not be lost now.
         """
         _seed(
             dim8,
@@ -570,7 +579,7 @@ class TestDeterministicPairs:
                 (2, "Заметка B", "второй отдельный текст", "", _vec(0.10), None),
             ],
         )
-        _set_links_at(1, "2026-01-01T00:00:00Z")  # у соседа 2 маркер пуст
+        _set_links_at(1, "2026-01-01T00:00:00Z")  # the marker of the neighbour 2 is empty
         with session(dim8) as conn:
             conn.execute(
                 "INSERT INTO links (note_a, note_b, kind, score) "
@@ -582,7 +591,7 @@ class TestDeterministicPairs:
     def test_outcome_is_independent_of_recompute_order(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Пересчёт в двух порядках даёт одинаковый вид пары (детерминизм)."""
+        """The recalculation in two orders gives the same kind of the pair (determinism)."""
         _seed(
             dim8,
             [
@@ -599,14 +608,15 @@ class TestDeterministicPairs:
         _clear_links()
         service.compute_for_note(2)
         service.compute_for_note(1)
-        assert _rows() == first  # порядок обхода очереди не влияет на итог
+        assert _rows() == first  # the order of the queue traversal does not affect the result
 
     def test_repeated_recompute_keeps_a_single_row(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Идемпотентность сохранена: повторный пересчёт не плодит строк.
+        """The idempotency is kept: a repeated recalculation does not spawn rows.
 
-        Пара проходит и через собственную находку, и через подтверждение соседа.
+        A pair passes both through its own finding and through the
+        confirmation of the neighbour.
         """
         _seed(
             dim8,
@@ -623,7 +633,7 @@ class TestDeterministicPairs:
 
 
 class TestPurgeOrphans:
-    """`purge_orphans` — гигиена строк физически удалённых заметок."""
+    """`purge_orphans` — the hygiene of the rows of the physically deleted notes."""
 
     def test_orphan_row_is_deleted_and_normal_rows_kept(
         self, dim8: Settings, monkeypatch: pytest.MonkeyPatch
@@ -649,7 +659,7 @@ class TestPurgeOrphans:
 
 
 class TestMarkerResets:
-    """Сброс `links_at` в `NoteService` возвращает заметку в очередь расчёта."""
+    """The reset of `links_at` in `NoteService` returns the note to the calculation queue."""
 
     @pytest.fixture
     def notes(self, dim8: Settings) -> NoteService:
@@ -658,7 +668,7 @@ class TestMarkerResets:
     def test_compute_sets_marker(
         self, dim8: Settings, notes: NoteService, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Расчёт проставляет маркер (даже когда связей не нашлось)."""
+        """The calculation sets the marker (even when no links were found)."""
         note_id = notes.save("заметка про сервер и реестр")["id"]
         assert _links_at(note_id) is None
         assert _links(monkeypatch).compute_for_note(note_id) == 0
@@ -675,7 +685,7 @@ class TestMarkerResets:
     def test_title_update_resets_marker(
         self, dim8: Settings, notes: NoteService
     ) -> None:
-        """Название меняет и вектор, и правила entities/mention — маркер сброшен."""
+        """The title changes both the vector and the entities/mention rules — the marker is reset."""
         note_id = notes.save("заметка про сервер и реестр")["id"]
         _set_links_at(note_id, "2026-01-01T00:00:00Z")
         notes.update(note_id, title="Новое название заметки")
@@ -692,7 +702,7 @@ class TestMarkerResets:
     def test_namespace_move_keeps_marker(
         self, dim8: Settings, notes: NoteService
     ) -> None:
-        """Переезд между узлами маркер не сбрасывает: связи не от узла зависят."""
+        """A move between the nodes does not reset the marker: the links do not depend on the node."""
         NamespaceService(dim8).create("work", "Рабочие заметки.")
         note_id = notes.save("заметка про сервер и реестр")["id"]
         _set_links_at(note_id, "2026-01-01T00:00:00Z")

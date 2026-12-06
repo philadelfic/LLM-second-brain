@@ -1,9 +1,9 @@
-"""REST-ручки оператора структуры (Фаза 10, Шаг 6): /namespaces CRUD + merge.
+"""REST handlers of the structure operator (Phase 10, Step 6): /namespaces CRUD + merge.
 
-Структурные ручки — REST, НЕ в MCP (§5.7: клиент-модели не рулят структурой).
-Ошибки: 404 — узел не найден, 409 — защита/конфликт (default, merge в себя,
-корень с детьми, занятый путь), 422 — валидация пути/описания. Прежние
-REST-контракты (/notes, /search, /health) — байт-в-байт (их тесты не правятся).
+The structural handlers are REST, NOT in MCP (§5.7: client models do not manage the structure).
+Errors: 404 — the node is not found, 409 — protection/conflict (default, merge into itself,
+a root with children, an occupied path), 422 — path/description validation. The previous
+REST contracts (/notes, /search, /health) — byte-for-byte (their tests are not touched).
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _seed_note(settings, namespace: str, hint_path=None) -> int:
 
 
 def _seed_trigger_group(settings, domain: str, slug: str, count: int) -> None:
-    """Прямые INSERT: default-заметки с готовой разметкой (вход агрегации)."""
+    """Direct INSERTs: default notes with ready markup (input of the aggregation)."""
     with sqlite3.connect(settings.db_path) as conn:
         for i in range(count):
             conn.execute(
@@ -63,15 +63,15 @@ def _seed_trigger_group(settings, domain: str, slug: str, count: int) -> None:
 class TestAuthAndList:
     def test_namespaces_requires_token(self, client: TestClient) -> None:
         response = client.get("/namespaces")
-        assert response.status_code == 401  # Bearer на всё, кроме /health (NFR-2)
+        assert response.status_code == 401  # Bearer for everything except /health (NFR-2)
 
     def test_list_returns_nodes_and_candidates(
         self, client: TestClient, token: str
     ) -> None:
-        # Только корень work (лист work/subo не создаём — иначе группа
-        # перестала бы быть кандидатом: узел уже есть).
+        # Only the work root (we do not create the work/subo leaf — otherwise the group
+        # would stop being a candidate: the node already exists).
         _create_node(client, token, "work", "Рабочие заметки.")
-        # Seeded триггерная группа → candidates в выдаче (US-9).
+        # Seeded trigger group → candidates in the output (US-9).
         settings = get_settings()
         _seed_trigger_group(settings, "work", "subo", 15)
         response = client.get("/namespaces", headers=_headers(token))
@@ -103,8 +103,8 @@ class TestCreate:
             "/namespaces", json={"path": "work", "description": "Ещё раз."},
             headers=_headers(token),
         )
-        assert duplicate.status_code == 409  # путь занят
-        # Кириллица без латинских символов не нормализуется в слаг.
+        assert duplicate.status_code == 409  # path is occupied
+        # Cyrillic without Latin characters is not normalized into a slug.
         cyrillic = client.post(
             "/namespaces", json={"path": "привет мир", "description": "Не слаг."},
             headers=_headers(token),
@@ -115,7 +115,7 @@ class TestCreate:
             json={"path": "misc", "description": "Первое. Второе. Третье."},
             headers=_headers(token),
         )
-        assert long_desc.status_code == 422  # контракт ≤2 предложений
+        assert long_desc.status_code == 422  # contract ≤2 sentences
 
 
 class TestPatch:
@@ -147,7 +147,7 @@ class TestPatch:
             row = conn.execute(
                 "SELECT namespace, vector_status FROM notes WHERE id = ?", (note_id,)
             ).fetchone()
-        assert row["namespace"] == "biz/subo"  # ребёнок переехал вместе с корнем
+        assert row["namespace"] == "biz/subo"  # the child moved along with the root
         assert row["vector_status"] == "pending"
 
     def test_default_protected_and_404(self, client: TestClient, token: str) -> None:
@@ -163,12 +163,12 @@ class TestPatch:
     def test_operator_update_survives_restart(
         self, client: TestClient, token: str
     ) -> None:
-        """Правка описания `default` переживает рестарт (№34, 3.2.0).
+        """Editing the `default` description survives a restart (№34, 3.2.0).
 
-        Миграция доводит RU-дефолт до EN ровно один раз и только при точном
-        совпадении текста, поэтому ручная правка оператора не затирается —
-        и после повторного `init_db` (рестарт) остаётся на месте. Штамп при
-        этом ставится (одноразовость).
+        The migration brings the RU default to EN exactly once and only on an exact
+        text match, so a manual operator edit is not overwritten —
+        and after a repeated `init_db` (restart) it stays in place. The stamp is
+        still set (one-time behavior).
         """
         settings = get_settings()
         edited = "Личные заметки без домена."
@@ -179,8 +179,8 @@ class TestPatch:
         )
         assert response.status_code == 200
         assert response.json()["description"] == edited
-        # Рестарт без штампа (как у БД предыдущей версии): миграция обязана
-        # пройти, увидеть правку оператора и ничего не поменять.
+        # Restart without the stamp (like a DB of the previous version): the migration must
+        # run, see the operator's edit and change nothing.
         with session(settings) as conn, transaction(conn):
             conn.execute("DELETE FROM meta WHERE key = ?", (DEFAULT_DESCRIPTION_META_KEY,))
         init_db(settings)
@@ -234,11 +234,11 @@ class TestMergeAndDelete:
         assert client.post(
             "/namespaces/work/subo/merge", json={"into": "work/subo"},
             headers=_headers(token),
-        ).status_code == 409  # в себя
+        ).status_code == 409  # into itself
         assert client.post(
             "/namespaces/work/merge", json={"into": "misc"},
             headers=_headers(token),
-        ).status_code == 409  # корень — только листья
+        ).status_code == 409  # a root — leaves only
         assert client.post(
             "/namespaces/ghost/merge", json={"into": "work"},
             headers=_headers(token),

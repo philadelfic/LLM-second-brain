@@ -1,0 +1,49 @@
+{
+  "pair_chars": 2000,
+  "note_limit": 2000,
+  "measured_on": "c6f32c6 (dev, the untouched code of the release 3.10.0)",
+  "what": "The baseline of merge/split: the number of model calls, the validity outcome and the coverage of the pair 2000 + 2000. The reference of the transition period (spec 6.11) for the surface P-18.",
+  "scenarios": [
+    {
+      "scenario": "merge_valid",
+      "model_calls": {
+        "merge": 1
+      },
+      "outcome": "ok",
+      "rounds": 1,
+      "coverage": 1.0,
+      "coverage_kind": "merge_coverage"
+    },
+    {
+      "scenario": "merge_incomplete",
+      "model_calls": {
+        "merge": 2
+      },
+      "outcome": "incomplete",
+      "rounds": 2,
+      "coverage": 0.7556,
+      "coverage_kind": "merge_coverage"
+    },
+    {
+      "scenario": "split_valid",
+      "model_calls": {
+        "split": 1,
+        "title": 2
+      },
+      "outcome": "ok",
+      "rounds": 1,
+      "coverage": 1.0,
+      "coverage_kind": "facts_coverage"
+    },
+    {
+      "scenario": "split_incomplete",
+      "model_calls": {
+        "split": 2
+      },
+      "outcome": "incomplete",
+      "rounds": 2,
+      "coverage": 0.1154,
+      "coverage_kind": "facts_coverage"
+    }
+  ]
+}

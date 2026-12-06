@@ -1,59 +1,17 @@
-"""LSBN-D-13: the tolerant extraction of merge/split parts (live flint answers)."""
+"""The checks of the merge/split answers (the facts coverage, the prompts).
+
+Release 3.10.0 (LSBN-S-21): the JSON contract of the parts is gone with the mode
+that selected it - the merge/split answers are the free text with the delimiter
+line (`parts-by-delimiter`), so the tolerant JSON extraction of the parts is
+gone with it. The live checks of this file stay: the coverage of the hard
+facts, the prompts of the operations and the verdict of the judge.
+"""
+
+from __future__ import annotations
 
 import pytest
 
-from app.services.summary import SummaryError, SummaryService
-
-
-def _parts(answer):
-    return SummaryService._extract_json(answer)
-
-
-def test_plain_object():
-    got = _parts('{"parts": [{"title": "t", "text": "x"}]}')
-    assert got == {"parts": [{"title": "t", "text": "x"}]}
-
-
-def test_code_fence():
-    answer = '```json\n{"parts": [{"title": "t", "text": "x"}]}\n```'
-    assert _parts(answer)["parts"][0]["text"] == "x"
-
-
-def test_trailing_prose_with_braces():
-    # the live case: the object is followed by reasoning that contains braces
-    answer = (
-        '{"parts": [{"title": "t", "text": "x"}]}\n'
-        "Note: I merged {both} texts and kept {all} facts."
-    )
-    assert _parts(answer)["parts"][0]["title"] == "t"
-
-
-def test_two_objects_in_a_row():
-    answer = (
-        '{"parts": [{"title": "first", "text": "1"}]}\n'
-        '{"parts": [{"title": "second", "text": "2"}]}'
-    )
-    assert _parts(answer)["parts"][0]["title"] == "first"
-
-
-def test_bare_array_is_wrapped():
-    answer = '[{"title": "t", "text": "x"}]'
-    assert _parts(answer) == {"parts": [{"title": "t", "text": "x"}]}
-
-
-def test_raw_quotes_inside_value():
-    answer = '{"parts": [{"title": "t", "text": "the .113 "primary" slot"}]}'
-    assert "primary" in _parts(answer)["parts"][0]["text"]
-
-
-def test_brace_inside_string_does_not_break_scan():
-    answer = '{"parts": [{"title": "t", "text": "cfg {a: 1} stays"}]}'
-    assert _parts(answer)["parts"][0]["text"] == "cfg {a: 1} stays"
-
-
-def test_garbage_still_refused():
-    with pytest.raises(SummaryError):
-        _parts("I cannot do that.")
+from app.services.summary import SummaryService
 
 
 class _Settings:
@@ -69,10 +27,10 @@ def test_size_hint_counts_parts():
     assert "5000" in hint
 
 
-# --- LSBN-D-13, решение О. 11.11.2026: одна заметка = один факт --------
+# --- LSBN-D-13, the author's decision 11.11.2026: one note = one fact --------
 
 def _facts(text, parts):
-    from app.services.summary import facts_coverage
+    from app.services.parts_contract import facts_coverage
 
     return facts_coverage(text, parts)
 
@@ -104,7 +62,7 @@ def test_split_uses_fact_check_not_word_check():
     assert "5000" in prompt
 
 
-# --- вердикт судьи по нарезке (решение О. 11.11.2026) -------------------
+# --- the judge's verdict on the split (the author's decision 11.11.2026) -------------------
 
 def _judge_with(answer):
     import httpx
@@ -112,7 +70,7 @@ def _judge_with(answer):
     from app.services.judge import JudgeService
     from tests.test_summary_service import make_settings
 
-    class _MP:  # минимальная замена monkeypatch: настройки по умолчанию
+    class _MP:  # a minimal monkeypatch replacement: the default settings
         def setenv(self, *_a, **_k):
             pass
 
@@ -137,8 +95,6 @@ def test_verify_split_reports_missing():
 
 
 def test_verify_split_rejects_garbage():
-    import pytest
-
     from app.services.judge import JudgeError
 
     judge = _judge_with("ну не знаю")
@@ -147,7 +103,7 @@ def test_verify_split_rejects_garbage():
 
 
 def test_facts_coverage_folds_number_separators():
-    """«5 000» и «5000» — один и тот же факт (живой случай покрытия 0.72)."""
+    """«5 000» and «5000» are the same fact (a live coverage case 0.72)."""
     source = "Лимит 5000 символов, таймаут 3600 с"
     parts = ["Лимит 5 000 символов", "таймаут 3 600 с"]
     assert _facts(source, parts) == 1.0
@@ -162,10 +118,10 @@ def test_split_prompt_forbids_fragments():
 
 
 def test_split_verdict_prompt_judges_facts_only():
-    """Судья судит только потерю фактов, а не форму нарезки (живой замер 12.11).
+    """The judge judges only the loss of facts, not the form of the split (live measurement 12.11).
 
-    Дословная нарезка (тот же текст, ничего не потеряно) получала FRAGMENTS —
-    придирка к форме блокировала любую нарезку длинной заметки.
+    A verbatim split (the same text, nothing lost) got FRAGMENTS —
+    nitpicking the form blocked any split of a long note.
     """
     from app.services.judge import SPLIT_VERDICT_SYSTEM
 

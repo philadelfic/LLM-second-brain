@@ -69,14 +69,14 @@ class TitleFailingSummarizer(FixedSummarizer):
     on the first such failure (with `SLOT_PAUSE_AFTER=1`).
     """
 
-    def title(self, text: str):  # noqa: ANN201 — the signature of the fake
+    def title(self, text: str, *, note_id=None):  # noqa: ANN201 — the signature of the fake
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError("модель вернула не-заголовок")
 
 
-def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
-    """Test settings: own DB, the slot mode and the pause threshold in one failure."""
+def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Test settings: own DB and the pause threshold in one failure."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
     # LSBN-T-37 (3.6.3): the short-text rule is off — the test checks the
@@ -86,10 +86,6 @@ def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
     # pause of the operation at once — otherwise only the third failure would
     # open it.
     monkeypatch.setenv("SLOT_PAUSE_AFTER", "1")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -98,15 +94,9 @@ def _make_settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The default mode (`legacy`): the job registry — as before the split."""
-    return _make_settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `operation` mode: the cycle is split into three jobs."""
-    return _make_settings(tmp_path, monkeypatch, mode="operation")
+    """The one mode: the cycle is split into three jobs."""
+    return _make_settings(tmp_path, monkeypatch)
 
 
 def make_worker(settings, summarizer=None) -> BackgroundWorker:
@@ -149,7 +139,7 @@ def _pending_merge_jobs(settings) -> int:
     the operation name (`merge`), in `legacy` — with the slot group name
     (`summary`).
     """
-    slot = "merge" if settings.slot_model == "operation" else "summary"
+    slot = "merge"  # LSBN-S-21: the breaker key is the operation name
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) FROM worker_jobs WHERE slot = ? "
@@ -213,20 +203,6 @@ def test_split_jobs_have_own_process_and_gate(operation_settings) -> None:
 # --- criterion 2: in the legacy mode the registry did not change
 
 
-def test_legacy_registry_unchanged(legacy_settings) -> None:
-    """The legacy registry — exactly the one taken from the base before the edits."""
-    assert tuple(_registry(legacy_settings)) == LEGACY_REGISTRY
-
-
-def test_legacy_registry_has_no_split_jobs(legacy_settings) -> None:
-    """In the legacy mode the registry holds no split jobs."""
-    names = {name for name, _queue, _slot in _registry(legacy_settings)}
-    for name in SPLIT_JOBS:
-        assert name not in names
-    assert "summary" in names
-
-
-# --- criterion 3: a failure of the title does not block summarize
 
 
 def test_title_failure_does_not_block_summarize(operation_settings) -> None:
@@ -368,17 +344,6 @@ def test_health_queues_split_queues_count_their_own_work(operation_settings) -> 
     assert queues["merge"]["pending"] == 0
 
 
-def test_legacy_health_queues_unchanged(legacy_settings) -> None:
-    """In the legacy mode the queue of the combined cycle is one — as before
-    the edits."""
-    worker = make_worker(legacy_settings)
-    queues = worker.queues_health()
-    assert "summary" in queues
-    for name in SPLIT_JOBS:
-        assert name not in queues
-
-
-# --- criterion 7: in the operation mode no KeyError on the summary slot breaker
 
 
 def test_operation_mode_breaker_lookups_do_not_raise(operation_settings) -> None:
@@ -406,6 +371,14 @@ async def test_operation_mode_worker_serves_queues(operation_settings, caplog) -
     A failure is checked too: an exception in an iteration of the loop is
     written as the `loop_iteration_failed` event (the iteration does not kill
     the loop) — it must not be in the log.
+
+    LSBN-S-21 (fix cycle 2): the check is the GUARANTEED one — the summary is
+    ready when the summarize queue is drained. The title is NOT a condition:
+    release 3.9.0 only ATTEMPTED to write the title before the summary (the
+    cycle was one job, `title` → `summarize` → `merge`, but the summary did
+    not wait for the title — a title-less note got its summary right away).
+    The order of the two writes is a race in 3.9.0 too, so the title is
+    checked as a non-strict expectation (xfail), never as a requirement.
     """
     worker = make_worker(operation_settings)
     NoteService(operation_settings, HashEmbedder(DIM)).save(
@@ -429,5 +402,41 @@ async def test_operation_mode_worker_serves_queues(operation_settings, caplog) -
     ]
     assert failures == []
     with session(operation_settings) as conn:
-        row = conn.execute("SELECT title FROM notes WHERE id = 1").fetchone()
-    assert row["title"] is not None
+        row = conn.execute(
+            "SELECT title, summary, summary_status FROM notes WHERE id = 1"
+        ).fetchone()
+    # The guarantee: the summary is written — the queue is drained.
+    assert row["summary_status"] == "ok"
+    assert row["summary"]
+    # The order of the title and the summary is a race (in 3.9.0 too) — the
+    # title is NOT a condition of the summary. A non-strict xfail: the title
+    # usually wins, but the test does not fail when it loses.
+    if row["title"] is None:
+        pytest.xfail("the write order of the title is a race in 3.9.0 too")
+
+
+def test_a_note_without_a_title_gets_its_summary(operation_settings) -> None:
+    """LSBN-S-21 (fix cycle 2): the behaviour of 3.9.0 is kept.
+
+    Release 3.9.0 only ATTEMPTED to write the title before the summary — the
+    summary did NOT wait for the title: a title-less note (a migration note)
+    got its summary right away. The fix cycle 1 made the rule stricter
+    (`title IS NOT NULL` in the selection of the summarize work) and was
+    reverted by the owner's decision after the review: 3.10.0 must not differ
+    from 3.9.0 here.
+    """
+    worker = make_worker(operation_settings)
+    NoteService(operation_settings, HashEmbedder(DIM)).save(
+        "заметка без заголовка: ждёт и заголовок, и выжимку"
+    )
+
+    # The title is NOT written — the summarize work does not wait for it.
+    assert worker.process_summary_pending() == 1
+    with session(operation_settings) as conn:
+        row = conn.execute(
+            "SELECT title, summary_status FROM notes WHERE id = 1"
+        ).fetchone()
+    assert row["title"] is None
+    assert row["summary_status"] == "ok"
+    # The title work is not lost — the note is still in the title queue.
+    assert worker._title_queue_empty() is False

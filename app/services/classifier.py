@@ -24,20 +24,24 @@
     Invoked only by the background worker after summarizing a default note
     (sequentially, not in parallel — ollama_slot serializes calls to one
     base_url). Failure — `ClassificationError`: the note stays in default,
-    `classified_at` is not set, a retry comes after `memory_update` (anti-looping
-    §5.7). `last_attempt_ok` — like the summarizer (NFR-4, /health).
+    `classified_at` is not set. A repair-cycle quarantine (the invalid answers
+    did not converge, runaway, timeout) carries the `RepairOutcome` and the
+    worker freezes the note/task for attention — the work waits for a human;
+    other failures leave the note a candidate of the next run.
+    `last_attempt_ok` — like the summarizer (NFR-4, /health).
 
-    The single hint path (`hint_path`) is validated via the registry's
-    `validate_path` (slugs of latin-digits-hyphen, 1..3 segments, nesting under
-    `default/...` forbidden); a violation — invalid tagging →
-    `ClassificationError`, the note stays in default (a retry after update).
+    Release 3.10.0 (P-20): the generative path goes through the shared
+    `repair()` cycle with the `classify` validator (spec 6.2): an invalid answer
+    becomes a claim in the same thread, a quarantine is `ClassificationError`
+    carrying the `RepairOutcome`. `known_paths` of the validator is the same
+    node list the prompt is built from.
 
-    Prompt: the user message carries the known nodes (path: description) —
-    "if an existing one fits, use it; if specific and nothing fits — a new slug
-    (latin-digits-hyphen); generic — null". Slug consistency grows together with
-    the list of known nodes. The text comes from the prompt registry (Phase 11,
-    decision #7): `classifier_system` is a baked-in constant, never created by
-    files.
+    Prompt: the user message carries the known nodes (path: description); the
+    answer must take the path VERBATIM from that list — a path outside the
+    list is a claim, a new slug is NOT a valid answer (spec 6.2; the ruling
+    of 26.11: no new-slug freedom); generic — null. The text comes from the
+    prompt registry (Phase 11, decision #7): `classifier_system` is a
+    baked-in constant, never created by files.
 
     Unit tests — transport without the network: `transport` accepts
     httpx.MockTransport or a handler (passed into the slot's LLMClient).
@@ -45,7 +49,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -57,8 +60,17 @@ from app.config import Settings
 from app.services.decision import SLOT_DECISION, DecisionService, DecisionUnavailable
 from app.services.llm_client import CHECK_OK, ChatMeta, LLMClient, LLMError, SlotSpec
 from app.services.namespaces import NamespaceService, NamespaceValidationError
+from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
+from app.services.repair import (
+    STATUS_OK,
+    RepairError,
+    RepairOutcome,
+    outcome_for,
+    repair,
+)
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
+from app.services.validators import ValidationContext, Violation
 
 # Call parameters not configurable via env (ARCH §4.7): a small JSON-tagging
 # budget; think:false — an explicit no-reasoning switch (faster). #49: this is
@@ -89,7 +101,8 @@ class ClassificationError(RuntimeError):
             `outcome` — the single call-outcome type of a slot (#39, arch §6.4): a
             client failure — `classify_llm_error`; "marker/structure/JSON not found" —
             explicitly `OFF_CONTRACT` (the default). The worker writes the outcome
-            to the journal.
+            to the journal. Release 3.10.0 (P-20): `repair` — the whole outcome of the
+            repair cycle (rounds, stop reason, the last violation) on a quarantine.
     """
 
     def __init__(
@@ -98,12 +111,61 @@ class ClassificationError(RuntimeError):
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
         meta: ChatMeta | None = None,
+        repair: RepairOutcome | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
         # Metadata of a completed call (#49): a failure after the model's response
         # (tagging not parsed) carries them to the worker.
         self.meta = meta
+        # P-20: the quarantine of the repair cycle travels as one object.
+        self.repair = repair
+
+    @property
+    def stop_reason(self) -> str | None:
+        """The stop reason of the repair quarantine (None — no quarantine).
+
+        The flat view of `self.repair` (the fix-cycle 1 review, N-1): the
+        worker reads it the same way it reads `SummaryError.stop_reason`.
+        """
+        return self.repair.stop_reason if self.repair is not None else None
+
+    @property
+    def violation(self) -> Violation | None:
+        """The last violation of the quarantine (None — no quarantine)."""
+        if self.repair is None or not self.repair.violations:
+            return None
+        return self.repair.violations[0]
+
+    @property
+    def rounds(self) -> int:
+        """The rounds spent in the repair cycle (0 — no quarantine)."""
+        if self.repair is None:
+            return 0
+        return int(self.repair.rounds or 0)
+
+
+def _quarantine_error(outcome: RepairOutcome) -> ClassificationError:
+    """The service error of a quarantine (P-20, AC-40.8).
+
+            The message names the stop reason, the rounds and the last violation
+            with its numbers; the whole outcome travels on the exception.
+    """
+    violation = outcome.violations[0] if outcome.violations else None
+    parts = [
+        f"classify: ответ не принят, раундов={outcome.rounds}",
+        f"stop_reason={outcome.stop_reason}",
+    ]
+    if violation is not None:
+        parts.append(f"violation={violation.kind}")
+        if violation.detail:
+            parts.append(f"detail={violation.detail}")
+    return ClassificationError(
+        ", ".join(parts),
+        outcome=outcome_for(outcome.stop_reason),
+        meta=outcome.meta,
+        repair=outcome,
+    )
 
 
 @dataclass(frozen=True)
@@ -247,8 +309,9 @@ class ClassificationService:
             )
         hint_path: str | None = None
         if answer.label != GENERIC_LABEL:
-            # The path is validated by the same `validate_path` as in `_parse`
-            # (slugs of latin-digits-hyphen, 1..3 segments, not under default/...).
+            # The path is validated by the registry's `validate_path` as a
+            # syntactic gate of the closed label set (slugs of
+            # latin-digits-hyphen, 1..3 segments, not under default/...).
             try:
                 hint_path = NamespaceService(self._settings).validate_path(
                     answer.label
@@ -271,17 +334,65 @@ class ClassificationService:
     def _classify_generative(
         self, text: str, known_nodes: list[dict[str, Any]]
     ) -> Classification:
-        """The old generative path (JSON tagging of the summary slot)."""
-        try:
-            chat = self._llm.chat_result(
-                self._prompts.classifier_system,
-                self._user_message(text, known_nodes),
+        """The generative path through the shared repair cycle (P-20, spec 6.2).
+
+                The `classify` validator checks AND parses the answer: a JSON object
+                with `hint_path` (one of the known nodes) and `confidence` 0..1. An
+                invalid answer goes back to the same thread as a claim; a quarantine
+                (no progress, exhausted rounds, runaway, timeout) is
+                `ClassificationError` carrying the `RepairOutcome`. `known_paths` is
+                the same node list the prompt is built from. The carrier of the
+                journal is `attention`: every classify quarantine in the worker
+                freezes the note/task for attention (stage 2), the `repair_result`
+                record names it (spec 6.10; the fix-cycle 1 review, M-2).
+        """
+        system = self._prompts.classifier_system
+        user_text = self._user_message(text, known_nodes)
+        known_paths = frozenset(str(node["path"]) for node in known_nodes)
+        spec = OPERATION_REGISTRY["classify"]
+        validator = spec.validator
+        if validator is None:  # pragma: no cover - the registry always binds one
+            raise RuntimeError("classify: the operation has no validator")
+        slot = self._llm.spec
+
+        def call(pairs: tuple[tuple[str, str], ...]):
+            return self._llm.chat_result(
+                system,
+                user_text,
                 # #49: num_predict=None — the auto-budget "as much as fits"; with an
                 # unknown context the legacy ceiling applies
                 # CLASSIFIER_NUM_PREDICT ("classify" = 768).
                 num_predict=None,
                 think=False,  # JSON tagging without reasoning (faster)
                 operation="classify",
+                followups=pairs,
+            )
+
+        try:
+            outcome = repair(
+                call,
+                system,
+                user_text,
+                validator,
+                ValidationContext(
+                    operation="classify",
+                    contract=spec.contract,
+                    known_paths=known_paths,
+                ),
+                operation="classify",
+                job="classify",
+                max_rounds=slot.max_rounds,
+                # Every classify quarantine in the worker freezes the note/task
+                # for attention (stage 2): the journal names the carrier
+                # honestly (spec 6.10; the fix-cycle 1 review, M-2).
+                carrier="attention",
+                # The note text is NOT a journal source: `source_record` keeps the
+                # full text, and the note content must never reach the logs.
+                model=slot.model,
+                provider=slot.provider,
+                model_type=slot.model_type,
+                budget_mode=slot.budget_mode,
+                budget_mode_reason=slot.budget_mode_reason,
             )
         except LLMError as exc:
             # The client text is preserved (HTTP status/key hint, decision #4).
@@ -291,21 +402,29 @@ class ClassificationService:
             raise ClassificationError(
                 str(exc), outcome=classify_llm_error(exc), meta=exc.meta
             ) from exc
-        try:
-            result = self._parse(chat.content)
-        except ClassificationError as exc:
-            self.last_attempt_ok = False  # invalid tagging is also a failure
-            self.last_meta = chat.meta
-            # The call happened — the metadata goes to the worker along with the failure.
+        except RepairError as exc:
+            # A validator wiring bug (NFR-11): the job is journaled with its trace.
+            self.last_attempt_ok = False
+            self.last_meta = exc.outcome.meta if exc.outcome is not None else None
             raise ClassificationError(
-                str(exc), outcome=exc.outcome, meta=chat.meta
+                str(exc),
+                outcome=outcome_for(exc.stop_reason),
+                meta=self.last_meta,
+                repair=exc.outcome,
             ) from exc
+        if outcome.status != STATUS_OK:
+            # The cycle gave up: the note is not classified (the worker keeps it in
+            # default and connects the carrier in stage 2).
+            self.last_attempt_ok = False
+            self.last_meta = outcome.meta
+            raise _quarantine_error(outcome)
+        value = outcome.value if isinstance(outcome.value, dict) else {}
         self.last_attempt_ok = True
-        self.last_meta = chat.meta
+        self.last_meta = outcome.meta
         return Classification(
-            hint_path=result.hint_path,
-            confidence=result.confidence,
-            meta=chat.meta,
+            hint_path=value.get("hint_path"),
+            confidence=float(value.get("confidence", 0.0)),
+            meta=outcome.meta,
         )
 
     def close(self) -> None:
@@ -404,74 +523,3 @@ class ClassificationService:
         if not nodes:
             nodes = "(нет известных узлов)"
         return f"Заметка:\n{text}\n\nИзвестные узлы:\n{nodes}"
-
-    def _parse(self, content: str) -> Classification:
-        """Extract and validate the JSON tagging; violations — ClassificationError."""
-        data = self._extract_json(content)
-        if not isinstance(data, dict):
-            raise ClassificationError("не-JSON объект в ответе классификатора")
-        hint_path = data.get("hint_path")
-        confidence = data.get("confidence")
-        if hint_path is not None and not isinstance(hint_path, str):
-            raise ClassificationError("hint_path: ожидается строка или null")
-        if not isinstance(confidence, (int, float)) or not 0.0 <= float(confidence) <= 1.0:
-            raise ClassificationError("confidence: ожидается число 0..1")
-        if hint_path is not None:
-            # The full path is validated as a registry node path: slugs
-            # (latin-digits-hyphen), 1..3 segments, nesting under
-            # `default/...` is forbidden (default is a system node).
-            try:
-                hint_path = NamespaceService(self._settings).validate_path(hint_path)
-            except NamespaceValidationError as exc:
-                raise ClassificationError(f"hint_path: {exc}") from exc
-        return Classification(hint_path=hint_path, confidence=float(confidence))
-
-    @staticmethod
-    def _extract_json(content: str) -> Any:
-        """Extract the JSON object from the response (robust to code fences and wrappers).
-
-                    The thinking/response wrapper is cut off (the ornith:35b model wraps
-                    JSON in thinking/response tags, where reasoning may contain curly
-                    braces) — before the json.loads attempt.
-        """
-        text = content.strip()
-        if text.startswith("```"):
-            lines = text.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].strip() == "```":
-                lines = lines[:-1]
-            text = "\n".join(lines).strip()
-        text = ClassificationService._strip_reasoning_wrapper(text)
-        try:
-            return json.loads(text)
-        except ValueError:
-            pass
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end > start:
-            try:
-                return json.loads(text[start : end + 1])
-            except ValueError:
-                pass
-        raise ClassificationError("не удалось извлечь JSON из ответа классификатора")
-
-    @staticmethod
-    def _strip_reasoning_wrapper(text: str) -> str:
-        """Cut the thinking/response wrapper if the model added one.
-
-                    Walk from the end: if there is a `response` marker line (the last of
-                    {response, <response>, </response>}) — return everything after it.
-                    Otherwise remove the marker lines {thinking, <thinking>, </thinking>,
-                    response, <response>, </response>}. If nothing was cut — return the
-                    original text.
-        """
-        lines = text.splitlines()
-        response_markers = {"response", "<response>", "</response>"}
-        all_markers = response_markers | {"thinking", "<thinking>", "</thinking>"}
-        for i in range(len(lines) - 1, -1, -1):
-            if lines[i].strip().lower() in response_markers:
-                return "\n".join(lines[i + 1 :]).strip()
-        stripped = [ln for ln in lines if ln.strip().lower() not in all_markers]
-        result = "\n".join(stripped).strip()
-        return result if result != text.strip() else text

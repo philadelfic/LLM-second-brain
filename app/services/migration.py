@@ -39,7 +39,7 @@
       eat the attempt budget — waiting is normal, the job's back-off paces it; a
       non-transient one (empty/truncated/off_contract) does;
     - the attempt ceiling = SLOT_MAX_ATTEMPTS: exhausted, the note moves to the
-      ATTENTION state (migration_notes.attention=1, the status 'карантин') — the
+      ATTENTION state (migration_notes.attention=1, the quarantine status) — the
       job stops taking it (the queue stays open: phase=done does NOT fire while
       attentioned notes remain), the operator decides in warnings; nothing is
       lost — the source stays whole in the previous database;
@@ -74,12 +74,11 @@ from app.config import Settings
 from app.services import jobs
 from app.services.judge import JudgeError
 from app.services.slot_outcome import SlotOutcome, outcome_of
+from app.services.parts_contract import SPLIT_FACTS_FLOOR, facts_coverage
+from app.services.repair import QUARANTINE_STOPS
 from app.services.summary import (
-    MERGE_MAX_ROUNDS,
     MergeIncompleteError,
-    SPLIT_FACTS_FLOOR,
     SummaryError,
-    facts_coverage,
 )
 from app.storage.db import StorageError, note_chars_limit, session, transaction
 from app.storage.migration import (
@@ -468,23 +467,55 @@ class MigrationService:
         result: "MergeResult | None" = None
         if parts is None:
             try:
-                result = self._summarizer.split(text)
+                # The address of the job (M-4 of the review G1): the note
+                # under the split is both the job's note (`note_id`) and the
+                # old row the parts replace (`older_id`) - one id, both keys.
+                result = self._summarizer.split(
+                    text, note_id=old_id, older_id=old_id
+                )
             except MergeIncompleteError as exc:
-                # F-22 design §4: splitting did not converge within MERGE_MAX_ROUNDS.
-                # The cached parts (if any) belong to the failed split — clear them,
-                # a retry re-splits from scratch.
+                # F-22 design §4; release 3.10.0 (P-18, OQ-5): the split never
+                # produced a valid answer on the shared repair loop — attention
+                # IMMEDIATELY (a retry would repeat the rounds; the attempt
+                # ladder would only delay the human). The cached parts (if any)
+                # belong to the failed split — clear them, a human re-decides.
                 self._clear_cached(active, old_id)
-                return self._defer(
+                self._to_attention(
                     active,
                     old_id,
                     str(exc),
+                    why=(
+                        "the split did not converge: "
+                        f"{getattr(exc, 'rounds', 0)} round(s) "
+                        f"({getattr(exc, 'stop_reason', None)})"
+                    ),
                     attempts=attempts,
-                    detail=str(exc)[:300],
-                    rounds=int(getattr(exc, "rounds", 0)) or None,
-                    meta=getattr(exc, "meta", None),
-                    event="migration_split_deferred",
+                    violation=getattr(exc, "violation", None),
                 )
+                return "quarantined"
             except SummaryError as exc:
+                if getattr(exc, "stop_reason", None) in QUARANTINE_STOPS:
+                    # I-2 (release 3.10.0 review; OQ-5, FR-40.15): the cycle
+                    # quarantine of the split itself (a timeout / eaten
+                    # budget) or of the NESTED title (rounds exhausted) is
+                    # the failure of the whole split — attention IMMEDIATELY,
+                    # not the attempt ladder: the ladder re-splits and
+                    # re-titles the note up to slot_max_attempts ×
+                    # (1 + TITLE_MAX_ROUNDS) model answers.
+                    self._clear_cached(active, old_id)
+                    self._to_attention(
+                        active,
+                        old_id,
+                        str(exc),
+                        why=(
+                            "the split was quarantined by the repair cycle: "
+                            f"{getattr(exc, 'rounds', 0)} round(s) "
+                            f"({getattr(exc, 'stop_reason', None)})"
+                        ),
+                        attempts=attempts,
+                        violation=getattr(exc, "violation", None),
+                    )
+                    return "quarantined"
                 return self._slot_failure(active, old_id, exc, attempts)
             parts = [(part.title, part.text) for part in result.parts]
             self._store_cached(active, old_id, text, parts)
@@ -565,7 +596,7 @@ class MigrationService:
 
                     `attempts` — the count BEFORE this failure (the row's value at
                     the take). On the SLOT_MAX_ATTEMPTS ceiling the note moves to
-                    attention: the status stays 'карантин', the attention flag
+                    attention: the status stays in quarantine, the attention flag
                     takes it out of the taken set, the warnings record tells the
                     operator. Nothing is lost: the source is whole in the previous
                     base.
@@ -623,14 +654,29 @@ class MigrationService:
         return "retry-later"
 
     def _to_attention(
-        self, active: sqlite3.Connection, old_id: int, reason: str
+        self,
+        active: sqlite3.Connection,
+        old_id: int,
+        reason: str,
+        *,
+        why: str = "attempts exhausted",
+        attempts: int | None = None,
+        violation: Any = None,
     ) -> None:
-        """Freeze the note: the SLOT_MAX_ATTEMPTS ceiling is reached (#39).
+        """Freeze the note in attention (#39; release 3.10.0, OQ-5: also the
+        immediate freeze of a split that did not converge).
 
                     The attention flag takes the note out of the taken set (the job
-                    stops burning the slots on it), the status stays 'карантин',
+                    stops burning the slots on it), the status stays in quarantine,
                     the cached parts are dropped (a human will re-decide), the
-                    warnings record carries the reason.
+                    warnings record carries the reason. `why` names the cause for
+                    the journal line (the attempt-ladder ceiling or the OQ-5
+                    immediate attention). `attempts` — the row's count BEFORE the
+                    freeze (the SQL below bumps it): the record carries the
+                    ACTUAL number, not the ceiling constant (the review M-3);
+                    None — the ladder ceiling, where slot_max_attempts IS the
+                    fact. `violation` — the last violation of the cycle
+                    quarantine: its kind and need/got go into the record.
         """
         active.execute(
             f"UPDATE {MIGRATION_NOTES_TABLE} "
@@ -640,12 +686,23 @@ class MigrationService:
             f"WHERE old_id = ?",
             (reason[:500], old_id),
         )
+        if attempts is not None:
+            actual_attempts = int(attempts) + 1  # the UPDATE above bumps it
+        else:
+            actual_attempts = self._settings.slot_max_attempts
+        fields: dict[str, Any] = {
+            "old_id": old_id,
+            "attempts": actual_attempts,
+            "detail": reason[:300],
+        }
+        if violation is not None:
+            fields["violation_kind"] = violation.kind
+            fields["need"] = violation.need
+            fields["got"] = violation.got
         self._log(
-            "migration: split attempts exhausted — note moved to attention",
+            f"migration: split {why} — note moved to attention",
             "migration_split_attention",
-            old_id=old_id,
-            attempts=self._settings.slot_max_attempts,
-            detail=reason[:300],
+            **fields,
         )
         self._open_warning(old_id, f"требует внимания: {reason}")
 
@@ -807,8 +864,7 @@ class MigrationService:
                 SPLIT_DEFERRED_WARNING,
                 "note",
                 old_id,
-                "migration split incomplete after "
-                f"{MERGE_MAX_ROUNDS} rounds — note quarantined, kept in "
+                "migration split incomplete — note quarantined, kept in "
                 "the legacy base",
                 {"reason": reason[:500]},
             )
@@ -1178,9 +1234,8 @@ class _ReportingSplitter:
 
             Release 3.9.0 (LSBN-S-11): the `migration` job works the `split`
             operation — the failure of the splitting is recorded at the breaker
-            of the operation (its own breaker in the `operation` mode; the
-            `legacy` mode has no such recording — the reporting callback does
-            nothing there).
+            of the operation (its own breaker). LSBN-S-21 (3.10.0): the mode of
+            the slot layer is gone — the operation names the breaker.
 
             The narrow point of the reporting is the call itself: the service
             sees the same summarizer contract (the failure is re-raised, the
@@ -1194,10 +1249,13 @@ class _ReportingSplitter:
         self._summarizer = summarizer
         self._report = report
 
-    def split(self, text: str) -> Any:
-        """The splitting call — the failure is reported and re-raised."""
+    def split(self, text: str, **kwargs: Any) -> Any:
+        """The splitting call — the failure is reported and re-raised.
+
+        The address kwargs (`note_id`/`older_id`, M-4 of the review G1) pass
+        through to the summarizer: the `repair_job` record carries them."""
         try:
-            return self._summarizer.split(text)
+            return self._summarizer.split(text, **kwargs)
         except SummaryError as exc:
             self._report(outcome_of(exc))
             raise
@@ -1227,16 +1285,13 @@ def build_migration_job(
             the startup log (`startup`); tuned by an override without a release.
 
             Release 3.9.0 (LSBN-S-11): the job works the `split` operation — the
-            breaker key is the OPERATION in the `operation` mode (the `split`
-            breaker), the `summary` slot group in the `legacy` mode (as before).
-            The gate and the blocked check read the same key, and the failure of
-            the splitting goes to that breaker (the sink) — the `legacy` mode
-            keeps its behaviour (the job never touched the breaker).
+            breaker key is the OPERATION (the `split` breaker). The gate and
+            the blocked check read the same key, and the failure of the splitting
+            goes to that breaker (the sink).
     """
     if worker._summarizer is None:  # a test mode without a summarizer
         return None
-    # The breaker key of the job: the `split` operation in the `operation`
-    # mode, the `summary` slot group in the `legacy` mode.
+    # The breaker key of the job: the `split` operation.
     key = worker._operation_slot("split")
     service = MigrationService(
         settings,

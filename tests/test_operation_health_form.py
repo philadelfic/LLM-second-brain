@@ -1,23 +1,24 @@
 """`/health.slots` and `/health.queues` by OPERATIONS (release 3.9.0, LSBN-S-15).
 
-In the `operation` mode the key of `/health.slots` is the OPERATION (the ten of
-the registry), the four legacy slot keys STAY as the DEPRECATED aggregates (the
-worst operation of the group); `/health.queues` keeps the old job keys and adds
-the keys of the operations; the fields `slot_mode` and `slot_migration_pending`
-are visible in BOTH modes; the `legacy` mode does not change in anything.
+The key of `/health.slots` is the OPERATION (the ten of the registry);
+/`/health.queues` keeps the old job keys and adds the keys of the operations;
+the fields `slot_mode` and `slot_migration_pending` are visible.
 
-The criteria of the step (the design, B6):
+Release 3.10.0 (LSBN-S-21): the mode of the slot layer is ONE (`operation`) —
+the `legacy` form of `/health` does not exist any more, `slot_mode` always
+answers `operation`, and the DEPRECATED aggregates of the old slot groups are
+GONE with the groups themselves: `/health.slots` carries the operation keys
+ONLY (a change of the contract of health — the external monitors that read
+`/health.slots.embedding`/`summary`/`judge` stop seeing those keys).
+
+The criteria of the step:
   1. the key of `/health.slots` is the operation — an entry for every operation
-     of the registry (ten);
-  2. the old keys stay and are marked `deprecated` — each of them is the worst
-     operation of its group; in the `legacy` mode — the old form, no mark;
-  3. `/health.queues` — the old job keys stay, the operation keys are added, the
+     of the registry (ten) and NOTHING else;
+  2. `/health.queues` — the old job keys stay, the operation keys are added, the
      counters of a key are the counters of its operation;
-  4. `slot_mode` and `slot_migration_pending`;
-  5. the consumers (the healthcheck and the MCP slot hint) work in both modes;
-  6. no secrets in the answer;
-  7. the `legacy` mode did not change (the snapshot of the base commit
-     `8ee4eb4` — the script `/tmp/lsb-s15-legacy-snapshot.py`).
+  3. `slot_mode` and `slot_migration_pending`;
+  4. the consumers (the healthcheck and the MCP slot hint) work;
+  5. no secrets in the answer.
 
 A unit without a network: the models are unreachable (the test environment),
 the health assembly calls no models anyway.
@@ -26,6 +27,7 @@ the health assembly calls no models anyway.
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
@@ -38,7 +40,6 @@ from fakes import (
 )
 from mcp.types import CallToolResult, TextContent
 
-from app import __version__
 from app.config import get_settings
 from app.main import create_app
 from app.services.notes import NoteService
@@ -48,7 +49,6 @@ from app.services.worker import (
     BackgroundWorker,
     ensure_worker_jobs_schema,
     migrate_slots,
-    slot_group_operations,
 )
 from app.storage.db import init_db, session
 from app.transport.mcp import SlotHintMiddleware
@@ -56,7 +56,7 @@ from app.transport.mcp import SlotHintMiddleware
 #: The dimension of the test embedder (the fakes).
 DIM = 8
 
-#: The legacy slot keys of `/health.slots` (the deprecated aggregates).
+#: The legacy slot keys of `/health.slots` — GONE with the groups (LSBN-S-21).
 LEGACY_SLOT_KEYS = ("embedding", "summary", "judge", "decision")
 
 #: The legacy job keys of `/health.queues` (the consumers of the old form).
@@ -88,359 +88,6 @@ SLOT_FIELDS = {
     "last_sent_budget",
 }
 
-#: The `legacy` snapshot of `/health` — taken on the BASE commit `8ee4eb4`
-#: BEFORE this step. The script: `/tmp/lsb-s15-legacy-snapshot.py` (the same
-#: script on the base tree and on the branch prints the same JSON — the diff
-#: is empty; the report of the step carries the proof).
-LEGACY_HEALTH_SNAPSHOT: dict = json.loads(
-    """
-    {
-      "areas": {
-        "logs": {
-          "enabled": true,
-          "pending": 0
-        },
-        "skills": {
-          "enabled": true,
-          "pending": 0
-        },
-        "terms": {
-          "enabled": true,
-          "pending": 0
-        },
-        "user": {
-          "enabled": true,
-          "pending": 0
-        }
-      },
-      "backups": {
-        "bad": 0,
-        "count": 1,
-        "last_ship": null,
-        "last_verify": {
-          "at": "<ts>",
-          "file": null,
-          "result": "ok"
-        },
-        "newest_age_sec": null,
-        "oldest_age_sec": null,
-        "total_bytes": null
-      },
-      "decision": {
-        "answers": 0,
-        "by_reason": {
-          "low_confidence": 0,
-          "unavailable": 0,
-          "unsupported": 0
-        },
-        "enabled": false,
-        "fallbacks": 0,
-        "ok": null
-      },
-      "decision_ok": null,
-      "dedup_enabled": true,
-      "embedding_ok": null,
-      "judge_ok": null,
-      "migration": {
-        "phase": null,
-        "slot": {
-          "batch": 5,
-          "pause_sec": 600
-        }
-      },
-      "note_chars_limit": 2000,
-      "notes_count": 0,
-      "operations": {
-        "classify": {
-          "answer_budget": 768,
-          "answer_source": "legacy",
-          "model": "test-summary-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 768,
-          "source": "slot"
-        },
-        "describe": {
-          "answer_budget": 35000,
-          "answer_source": "legacy",
-          "model": "test-summary-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 35000,
-          "source": "slot"
-        },
-        "embed": {
-          "answer_budget": 35000,
-          "answer_source": "legacy",
-          "model": "qwen3-embedding:8b",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 35000,
-          "source": "default"
-        },
-        "judge": {
-          "answer_budget": 256,
-          "answer_source": "legacy",
-          "model": "test-judge-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 256,
-          "source": "slot"
-        },
-        "merge": {
-          "answer_budget": 35000,
-          "answer_source": "legacy",
-          "model": "test-summary-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 35000,
-          "source": "slot"
-        },
-        "split": {
-          "answer_budget": 35000,
-          "answer_source": "legacy",
-          "model": "test-summary-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 35000,
-          "source": "slot"
-        },
-        "structure_judge": {
-          "answer_budget": 256,
-          "answer_source": "legacy",
-          "model": "test-judge-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 256,
-          "source": "slot"
-        },
-        "summarize": {
-          "answer_budget": 35000,
-          "answer_source": "legacy",
-          "model": "test-summary-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 35000,
-          "source": "slot"
-        },
-        "title": {
-          "answer_budget": 35000,
-          "answer_source": "legacy",
-          "model": "test-summary-model",
-          "provider": "ollama",
-          "reasoning_budget": 0,
-          "reasoning_source": "legacy",
-          "sent_budget": 35000,
-          "source": "slot"
-        }
-      },
-      "pending_summary": 0,
-      "pending_vector": 0,
-      "queues": {
-        "areas": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "judge": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "links": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "migration": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "nodes": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "summary": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "terms-normalize": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "vector": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        },
-        "warnings": {
-          "attention": 0,
-          "oldest_pending_sec": null,
-          "pending": 0,
-          "waiting": 0
-        }
-      },
-      "slots": {
-        "decision": {
-          "attention": 0,
-          "last_answer_budget": null,
-          "last_budget": null,
-          "last_budget_source": null,
-          "last_finish_reason": null,
-          "last_had_thinking": null,
-          "last_outcome": null,
-          "last_reasoning_budget": null,
-          "last_sent_budget": null,
-          "ok": null,
-          "paused_until": null
-        },
-        "embedding": {
-          "attention": 0,
-          "last_answer_budget": null,
-          "last_budget": null,
-          "last_budget_source": null,
-          "last_finish_reason": null,
-          "last_had_thinking": null,
-          "last_outcome": null,
-          "last_reasoning_budget": null,
-          "last_sent_budget": null,
-          "ok": null,
-          "paused_until": null
-        },
-        "judge": {
-          "attention": 0,
-          "last_answer_budget": null,
-          "last_budget": null,
-          "last_budget_source": null,
-          "last_finish_reason": null,
-          "last_had_thinking": null,
-          "last_outcome": null,
-          "last_reasoning_budget": null,
-          "last_sent_budget": null,
-          "ok": null,
-          "paused_until": null
-        },
-        "summary": {
-          "attention": 0,
-          "last_answer_budget": null,
-          "last_budget": null,
-          "last_budget_source": null,
-          "last_finish_reason": null,
-          "last_had_thinking": null,
-          "last_outcome": null,
-          "last_reasoning_budget": null,
-          "last_sent_budget": null,
-          "ok": null,
-          "paused_until": null
-        }
-      },
-      "status": "ok",
-      "summarizer_ok": null,
-      "update": {
-        "checked_at": null,
-        "current": "<version>",
-        "enabled": false,
-        "hint_shown_at": null,
-        "latest": null
-      },
-      "version": "<version>",
-      "warnings": {
-        "by_kind": {},
-        "total": 0
-      }
-    }
-"""
-)
-
-#: The values that depend on the clock — normalized (the snapshot's rule).
-VOLATILE = {
-    "oldest_pending_sec",
-    "newest_age_sec",
-    "oldest_age_sec",
-    "checked_at",
-    "hint_shown_at",
-    "paused_until",
-    "file",
-    # The size of the database file — the page allocation, not a form fact.
-    "total_bytes",
-}
-
-#: The fields of this step — the sanctioned difference from the base.
-SANCTIONED = {"slot_mode", "slot_migration_pending"}
-
-#: The release-controlled values (LSBN-S-19) — the version string of the
-#: release. They are NOT pinned by the snapshot: a version bump must not break
-#: the proof that the legacy `/health` FORM did not change. The snapshot keeps
-#: the place (the placeholder), the value is checked against the live
-#: `app.__version__` in the same test.
-RELEASE_CONTROLLED = {"version", "current"}
-
-#: The placeholder of the release-controlled values in the snapshot.
-VERSION_PLACEHOLDER = "<version>"
-
-
-def _is_timestamp(value: str) -> bool:
-    """An ISO-8601 stamp."""
-    return len(value) >= 20 and value[4] == "-" and value[10] == "T"
-
-
-def normalize(value, key: str | None = None):
-    """The normalized form of a JSON value (the snapshot's rule)."""
-    if isinstance(value, dict):
-        return {
-            name: (
-                VERSION_PLACEHOLDER
-                if name in RELEASE_CONTROLLED
-                else normalize(item, name)
-            )
-            for name, item in value.items()
-            if name not in SANCTIONED
-        }
-    if isinstance(value, list):
-        return [normalize(item, key) for item in value]
-    if key in VOLATILE:
-        return None
-    if isinstance(value, str) and _is_timestamp(value):
-        return "<ts>"
-    return value
-
-
-def _worst(members: list[str], entries: dict[str, dict]) -> str:
-    """The worst operation of the group — the rule of the deprecated aggregate.
-
-    The severity: a paused breaker first (the work is blocked right now), then
-    the failure counter; a tie — the first of the list (the registry order).
-    """
-
-    def severity(name: str) -> tuple[int, int]:
-        entry = entries[name]
-        return (
-            1 if entry.get("state") == "paused" else 0,
-            int(entry.get("failures") or 0),
-        )
-
-    return max(members, key=severity)
-
 
 def _app(monkeypatch, tmp_path, name: str, mode: str):
     """The environment of the snapshot: the app in the given mode.
@@ -452,10 +99,7 @@ def _app(monkeypatch, tmp_path, name: str, mode: str):
     monkeypatch.setenv("DB_PATH", str(tmp_path / f"{name}.db"))
     monkeypatch.setenv("BACKUP_DIR", str(tmp_path / f"{name}-backups"))
     monkeypatch.setenv("JOB_AREAS_ENABLED", "false")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -468,10 +112,7 @@ def _settings(tmp_path, monkeypatch, *, mode: str = "operation"):
     """The settings of the worker-level test: own database, the mode."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "worker.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -488,16 +129,6 @@ def _worker(settings):
         judge=ScriptedJudge(),
         classifier=FixedClassifier(),
     )
-
-
-@pytest.fixture
-def legacy_client(test_env, tmp_path, monkeypatch):
-    """The app in the `legacy` mode (the default — the flag is off)."""
-    _app(monkeypatch, tmp_path, "legacy", "legacy")
-    with TestClient(create_app()) as client:
-        client.app.state.services.notes.set_summary_notifier(None)
-        client.app.state.services.notes.set_vector_notifier(None)
-        yield client
 
 
 @pytest.fixture
@@ -521,59 +152,36 @@ def test_every_operation_of_the_registry_has_an_entry(operation_client) -> None:
     assert len(OPERATION_REGISTRY) == 10
 
 
-# --- criterion 2: the legacy keys stay as the deprecated aggregates -----------
+# --- criterion 2: the deprecated aggregates are gone -------------------------
 
 
-def test_the_legacy_keys_stay_and_are_marked_deprecated(operation_client) -> None:
-    """The four legacy slot keys are there, marked, and are their group's worst."""
-    worker = operation_client.app.state.worker
-    entries = worker.slots_health()  # the internal form (with the breaker's state)
+def test_the_legacy_keys_are_gone_from_the_slots_block(operation_client) -> None:
+    """The old slot keys are NOT in `/health.slots` any more.
+
+    LSBN-S-21 (3.10.0): the deprecated aggregates went with the slot groups —
+    the block carries the operation keys only. It is a change of the contract of
+    health: an external monitor that reads `/health.slots.embedding`/
+    `summary`/`judge` stops seeing these keys.
+    """
     slots = operation_client.get("/health").json()["slots"]
-    groups = slot_group_operations()
-    assert set(groups) == set(LEGACY_SLOT_KEYS)
-    for group, members in groups.items():
-        stat = slots[group]
-        assert stat["deprecated"] is True
-        assert stat["operations"] == list(members)
-        worst = _worst([name for name in members if name in entries], entries)
-        for field in SLOT_FIELDS:
-            assert stat[field] == entries[worst][field], (group, field)
+    for group in LEGACY_SLOT_KEYS:
+        if group in ("judge", "decision"):
+            continue  # the names of the operations of their own
+        assert group not in slots, group
 
 
-def test_the_aggregate_is_the_worst_operation_of_its_group(operation_client) -> None:
-    """A failure of the `merge` operation: the `summary` aggregate is IT."""
+def test_the_failure_of_one_operation_stays_in_its_own_entry(operation_client) -> None:
+    """A failure of the `merge` operation: its own entry, the neighbours are
+    untouched."""
     worker = operation_client.app.state.worker
     worker._breakers["merge"].note_failure(SlotOutcome.AUTH)
     slots = operation_client.get("/health").json()["slots"]
     assert slots["merge"]["last_outcome"] == "auth"
-    # The aggregate of the summary group — the worst member of the group.
-    assert slots["summary"]["last_outcome"] == "auth"
-    # The neighbours of the group are untouched.
+    # The neighbours of the operation are untouched.
     assert slots["summarize"]["last_outcome"] is None
     assert slots["title"]["last_outcome"] is None
     assert slots["judge"]["last_outcome"] is None
 
-
-def test_the_legacy_form_has_no_marker(legacy_client: TestClient) -> None:
-    """The `legacy` mode — the old form: no mark, no group, no nested calls."""
-    body = legacy_client.get("/health").json()
-    assert set(body["slots"]) == set(LEGACY_SLOT_KEYS)
-    for stat in body["slots"].values():
-        assert set(stat) == SLOT_FIELDS
-
-
-def test_the_nested_title_calls_of_the_split_are_marked(operation_client) -> None:
-    """The title calls of the parts of a split are counted toward `split`.
-
-    The accumulated point of the previous steps: the title of every part is a
-    separate call of the `title` operation, but it goes INSIDE the call of
-    `split` — it belongs to the `split` operation (one failure is counted
-    once, the `title` operation's breaker does not see it).
-    """
-    slots = operation_client.get("/health").json()["slots"]
-    assert slots["split"]["nested_calls"] == ["title"]
-    # The `title` operation itself carries no nested calls of its own.
-    assert "nested_calls" not in slots["title"]
 
 
 # --- criterion 3: the queues ------------------------------------------------
@@ -655,51 +263,163 @@ def test_the_counters_of_the_operation_keys_are_their_operations(
 # --- criterion 4: the mode and the migration counter ------------------------
 
 
-def test_slot_mode_is_the_actual_mode(legacy_client: TestClient, operation_client) -> None:
-    """`slot_mode` — the flag of the slot layer, as it is."""
-    assert legacy_client.get("/health").json()["slot_mode"] == "legacy"
+def test_slot_mode_is_the_actual_mode(operation_client) -> None:
+    """`slot_mode` — the mode of the slot layer, as it is.
+
+            LSBN-S-21 (3.10.0): the mode is one — the answer is always
+            `operation`.
+    """
     assert operation_client.get("/health").json()["slot_mode"] == "operation"
 
 
-def test_slot_migration_pending_counts_the_rows_with_the_old_values(
-    operation_client,
+def test_the_health_form_is_the_operational_one(operation_client) -> None:
+    """The `/health` form — operational: a snapshot of the top-level keys.
+
+            LSBN-S-21 (3.10.0): the health snapshot in the legacy form is removed (there is
+            no form), the operational form stays: the `slot_mode` key is in place
+            (external monitors read it) and always answers `operation`;
+            `slot_migration_pending` stays (the migration of `worker_jobs.slot`
+            is still needed). There are no keys from the legacy (the outdated group
+            aggregates) in the answer.
+    """
+    body = operation_client.get("/health").json()
+    # The top level: the keys of the operational form.
+    assert set(body) == {
+        "status",
+        "version",
+        "embedding_ok",
+        "summarizer_ok",
+        "judge_ok",
+        "decision_ok",
+        "notes_count",
+        # LSBN-F-29 (FR-7): the state counters.
+        "notes_active",
+        "notes_trash_user",
+        "notes_trash_merge",
+        "notes_trash_other",
+        "vectors_active",
+        "vectors_trash",
+        "vectors_orphan",
+        "note_chars_limit",
+        "dedup_enabled",
+        "pending_vector",
+        "pending_summary",
+        "queues",
+        "slots",
+        "operations",
+        "areas",
+        "warnings",
+        "decision",
+        "update",
+        "backups",
+        "migration",
+        "slot_mode",
+        "slot_migration_pending",
+    }
+    assert body["slot_mode"] == "operation"
+    assert "slot_migration_pending" in body
+    # There are no outdated group-aggregate keys in the answer.
+    assert "slot_model" not in body
+    for entry in body["slots"].values():
+        assert "deprecated" not in entry
+        assert "operations" not in entry
+
+
+def test_slot_migration_pending_is_one_before_the_migration_and_zero_after(
+    tmp_path,
+    monkeypatch,
+    caplog,
 ) -> None:
-    """The counter — the rows the migration of LSBN-S-14 would still move."""
-    settings = get_settings()
-    worker = operation_client.app.state.worker
+    """The counter of the pending migration: 1 before, 0 after (idempotent).
+
+    LSBN-S-21 (3.10.0, S-19d9): the check is deterministic — the worker is
+    NOT started (the start migration of the contour would race the insert of
+    the legacy row), the counter is read directly; the migration is called
+    explicitly, the second call moves nothing and writes no second journal
+    record.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings)
     # A row with the OLD value of the slot ('summary' — the merge task).
     with session(settings) as conn:
         conn.execute(
             "INSERT INTO worker_jobs (slot, kind, note_id, status) "
             "VALUES ('summary', 'merge', 1, 'pending')"
         )
-    assert operation_client.get("/health").json()["slot_migration_pending"] == 1
-    # After the migration the row carries the operation name — the counter is 0.
-    migrate_slots(settings)
-    assert operation_client.get("/health").json()["slot_migration_pending"] == 0
+    assert worker.slot_migration_pending() == 1
+
+    caplog.set_level(logging.INFO, logger="app")
+    counters = migrate_slots(settings)
+    assert counters["migrated"] == 1
     assert worker.slot_migration_pending() == 0
+    events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "slot_migrated"
+    ]
+    assert len(events) == 1
+
+    # The second call: nothing moves and no second journal record.
+    again = migrate_slots(settings)
+    assert again["migrated"] == 0
+    assert worker.slot_migration_pending() == 0
+    events = [
+        record
+        for record in caplog.records
+        if getattr(record, "event", None) == "slot_migrated"
+    ]
+    assert len(events) == 1
 
 
-def test_the_counter_is_visible_in_the_legacy_mode_too(legacy_client: TestClient) -> None:
-    """The field is visible in BOTH modes — the consumer sees what happens."""
-    body = legacy_client.get("/health").json()
-    assert body["slot_mode"] == "legacy"
+@pytest.mark.asyncio
+async def test_the_start_of_the_worker_migrates_the_legacy_rows(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """The real start of the worker (the migration is NOT mocked): 0 after.
+
+    The counter after the start is the criterion of the step — the start
+    migration of the contour moves the legacy rows on its own.
+    """
+    settings = _settings(tmp_path, monkeypatch)
+    worker = _worker(settings)
+    with session(settings) as conn:
+        conn.execute(
+            "INSERT INTO worker_jobs (slot, kind, note_id, status) "
+            "VALUES ('summary', 'merge', 1, 'pending')"
+        )
+    assert worker.slot_migration_pending() == 1
+    # The job specs are empty — the loops do not start (the migration does).
+    monkeypatch.setattr(
+        "app.services.worker.build_job_specs", lambda *args, **kwargs: ()
+    )
+    await worker.run()
+    assert worker.slot_migration_pending() == 0
+    with session(settings) as conn:
+        slots = [
+            row["slot"]
+            for row in conn.execute("SELECT slot FROM worker_jobs").fetchall()
+        ]
+    assert slots == ["merge"]
+
+
+def test_the_counter_is_visible(operation_client) -> None:
+    """The field is visible — the consumer sees what happens."""
+    body = operation_client.get("/health").json()
+    assert body["slot_mode"] == "operation"
     assert body["slot_migration_pending"] == 0
 
 
 # --- criterion 5: the consumers are not broken --------------------------------
 
 
-def test_the_healthcheck_works_in_both_modes(
-    legacy_client: TestClient, operation_client
-) -> None:
-    """The healthcheck (the docker one) — 200 and the old keys in both modes."""
-    for app_client in (legacy_client, operation_client):
-        response = app_client.get("/health")
-        assert response.status_code == 200
-        slots = response.json()["slots"]
-        for key in LEGACY_SLOT_KEYS:
-            assert key in slots, key
+def test_the_healthcheck_works(operation_client) -> None:
+    """The healthcheck (the docker one) — 200 and the operation keys."""
+    response = operation_client.get("/health")
+    assert response.status_code == 200
+    slots = response.json()["slots"]
+    for key in OPERATION_REGISTRY:
+        assert key in slots, key
 
 
 class _Ctx:
@@ -724,16 +444,9 @@ async def _call(mw: SlotHintMiddleware) -> CallToolResult:
 
 
 @pytest.mark.asyncio
-async def test_the_mcp_slot_hint_works_in_both_modes(
-    legacy_client: TestClient, operation_client
-) -> None:
-    """The MCP slot hint — it names the slot (the operation in the new mode)."""
+async def test_the_mcp_slot_hint_works(operation_client) -> None:
+    """The MCP slot hint — it names the slot (the operation)."""
     settings = get_settings()
-    legacy_worker = legacy_client.app.state.worker
-    legacy_worker._breakers["summary"].note_failure(SlotOutcome.AUTH)
-    out = await _call(SlotHintMiddleware(settings, legacy_worker))
-    assert "summary" in out.structured_content["hint"]
-
     operation_worker = operation_client.app.state.worker
     operation_worker._breakers["title"].note_failure(SlotOutcome.AUTH)
     out = await _call(SlotHintMiddleware(settings, operation_worker))
@@ -765,22 +478,3 @@ def test_no_secrets_in_the_health_form(
     assert "base_url" not in json.dumps(body["slots"])
     assert "api_key" not in json.dumps(body["slots"])
     assert body["slot_mode"] == "operation"
-
-
-# --- criterion 7: the legacy mode did not change -----------------------------
-
-
-def test_the_legacy_health_form_matches_the_base_snapshot(
-    legacy_client: TestClient,
-) -> None:
-    """The `legacy` form of `/health` — the snapshot of the base commit."""
-    body = legacy_client.get("/health").json()
-    assert normalize(body) == LEGACY_HEALTH_SNAPSHOT
-    # The two fields of this step — the sanctioned difference from the base.
-    assert body["slot_mode"] == "legacy"
-    assert body["slot_migration_pending"] == 0
-    # The version of the release — the LIVE value, not a literal (LSBN-S-19):
-    # the snapshot proves the FORM of the legacy `/health`, the version is
-    # checked separately, so a version bump does not break the snapshot.
-    assert body["version"] == __version__
-    assert body["update"]["current"] == __version__

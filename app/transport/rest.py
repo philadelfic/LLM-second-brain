@@ -383,15 +383,14 @@ class SlotStat(BaseModel):
             — the last call's separate budgets; "eaten by reasoning" is visible via
             `last_outcome=truncated` + `last_had_thinking=true` and the budget split.
 
-            Release 3.9.0 (LSBN-S-15; the design, B6): the three fields below
-            exist in the `operation` mode ONLY — they are absent (not `null`)
-            in the `legacy` form, so the old shape does not change:
-            `deprecated` — the entry is the DEPRECATED aggregate of a legacy
-            slot group (the worst operation of the group); `operations` — the
-            operations of that group; `nested_calls` — the operations whose
+            Release 3.9.0 (LSBN-S-15): `nested_calls` — the operations whose
             calls happen INSIDE this operation's call and are counted toward
             it (the `title` calls of the parts of a split — they belong to the
             `split` operation).
+            LSBN-S-21 (3.10.0): the fields of the former groups are gone with
+            the groups — `deprecated` (the deprecated aggregate of a legacy slot
+            group) and `operations` (the operations of that group) are NOT in
+            the model any more; the entries are the operations only.
             Assembled by the worker; SQL/memory only — no models called.
     """
 
@@ -406,10 +405,7 @@ class SlotStat(BaseModel):
     last_answer_budget: int | None = None
     last_reasoning_budget: int | None = None
     last_sent_budget: int | None = None
-    # LSBN-S-15: the fields of the `operation` mode — absent in the `legacy`
-    # form (the shape of the old consumer does not change).
-    deprecated: bool | None = Field(default=None, exclude_if=lambda v: v is None)
-    operations: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
+    # LSBN-S-15: the operations whose calls happen inside this operation's call.
     nested_calls: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
@@ -458,6 +454,19 @@ class HealthResponse(BaseModel):
     # no check yet; False — the startup check/call suppressed the slot).
     decision_ok: bool | None
     notes_count: int
+    # LSBN-F-29 (FR-7): the state counters — the notes by state (active /
+    # trash by the deletion source: 'user' | 'merge' | other — a row with a
+    # NULL label, a manual DB edit) and the vectors by the state of their
+    # note (active / trash / orphan — a vector without a note row; a defect
+    # if it is not zero). `notes_count` keeps its legacy meaning (the active
+    # notes — the same number as `notes_active`).
+    notes_active: int
+    notes_trash_user: int
+    notes_trash_merge: int
+    notes_trash_other: int
+    vectors_active: int
+    vectors_trash: int
+    vectors_orphan: int
     # LSBN-S-1: the note text's soft limit (the save/update/merge validation).
     # 3.4.1 (LSBN-T-26): from the build settings — the same number as the new databases' CHECK
     # and the self-migration target (one number — one place: MAX_NOTE_CHARS).
@@ -499,11 +508,12 @@ class HealthResponse(BaseModel):
     # #14 (arch §7.2): the backups observability — a BACKUP_DIR directory scan without
     # opening the DB + the latest verify/ship outcomes from the sidecar index.
     backups: BackupStat
-    # LSBN-S-15 (the design, B6): the mode of the slot layer (`legacy` | `operation`)
-    # and the number of the `worker_jobs` rows that still carry an old slot value
-    # (the migration of LSBN-S-14). Both fields are visible in BOTH modes — the
-    # consumer sees what is happening (the `legacy` mode: the flag and the current
-    # number of the rows).
+    # LSBN-S-15 (the design, B6): the mode of the slot layer and the number of
+    # the `worker_jobs` rows that still carry an old slot value (the migration
+    # of LSBN-S-14). Both fields are visible — the consumer sees what is
+    # happening.
+    # LSBN-S-21 (3.10.0): the mode is one — the value is always `operation`;
+    # the key stays (the external monitors read it).
     slot_mode: str
     slot_migration_pending: int
 
@@ -744,6 +754,14 @@ def build_rest_router(settings: Settings) -> APIRouter:
             judge_ok=services.judge.last_attempt_ok,
             decision_ok=decision_ok,
             notes_count=counts["notes_count"],
+            # LSBN-F-29 (FR-7): the state counters (SQL only — no models).
+            notes_active=counts["notes_active"],
+            notes_trash_user=counts["notes_trash_user"],
+            notes_trash_merge=counts["notes_trash_merge"],
+            notes_trash_other=counts["notes_trash_other"],
+            vectors_active=counts["vectors_active"],
+            vectors_trash=counts["vectors_trash"],
+            vectors_orphan=counts["vectors_orphan"],
             # LSBN-S-1: the note's soft limit is visible to the operator (from settings).
             note_chars_limit=settings.max_note_chars,
             # LSBN-D-14: the dedup brake is visible to the operator (from settings).
@@ -754,7 +772,12 @@ def build_rest_router(settings: Settings) -> APIRouter:
             slots=slots,
             # LSBN-F-34: the operations block — from the registry and settings, no I/O
             # and no model calls (model/provider/source per operation).
-            operations=operations_health(settings),
+            # LSBN-D-33: the decision channel is in the block too — its pause is
+            # the state of the breaker of the decision service (`/health.slots`).
+            operations=operations_health(
+                settings,
+                decision_paused=slots.get("decision", {}).get("state") == "paused",
+            ),
             areas=areas,
             warnings=warnings,
             decision=decision,

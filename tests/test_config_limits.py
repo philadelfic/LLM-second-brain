@@ -1,10 +1,10 @@
-"""Валидация лимитов при старте (Фаза 5, NFR-6).
+"""The validation of the limits at the start (Phase 5, NFR-6).
 
-«Все ограничения env-переопределяемы и валидируются»: кривое значение любого
-поля — фатальная ошибка конфигурации с понятным сообщением (вместо сюрпризов
-в рантайме). Проверяем: диапазоны каждого лимита, нормализацию LOG_LEVEL,
-URL-схемы внешних Ollama, обязательные пути, жёсткие потолки контрактов
-(top_k ≤ 20, limit ≤ 50), сбор ВСЕХ нарушений в один отчёт.
+"All the env-overridable restrictions are validated": a wrong value of any
+field is a fatal configuration error with a clear message (instead of the surprises
+in the runtime). We check: the ranges of every limit, the normalization of LOG_LEVEL,
+the URL schemes of the external Ollama, the mandatory paths, the hard caps of the contracts
+(top_k ≤ 20, limit ≤ 50), the collection of ALL the violations into one report.
 """
 
 from __future__ import annotations
@@ -14,9 +14,6 @@ import pytest
 from app.config import ConfigError, Settings, load_settings
 
 REQUIRED_ENV: dict[str, str] = {
-    "EMBEDDING_BASE_URL": "http://localhost:11434",
-    "SUMMARY_BASE_URL": "http://localhost:11434",
-    "SUMMARY_MODEL": "lfm2.5:latest",
     "JUDGE_BASE_URL": "http://localhost:11434",
     "JUDGE_MODEL": "lfm2.5:latest",
     "MCP_AUTH_TOKEN": "test-secret-token",
@@ -33,11 +30,11 @@ def load_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> Settings:
 
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DB_PATH", raising=False)  # дефолт §8, как в test_config
+    monkeypatch.delenv("DB_PATH", raising=False)  # the default §8, as in test_config
 
 
 class TestIntLimits:
-    """Нижние границы — ноль/отрицательные значения недопустимы."""
+    """The lower bounds — zero/negative values are not allowed."""
 
     @pytest.mark.parametrize(
         ("env_name", "bad_value"),
@@ -50,7 +47,7 @@ class TestIntLimits:
             ("MAX_GET_BATCH", "0"),
             ("RRF_K", "0"),
             ("EMBEDDING_DIM", "0"),
-            ("SUMMARY_TIMEOUT_SEC", "0"),
+            ("SUMMARIZE_TIMEOUT_SEC", "0"),
             ("JUDGE_TIMEOUT_SEC", "-30"),
             ("DEDUP_CANDIDATE_TOP_N", "0"),
             ("BACKUP_INTERVAL_SEC", "0"),
@@ -65,7 +62,7 @@ class TestIntLimits:
 
 
 class TestRangeLimits:
-    """Жёсткие потолки контрактов NFR-6 и другие конечные диапазоны."""
+    """The hard caps of the contracts NFR-6 and the other finite ranges."""
 
     def test_default_top_k_above_hard_cap_20_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
@@ -123,8 +120,8 @@ class TestRangeLimits:
             load_env(monkeypatch, DEDUP_SIMILARITY="-0.1")
 
     def test_node_hint_invalid_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """№28: потолок узлов 1..2 (FR-1.1) и текст для сравнения ≥1 — оба
-        нарушения собираются в один отчёт (NFR-6)."""
+        """№28: the cap of the nodes 1..2 (FR-1.1) and the text for the comparison ≥1 — both
+        violations are collected into one report (NFR-6)."""
         with pytest.raises(ConfigError) as exc:
             load_env(
                 monkeypatch,
@@ -138,8 +135,8 @@ class TestRangeLimits:
             load_env(monkeypatch, MEMORY_NODE_HINT_MIN_SCORE="-0.1")
 
     def test_similar_params_invalid_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """№30: пул меньше лимита и порог > 1 — оба нарушения в один отчёт
-        (NFR-6); потолок подсказок 1..3."""
+        """№30: a pool smaller than the limit and a threshold > 1 — both violations in one report
+        (NFR-6); the cap of the hints 1..3."""
         with pytest.raises(ConfigError) as exc:
             load_env(
                 monkeypatch,
@@ -154,7 +151,7 @@ class TestRangeLimits:
             load_env(monkeypatch, MEMORY_SIMILAR_LIMIT="4")
 
     def test_comment_max_chars_invalid_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """no24-01: COMMENT_MAX_CHARS — доменный лимит пометки; 0 фатален."""
+        """no24-01: COMMENT_MAX_CHARS — the domain limit of a comment; 0 is fatal."""
         with pytest.raises(ConfigError, match="comment_max_chars"):
             load_env(monkeypatch, COMMENT_MAX_CHARS="0")
         with pytest.raises(ConfigError, match="comment_max_chars"):
@@ -164,7 +161,7 @@ class TestRangeLimits:
     def test_dedup_candidate_range_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """DEDUP_CANDIDATE_SIMILARITY — в 0..1 (NFR-6, Фаза 8 Этап 2.1)."""
+        """DEDUP_CANDIDATE_SIMILARITY — in 0..1 (NFR-6, Phase 8 stage 2.1)."""
         with pytest.raises(ConfigError, match="dedup_candidate_similarity"):
             load_env(monkeypatch, DEDUP_CANDIDATE_SIMILARITY="1.5")
         with pytest.raises(ConfigError, match="dedup_candidate_similarity"):
@@ -173,7 +170,7 @@ class TestRangeLimits:
     def test_dedup_candidate_top_n_ceiling_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Топ-N кандидатов имеет потолок — защита brute-force KNN (NFR-5)."""
+        """The top-N candidates has a cap — the protection of a brute-force KNN (NFR-5)."""
         with pytest.raises(ConfigError, match="dedup_candidate_top_n"):
             load_env(monkeypatch, DEDUP_CANDIDATE_TOP_N="51")
         assert load_env(
@@ -183,14 +180,14 @@ class TestRangeLimits:
     def test_candidate_similarity_above_dedup_similarity_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Реляционная проверка: кандидат-порог ≤ «дубль»-порога.
+        """A relational check: the candidate threshold ≤ the "duplicate" threshold.
 
-        Иначе противоречивая конфигурация: кандидаты находятся, но ни один
-        не может быть признан дублем (кандидат-порог выше дубль-порога).
+        Otherwise a contradictory configuration: the candidates are found, but not one
+        of them can be recognized as a duplicate (the candidate threshold is above the duplicate threshold).
         """
         with pytest.raises(ConfigError, match="dedup_candidate_similarity"):
             load_env(monkeypatch, DEDUP_CANDIDATE_SIMILARITY="0.95")
-        # Равенство порогов допустимо: кандидат = дубль без судьи.
+        # The equality of the thresholds is allowed: a candidate = a duplicate without the judge.
         settings = load_env(monkeypatch, DEDUP_CANDIDATE_SIMILARITY="0.92")
         assert settings.dedup_candidate_similarity == settings.dedup_similarity
 
@@ -207,10 +204,11 @@ class TestStringValidation:
             load_env(monkeypatch, LOG_LEVEL="TRASH")
 
     def test_url_without_scheme_is_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        with pytest.raises(ConfigError, match="embedding_base_url"):
-            load_env(monkeypatch, EMBEDDING_BASE_URL="localhost:11434")
-        with pytest.raises(ConfigError, match="summary_base_url"):
-            load_env(monkeypatch, SUMMARY_BASE_URL="localhost:11434")
+        """The addresses of the OPERATIONS — only http(s) (one mode, 3.10.0)."""
+        with pytest.raises(ConfigError, match="embed_base_url"):
+            load_env(monkeypatch, EMBED_BASE_URL="localhost:11434")
+        with pytest.raises(ConfigError, match="summarize_base_url"):
+            load_env(monkeypatch, SUMMARIZE_BASE_URL="localhost:11434")
         with pytest.raises(ConfigError, match="judge_base_url"):
             load_env(monkeypatch, JUDGE_BASE_URL="localhost:11434")
 
@@ -233,7 +231,7 @@ class TestStringValidation:
 
 
 class TestChunkingParams:
-    """Чанковая индексация (Фаза 7): дефолты brief §4 и реляционные границы."""
+    """The chunked indexing (Phase 7): the defaults of brief §4 and the relational bounds."""
 
     def test_brief_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(monkeypatch)
@@ -290,14 +288,14 @@ class TestChunkingParams:
 
 
 class TestAreaLimits:
-    """Лимиты и пороги областей (субстрат 3.0.0, постановка 00).
+    """The limits and the thresholds of the areas (the substratum 3.0.0, statement 00).
 
-    Значения — из контракта постановки: env-настраиваемые, валидируются при
-    старте; реляционные проверки — по образцу dedup-порогов.
+    The values — from the contract of the statement: env-configurable, validated at
+    the start; the relational checks — by the pattern of the dedup thresholds.
     """
 
     DEFAULT_FIELDS = [
-        # Лимиты формы навыка — решение О. 12.10.2026 (канон §6); `name` не тронут.
+        # The limits of the skill form — the decision of O. 12.10.2026 (canon §6); `name` is not touched.
         ("skill_name_max_chars", 65),
         ("skill_description_max_chars", 400),
         ("skill_steps_max_chars", 1000),
@@ -322,7 +320,7 @@ class TestAreaLimits:
     ]
 
     def test_contract_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Все новые поля есть и равны значениям контракта постановки 00."""
+        """All the new fields are there and equal the values of the contract of statement 00."""
         settings = load_env(monkeypatch)
         for field, default in self.DEFAULT_FIELDS:
             assert getattr(settings, field) == default, field
@@ -371,7 +369,7 @@ class TestAreaLimits:
     def test_relational_checks_are_fatal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Реляционные границы: extra, бюджет анонса, зоны дедупа user."""
+        """The relational bounds: extra, the announcement budget, the zones of the user dedup."""
         with pytest.raises(ConfigError, match="skill_extra_field_max_chars"):
             load_env(
                 monkeypatch,
@@ -392,7 +390,7 @@ class TestAreaLimits:
             )
 
     def test_boundaries_accepted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Границы и равенство порогов — валидная конфигурация."""
+        """The boundaries and the equality of the thresholds — a valid configuration."""
         settings = load_env(
             monkeypatch,
             SKILL_NAME_MAX_CHARS="1",
@@ -413,7 +411,7 @@ class TestAreaLimits:
     def test_all_offenders_reported_at_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Кривые поля областей собираются в общий отчёт NFR-6."""
+        """The wrong fields of the areas are collected into the common report NFR-6."""
         with pytest.raises(ConfigError) as exc_info:
             load_env(
                 monkeypatch,
@@ -428,7 +426,7 @@ class TestAreaLimits:
 
 
 class TestBoundaryAcceptance:
-    """Штатные переопределения проходят (0 для PENDING_RETRY_SEC — тестовый режим)."""
+    """The standard overrides pass (0 for PENDING_RETRY_SEC — the test mode)."""
 
     def test_tolerance_values_pass(self, monkeypatch: pytest.MonkeyPatch) -> None:
         settings = load_env(
@@ -448,7 +446,7 @@ class TestErrorReport:
     def test_all_offenders_reported_at_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Кривые поля собираются в один отчёт — правим окружение за 1 рестарт."""
+        """The wrong fields are collected into one report — we fix the environment in 1 restart."""
         with pytest.raises(ConfigError) as exc_info:
             load_env(
                 monkeypatch,
@@ -463,8 +461,8 @@ class TestErrorReport:
 
 
 class TestLinkLimits:
-    """Связи заметок (lsb-0010): потолок/пул ≥ 1, пороги 0..1 (уровень 0),
-    пороги и правила уровня 1 (lsb-0010-02)."""
+    """The note links (lsb-0010): the cap/the pool ≥ 1, the thresholds 0..1 (level 0),
+    the thresholds and the rules of level 1 (lsb-0010-02)."""
 
     @pytest.mark.parametrize("bad_value", ["0", "-1"])
     def test_link_top_below_one_is_fatal(
@@ -488,7 +486,7 @@ class TestLinkLimits:
             load_env(monkeypatch, LINK_LAZY_THRESHOLD=bad_value)
 
     def test_link_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Дефолты §3.1: потолок 3, порог = SCORE_THRESHOLD (0.50), пул 20."""
+        """The defaults §3.1: the cap 3, the threshold = SCORE_THRESHOLD (0.50), the pool 20."""
         settings = load_env(monkeypatch)
         assert settings.link_top == 3
         assert settings.link_lazy_threshold == 0.50
@@ -499,7 +497,7 @@ class TestLinkLimits:
     def test_link_cosine_threshold_out_of_range_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch, bad_value: str
     ) -> None:
-        """Уровень 1 (lsb-0010-02): порог косинуса — доля 0..1."""
+        """Level 1 (lsb-0010-02): the cosine threshold — a share of 0..1."""
         with pytest.raises(ConfigError, match="link_cosine_threshold"):
             load_env(monkeypatch, LINK_COSINE_THRESHOLD=bad_value)
 
@@ -510,19 +508,19 @@ class TestLinkLimits:
     def test_link_entities_below_one_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch, env_name: str, bad_value: str
     ) -> None:
-        """Правило `entities`: число общих слов и длина значимого слова ≥ 1."""
+        """The rule `entities`: the number of the common words and the length of a meaningful word ≥ 1."""
         with pytest.raises(ConfigError, match=env_name.lower()):
             load_env(monkeypatch, **{env_name: bad_value})
 
     def test_lazy_above_cosine_is_fatal(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Ленивый порог не выше порога связи: иначе фолбэк строже ядра."""
+        """The lazy threshold is not above the link threshold: otherwise the fallback is stricter than the core."""
         with pytest.raises(ConfigError, match="link_lazy_threshold"):
             load_env(
                 monkeypatch, LINK_LAZY_THRESHOLD="0.80", LINK_COSINE_THRESHOLD="0.60"
             )
 
     def test_level1_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Дефолты уровня 1 (FR-2.3, arch §3.3): порог 0.70, слова 2 и 5."""
+        """The defaults of level 1 (FR-2.3, arch §3.3): the threshold 0.70, the words 2 and 5."""
         settings = load_env(monkeypatch)
         assert settings.link_cosine_threshold == 0.70
         assert settings.link_cosine_threshold > settings.link_lazy_threshold
@@ -531,10 +529,10 @@ class TestLinkLimits:
 
 
 class TestJobLimits:
-    """Фоновые джобы каркаса (lsb-0014): расписание из окружения (FR-1.2).
+    """The background jobs of the harness (lsb-0014): the schedule from the environment (FR-1.2).
 
-    Джоба расчёта связей `links` (lsb-0010-03, FR-2.2): интервал ≥ 30,
-    батч ≥ 1 (нулевой батч не разобрал бы backfill никогда).
+    The links calculation job `links` (lsb-0010-03, FR-2.2): the interval ≥ 30,
+    the batch ≥ 1 (a zero batch would never parse the backfill).
     """
 
     def test_links_interval_below_thirty_is_fatal(
@@ -552,7 +550,7 @@ class TestJobLimits:
     def test_links_job_defaults_and_overrides(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Дефолты §3.6: включена, 300 с, батч 100; значения переопределяемы."""
+        """The defaults §3.6: enabled, 300 s, the batch 100; the values are overridable."""
         defaults = load_env(monkeypatch)
         assert defaults.job_links_enabled is True
         assert defaults.job_links_interval_sec == 300
@@ -569,8 +567,8 @@ class TestJobLimits:
 
 
 class TestNodesJobLimits:
-    """Джоба обхода `default` `nodes` (lsb-0011): интервал ≥ 30, батч ≥ 1,
-    бюджет классификатора ≥ 1 и не выше батча."""
+    """The walk job of the `default` `nodes` (lsb-0011): the interval ≥ 30, the batch ≥ 1,
+    the budget of the classifier ≥ 1 and not above the batch."""
 
     def test_nodes_interval_below_thirty_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
@@ -587,14 +585,14 @@ class TestNodesJobLimits:
     def test_nodes_classifier_budget_below_one_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """lsb-0011-02: бюджет вызовов классификатора ≥ 1."""
+        """lsb-0011-02: the budget of the classifier calls ≥ 1."""
         with pytest.raises(ConfigError, match="job_nodes_classifier_budget"):
             load_env(monkeypatch, JOB_NODES_CLASSIFIER_BUDGET="0")
 
     def test_nodes_classifier_budget_above_batch_is_fatal(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Бюджет модели не выше общего бюджета обработок за прогон."""
+        """The model budget is not above the common budget of the processing per run."""
         with pytest.raises(ConfigError, match="job_nodes_classifier_budget"):
             load_env(
                 monkeypatch,
@@ -605,7 +603,7 @@ class TestNodesJobLimits:
     def test_nodes_job_defaults_and_overrides(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Дефолты §3.2: включена, 3600 с, батч 20, бюджет 10; переопределяемы."""
+        """The defaults §3.2: enabled, 3600 s, the batch 20, the budget 10; overridable."""
         defaults = load_env(monkeypatch)
         assert defaults.job_nodes_enabled is True
         assert defaults.job_nodes_interval_sec == 3600
@@ -624,12 +622,12 @@ class TestNodesJobLimits:
         assert custom.job_nodes_classifier_budget == 5
 
 
-# --- 3.4.1 (LSBN-T-26/LSBN-T-27): диапазоны новых/переехавших настроек ------
+# --- 3.4.1 (LSBN-T-26/LSBN-T-27): the ranges of the new/moved settings ------
 
 
 class TestNoteLimitRange:
-    """MAX_NOTE_CHARS валидируется диапазоном 500..20000 (Ruling 28.10.2026):
-    конфиг не должен ломать контракт частей слияния."""
+    """MAX_NOTE_CHARS is validated by the range 500..20000 (the Ruling 28.10.2026):
+    the config must not break the contract of the merge parts."""
 
     @pytest.mark.parametrize("bad", ["499", "20001", "0", "-5"])
     def test_out_of_range_is_fatal(
@@ -647,7 +645,7 @@ class TestNoteLimitRange:
 
 
 class TestMigrationSlotBreakerRanges:
-    """Разделитель слота нарезки (LSBN-T-27): партия 1..100, пауза 0..86400."""
+    """The slicing-slot breaker (LSBN-T-27): the batch 1..100, the pause 0..86400."""
 
     @pytest.mark.parametrize("bad", ["0", "101", "-1", "1000"])
     def test_migration_batch_out_of_range_is_fatal(
@@ -678,17 +676,17 @@ class TestMigrationSlotBreakerRanges:
         assert settings.migration_pause_sec == int(good)
 
 
-# --- LSBN-D-14 (3.6.2): операторский тормоз фонового дедупа -----------------
+# --- LSBN-D-14 (3.6.2): the operator's brake of the background dedup -----------------
 
 
 class TestDedupBrake:
-    """DEDUP_ENABLED: дефолт — включено; false — джоба судьи не стартует."""
+    """DEDUP_ENABLED: the default — enabled; false — the judge job does not start."""
 
     def test_default_and_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Дефолт true; DEDUP_ENABLED=false читается как False."""
+        """The default is true; DEDUP_ENABLED=false is read as False."""
         assert load_env(monkeypatch).dedup_enabled is True
         custom = load_env(monkeypatch, DEDUP_ENABLED="false")
         assert custom.dedup_enabled is False
-        # Тормоз не трогает пороги дедупа: 0.92/0.80 остаются как были.
+        # The brake does not touch the dedup thresholds: 0.92/0.80 remain as they were.
         assert custom.dedup_similarity == 0.92
         assert custom.dedup_candidate_similarity == 0.80

@@ -123,6 +123,9 @@ CREATE TABLE IF NOT EXISTS notes (
   created_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
   updated_at     TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
   deleted_at     TEXT    NULL,
+  -- LSBN-F-29: the source of the deletion — 'user' | 'merge'; NULL = an active
+  -- note. Not a reference: no FK, no index.
+  deleted_source TEXT    NULL,
   namespace      TEXT    NOT NULL DEFAULT 'default',
   classified_at  TEXT    NULL,
   hint_path      TEXT    NULL,
@@ -904,6 +907,12 @@ def init_db(settings: Settings, *, note_chars: int | None = None) -> None:
             # the embedding check: history is about content and never addresses
             # vector tables.
             _migrate_history_schema(conn, settings)
+            # LSBN-F-29: the notes.deleted_source column ('user' | 'merge' |
+            # NULL) + the backfill of the inherited trash. AFTER the history
+            # schema — the backfill reads `record_versions` (the merge delete
+            # versions) — and BEFORE the first trash cleanup (the job starts
+            # after the init).
+            _migrate_deleted_source_column(conn)
             # Vectors (Phase 3 + the 2026-08-29 decision; Phase 7: + chunk
             # vectors): created at the first start; on a mismatch between the
             # recorded configuration (model/dimension) and env — a full
@@ -1113,6 +1122,37 @@ def _migrate_expiration_columns(conn: sqlite3.Connection) -> None:
     if "expires_at" not in columns:
         conn.execute("ALTER TABLE notes ADD COLUMN expires_at TEXT")
     conn.execute(_NOTE_EXPIRATIONS_DDL)
+
+
+def _migrate_deleted_source_column(conn: sqlite3.Connection) -> None:
+    """The LSBN-F-29 zero migration: notes.deleted_source TEXT (nullable).
+
+            Fresh databases get the column from _NOTES_DDL; inherited ones —
+            ALTER TABLE ADD COLUMN (idempotent). The values: 'user' (a user
+            deletion) | 'merge' (a merge absorption) | NULL (an active note).
+
+            The backfill of the inherited trash: a note with a merge delete
+            version (`record_versions` entity='note', event='delete',
+            source='merge') — 'merge'; the rest of the trash — 'user'. The
+            backfill is idempotent: it touches only the rows with a NULL
+            label (the already labelled rows keep their label).
+
+            The call site is AFTER `_migrate_history_schema` — the backfill
+            reads `record_versions`, and that table is created there.
+    """
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(notes)")}
+    if "deleted_source" not in columns:
+        conn.execute("ALTER TABLE notes ADD COLUMN deleted_source TEXT")
+    conn.execute(
+        "UPDATE notes SET deleted_source = 'merge' "
+        "WHERE deleted_at IS NOT NULL AND deleted_source IS NULL "
+        "AND id IN (SELECT entity_id FROM record_versions "
+        "WHERE entity = 'note' AND event = 'delete' AND source = 'merge')"
+    )
+    conn.execute(
+        "UPDATE notes SET deleted_source = 'user' "
+        "WHERE deleted_at IS NOT NULL AND deleted_source IS NULL"
+    )
 
 
 def _migrate_node_order_columns(conn: sqlite3.Connection) -> None:
@@ -1733,12 +1773,11 @@ def selfheal_chunk_orphans(conn: sqlite3.Connection) -> None:
 def _effective_embedding_values(settings: Settings) -> tuple[str, str]:
     """The effective embedding model and provider (release 3.9.0, LSBN-S-18).
 
-            The `operation` mode - the values of the `embed` operation
+            The values of the `embed` operation
             (`SlotSpec.for_operation("embed", settings)` - the very source the
-            vectorization uses, app/services/embedding.py); the `legacy` mode -
-            the slot values (`EMBEDDING_MODEL` / `EMBEDDING_PROVIDER`), exactly
-            as before: there the slot value IS the effective one (the brief's
-            decision 3).
+            vectorization uses, app/services/embedding.py). LSBN-S-21 (3.10.0):
+            the mode of the slot layer is gone - there is one source (the
+            operation's own env).
 
             The dimension has no per-operation counterpart: it is pinned at the
             database creation (the vec0 table) - `settings.embedding_dim`.
@@ -1747,12 +1786,9 @@ def _effective_embedding_values(settings: Settings) -> tuple[str, str]:
             layer at import time (app.services imports app.storage - a cycle).
     """
     from app.services.llm_client import SlotSpec  # local, no import cycle
-    from app.services.operations import operation_mode
 
-    if operation_mode(settings):
-        spec, _sources = SlotSpec.for_operation("embed", settings)
-        return spec.model, spec.provider
-    return settings.embedding_model, settings.embedding_provider
+    spec, _sources = SlotSpec.for_operation("embed", settings)
+    return spec.model, spec.provider
 
 
 def _sync_embedding_meta(conn: sqlite3.Connection, settings: Settings) -> None:
@@ -1791,9 +1827,9 @@ def _sync_embedding_meta(conn: sqlite3.Connection, settings: Settings) -> None:
 
     Release 3.9.0 (LSBN-S-18): the model and the provider are compared and
     written as the EFFECTIVE values of the `embed` operation (the
-    `_effective_embedding_values` helper) — in the `operation` mode the
-    operation's own env (`EMBED_MODEL` / `EMBED_PROVIDER`), in the `legacy`
-    mode the slot values (unchanged). The same effective values go into the
+    `_effective_embedding_values` helper) — the operation's own env
+    (`EMBED_MODEL` / `EMBED_PROVIDER`). LSBN-S-21 (3.10.0): the mode of the
+    slot layer is gone — one source. The same effective values go into the
     meta and into the reindex event: a slot value in the meta would make the
     next start see a false "the model changed" (a needless reindex) or miss a
     real change.

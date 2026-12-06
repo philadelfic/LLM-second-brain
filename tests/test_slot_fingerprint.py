@@ -1,16 +1,25 @@
-"""Отпечаток конфигурации слота (lsbdef0008-02/-03, релиз 3.2.0; arch §5, §8, §13.8).
+"""The slot configuration fingerprint (lsbdef0008-02/-03, release 3.2.0; arch §5, §8, §13.8).
 
-Чистая функция: состав конфигурации, от которого зависит качество ответа
-слота, — провайдер, модель, тип модели, «думать / не думать» (THINK), бюджет
-вывода, заявленный контекст, клиентский таймаут и защитный потолок, а также
-параметры decision-слота. Смена любого слагаемого — «причина ушла»: старт
-воркера сравнивает отпечаток с записанным в `meta` и снимает `attention_at`
-(механизм блока 2; здесь — только состав). THINK и таймаут входят потому, что
-смена «думать / не думать» и смена таймаута меняют исход вызова (`timeout`
-вместо ответа), то есть это тоже причина, а не деталь оформления: боевой
-случай 30.09–01.10.2026 — слоты держали на `JUDGE_THINK=false` + малый бюджет,
-и правка размышления не размораживала пары. Секреты (`*_API_KEY`) в отпечаток
-не входят: он живёт в `meta` и попадает в события журнала.
+A pure function: the composition of the configuration the answer quality of a
+slot depends on — provider, model, model type, "think / do not think" (THINK),
+the output budget, the declared context, the client timeout and the safety
+cap, plus the decision slot parameters. A change of any term is a "reason
+gone": the worker start compares the fingerprint with the one stored in `meta`
+and releases `attention_at` (the block 2 mechanism; here — the composition
+only). THINK and the timeout are in because a change of "think / do not
+think" and a change of the timeout change the call outcome (`timeout` instead
+of an answer), i.e. that is also a reason, not a formatting detail: the live
+case of 30.09-01.10.2026 — the slots were held at `JUDGE_THINK=false` + a
+small budget, and a reasoning edit did not unfreeze the pairs. The secrets
+(`*_API_KEY`) are not in the fingerprint: it lives in `meta` and gets into
+the journal events.
+
+Release 3.10.0 (LSBN-S-21): there is no slot mode — there is only one
+(`operation`), and in it the group layer is out of the chain: only what
+ACTS is in the fingerprint. Hence the composition is `FINGERPRINT_FIELDS`
+(without the group `summary_*`), and an inert group value does NOT change
+the fingerprint. The composition is exactly one — there is no composition
+picking function in the code.
 """
 
 from __future__ import annotations
@@ -26,19 +35,13 @@ from app.services.slot_budget import (
     slot_config_fingerprint,
 )
 
-# Перечень и порядок слагаемых отпечатка — часть контракта (lsbdef0008-03):
-# THINK стоит сразу за типом модели, таймаут — сразу за заявленным контекстом.
+# The set and the order of the fingerprint terms are part of the contract
+# (lsbdef0008-03): THINK right after the model type, the timeout right after
+# the declared context.
 EXPECTED_FINGERPRINT_FIELDS: tuple[str, ...] = (
-    "summary_model",
-    "summary_provider",
-    "summary_model_type",
-    "summary_think",
-    "summary_num_predict",
-    "summary_context_tokens",
-    "summary_timeout_sec",
     "slot_max_output_tokens",
     "slot_prompt_reserve_tokens",
-    # LSBN-T-33: бюджет рассуждения (глобальный слот-уровень).
+    # LSBN-T-33: the reasoning budget (the global slot level).
     "slot_reasoning_num_predict",
     "judge_model",
     "judge_provider",
@@ -48,8 +51,8 @@ EXPECTED_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "judge_context_tokens",
     "judge_timeout_sec",
     "judge_reasoning_num_predict",
-    # LSBN-F-34: плоские поля операций (7 на генеративную операцию,
-    # 3 у embed) — правка env операции тоже «причина ушла».
+    # LSBN-F-34: the flat operation fields (7 per generative operation, 3 for
+    # embed) — an operation env edit is also a "reason gone".
     "summarize_model",
     "summarize_provider",
     "summarize_model_type",
@@ -113,6 +116,24 @@ EXPECTED_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "decision_model",
     "decision_threshold",
     "decision_uncertainty_zone",
+    # Release 3.10.0 (LSBN-E-2, P-22): the budget knobs of the eight generative
+    # operations — the repair rounds and the budget mode.
+    "summarize_max_rounds",
+    "summarize_budget_mode",
+    "title_max_rounds",
+    "title_budget_mode",
+    "merge_max_rounds",
+    "merge_budget_mode",
+    "split_max_rounds",
+    "split_budget_mode",
+    "classify_max_rounds",
+    "classify_budget_mode",
+    "describe_max_rounds",
+    "describe_budget_mode",
+    "judge_max_rounds",
+    "judge_budget_mode",
+    "structure_judge_max_rounds",
+    "structure_judge_budget_mode",
 )
 
 
@@ -125,11 +146,12 @@ def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings
 
 
 def _carrier(settings: Settings, **overrides: object) -> SimpleNamespace:
-    """Носитель полей отпечатка (decision-параметры — до блока F-12).
+    """A carrier of the fingerprint fields (the decision parameters — before the F-12 block).
 
-    Поля `DECISION_*` приезжают своим блоком (LSBN-F-12), поэтому отпечаток
-    читает их через `getattr` с дефолтами arch §8, а тест подаёт те же значения
-    носителем — менять decision-параметры без самого слота.
+    The `DECISION_*` fields arrive as their own block (LSBN-F-12), so the
+    fingerprint reads them via `getattr` with the arch §8 defaults, and the
+    test feeds the same values by a carrier — changing the decision parameters
+    without the slot itself.
     """
     values = {
         name: getattr(settings, name, FINGERPRINT_DEFAULTS.get(name, ""))
@@ -140,12 +162,12 @@ def _carrier(settings: Settings, **overrides: object) -> SimpleNamespace:
 
 
 def _parts(fingerprint: str) -> dict[str, str]:
-    """Отпечаток → слагаемые по именам полей (порядок задаёт `FINGERPRINT_FIELDS`)."""
+    """The fingerprint → the terms by the field names (the order is set by the fingerprint composition)."""
     return dict(zip(FINGERPRINT_FIELDS, fingerprint.split("|"), strict=True))
 
 
 def test_fingerprint_stable(tmp_path, monkeypatch) -> None:
-    """Одни и те же настройки → одна и та же строка (детерминизм)."""
+    """The same settings → the same string (determinism)."""
     settings = _settings(tmp_path, monkeypatch)
     assert slot_config_fingerprint(settings) == slot_config_fingerprint(settings)
     same = _settings(tmp_path, monkeypatch)
@@ -156,20 +178,30 @@ def test_fingerprint_stable(tmp_path, monkeypatch) -> None:
 
 
 def test_fingerprint_composition(tmp_path, monkeypatch) -> None:
-    """Состав и порядок слагаемых отпечатка (lsbdef0008-03; arch §5/§13.8)."""
+    """The composition and the order of the fingerprint terms (lsbdef0008-03; arch §5/§13.8).
+
+    Release 3.10.0 (LSBN-S-21): the composition is ONE — the acting operation
+    fields (the group `summary_*` are out of the chain and out of the
+    fingerprint). The field order is part of the contract and does NOT change.
+    """
     assert FINGERPRINT_FIELDS == EXPECTED_FINGERPRINT_FIELDS
     settings = _settings(tmp_path, monkeypatch)
-    assert list(_parts(slot_config_fingerprint(settings))) == list(FINGERPRINT_FIELDS)
+    assert list(_parts(slot_config_fingerprint(settings))) == list(
+        FINGERPRINT_FIELDS
+    )
+    # LSBN-S-21 (3.10.0): the group fields left the composition together with
+    # the slot layer — the composition is one, and it matches the full list.
+    assert not [name for name in FINGERPRINT_FIELDS if name.startswith("summary_")]
 
 
 def test_fingerprint_changes_with_budget_and_context(tmp_path, monkeypatch) -> None:
-    """Бюджет вывода, контекст, запас и защитный потолок входят в отпечаток."""
+    """The output budget, the context, the reserve and the safety cap are in the fingerprint."""
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     budget = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_NUM_PREDICT="1024")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_NUM_PREDICT="1024")
     )
     context = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_CONTEXT_TOKENS="8192")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_CONTEXT_TOKENS="8192")
     )
     cap = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, SLOT_MAX_OUTPUT_TOKENS="4096")
@@ -177,8 +209,9 @@ def test_fingerprint_changes_with_budget_and_context(tmp_path, monkeypatch) -> N
     reserve = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, SLOT_PROMPT_RESERVE_TOKENS="1024")
     )
-    # LSBN-T-33: бюджет рассуждения (глобальный и операционный) — тоже слагаемое:
-    # правка не снимала бы «требует вмешательства» у заданий.
+    # LSBN-T-33: the reasoning budget (the global and the operation one) is a
+    # term too: without it an edit would not release the "needs attention"
+    # jobs.
     reasoning = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, SLOT_REASONING_NUM_PREDICT="4096")
     )
@@ -191,10 +224,10 @@ def test_fingerprint_changes_with_budget_and_context(tmp_path, monkeypatch) -> N
 
 
 def test_fingerprint_changes_with_model_type(tmp_path, monkeypatch) -> None:
-    """Тип модели каждого генеративного слота меняет отпечаток."""
+    """The model type of every generative slot changes the fingerprint."""
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     summary = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_MODEL_TYPE="reasoning")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_MODEL_TYPE="reasoning")
     )
     judge = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, JUDGE_MODEL_TYPE="reasoning")
@@ -203,50 +236,51 @@ def test_fingerprint_changes_with_model_type(tmp_path, monkeypatch) -> None:
 
 
 def test_fingerprint_changes_with_think(tmp_path, monkeypatch) -> None:
-    """Смена «думать / не думать» меняет отпечаток (дефект 12.10.2026, FR-2.3).
+    """A change of "think / do not think" changes the fingerprint (the defect of 12.10.2026, FR-2.3).
 
-    Без THINK в отпечатке правка размышления не снимала внимание: пары,
-    замороженные на временном обходе `JUDGE_THINK=false` + малый бюджет,
-    оставались «требует вмешательства» без ручных действий.
+    Without THINK in the fingerprint a reasoning edit did not release the
+    attention: the pairs frozen during the temporary `JUDGE_THINK=false` +
+    small budget workaround stayed "needs attention" without manual actions.
     """
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     summary_off = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_THINK="false")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_THINK="false")
     )
     judge_on = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, JUDGE_THINK="true", JUDGE_NUM_PREDICT="4096")
     )
     assert len({base, summary_off, judge_on}) == 3
-    # bool приводится к True/False (не 1/0) — отпечаток читает человек в журнале
-    assert _parts(base)["summary_think"] == "True"
-    assert _parts(summary_off)["summary_think"] == "False"
+    # bool is rendered as True/False (not 1/0) — a human reads the fingerprint in the journal
+    assert _parts(base)["summarize_think"] == "None"
+    assert _parts(summary_off)["summarize_think"] == "False"
     assert _parts(judge_on)["judge_think"] == "True"
 
 
 def test_fingerprint_changes_with_timeout(tmp_path, monkeypatch) -> None:
-    """Смена клиентского таймаута меняет отпечаток (дефект 12.10.2026).
+    """A change of the client timeout changes the fingerprint (the defect of 12.10.2026).
 
-    Таймаут — часть «причины»: вызов, упавший в `timeout` вместо ответа,
-    лечится не правкой пары, а сменой конфигурации слота (arch §13.4).
+    The timeout is part of the "reason": a call that fell into `timeout`
+    instead of an answer is cured not by editing the pair but by a change of
+    the slot configuration (arch §13.4).
     """
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     summary = slot_config_fingerprint(
-        _settings(tmp_path, monkeypatch, SUMMARY_TIMEOUT_SEC="120")
+        _settings(tmp_path, monkeypatch, SUMMARIZE_TIMEOUT_SEC="120")
     )
     judge = slot_config_fingerprint(
         _settings(tmp_path, monkeypatch, JUDGE_TIMEOUT_SEC="60")
     )
     assert len({base, summary, judge}) == 3
-    assert _parts(summary)["summary_timeout_sec"] == "120"
+    assert _parts(summary)["summarize_timeout_sec"] == "120"
     assert _parts(judge)["judge_timeout_sec"] == "60"
 
 
 def test_fingerprint_changes_with_operation_env(tmp_path, monkeypatch) -> None:
-    """Плоское env операции меняет отпечаток (LSBN-F-34, решение №7 брифа).
+    """The flat operation env changes the fingerprint (LSBN-F-34, the brief decision no. 7).
 
-    Правка MERGE_MODEL/TITLE_TIMEOUT_SEC — тоже «причина ушла»: без
-    операционных слагаемых смена конфигурации одного процесса не снимала бы
-    «требует вмешательства» у заданий (lsbdef0008-02).
+    A MERGE_MODEL/TITLE_TIMEOUT_SEC edit is also a "reason gone": without the
+    operation terms a change of one process's configuration would not release
+    the "needs attention" jobs (lsbdef0008-02).
     """
     base = slot_config_fingerprint(_settings(tmp_path, monkeypatch))
     merged = slot_config_fingerprint(
@@ -262,16 +296,17 @@ def test_fingerprint_changes_with_operation_env(tmp_path, monkeypatch) -> None:
 
 
 def test_fingerprint_has_no_operation_secrets() -> None:
-    """Ключи и адреса операций в отпечатке отсутствуют (LSBN-F-34)."""
+    """The operation keys and addresses are absent from the fingerprint (LSBN-F-34)."""
     assert not [name for name in FINGERPRINT_FIELDS if name.endswith("api_key")]
     assert not [name for name in FINGERPRINT_FIELDS if name.endswith("base_url")]
 
 
 def test_fingerprint_changes_with_decision_params(tmp_path, monkeypatch) -> None:
-    """Включение decision и его пороги меняют отпечаток.
+    """Enabling the decision and its thresholds change the fingerprint.
 
-    «Включённый decision сам возвращает безнадёжные задания в работу»
-    (lsbdef-0008 FR-2.3) достижимо только если его параметры — часть отпечатка.
+    "An enabled decision returns the hopeless jobs to work by itself"
+    (lsbdef-0008 FR-2.3) is achievable only if its parameters are part of the
+    fingerprint.
     """
     settings = _settings(tmp_path, monkeypatch)
     base = slot_config_fingerprint(_carrier(settings))
@@ -290,15 +325,67 @@ def test_fingerprint_changes_with_decision_params(tmp_path, monkeypatch) -> None
 
 
 def test_fingerprint_has_no_secrets(tmp_path, monkeypatch) -> None:
-    """Ключи доступа в отпечаток не входят (он пишется в `meta` и в журнал)."""
+    """The access keys are not in the fingerprint (it is written to `meta` and to the journal)."""
     settings = _settings(
         tmp_path,
         monkeypatch,
         SUMMARY_API_KEY="sk-secret-summary",
         JUDGE_API_KEY="sk-secret-judge",
-        SUMMARY_THINK="false",
+        SUMMARIZE_THINK="false",
         JUDGE_TIMEOUT_SEC="120",
     )
     fingerprint = slot_config_fingerprint(settings)
     assert "sk-secret" not in fingerprint
     assert not [name for name in FINGERPRINT_FIELDS if name.endswith("api_key")]
+
+
+# --- the composition of the one mode (LSBN-S-19, fix cycle 1; LSBN-S-21) ------
+
+
+def test_the_fingerprint_composition_holds_only_what_acts(
+    tmp_path, monkeypatch
+) -> None:
+    """The fingerprint holds only what really acts.
+
+    A change of the INERT `SUMMARY_MODEL` (the slot layer is out of the chain)
+    must not release the jobs' attention — only a change of what acts counts
+    as a "reason gone".
+    """
+    operation = _settings(tmp_path, monkeypatch)
+    # The composition is one (the mode is one — 3.10.0): no composition picking function.
+    assert not [name for name in FINGERPRINT_FIELDS if name.startswith("summary_")]
+    # The inert group fields are out of the composition; the acting ones are in.
+    assert "summary_model" not in FINGERPRINT_FIELDS
+    assert "judge_model" in FINGERPRINT_FIELDS  # JUDGE_* is an operation
+    assert "summarize_model" in FINGERPRINT_FIELDS
+    assert "slot_max_output_tokens" in FINGERPRINT_FIELDS
+    # A change of an inert fingerprint value does NOT change it.
+    inert = _settings(tmp_path, monkeypatch, SUMMARY_MODEL="other-model")
+    assert slot_config_fingerprint(inert) == slot_config_fingerprint(operation)
+    # A change of an acting (operation) value — changes it.
+    active = _settings(tmp_path, monkeypatch, MERGE_MODEL="merge-x")
+    assert slot_config_fingerprint(active) != slot_config_fingerprint(operation)
+    judge = _settings(tmp_path, monkeypatch, JUDGE_MODEL="judge-x")
+    assert slot_config_fingerprint(judge) != slot_config_fingerprint(operation)
+
+
+def test_the_composition_is_one_and_the_mode_is_gone() -> None:
+    """The composition is exactly one — the code has neither a composition picker nor a mode.
+
+    LSBN-S-21 (3.10.0): there is no slot mode, so the fingerprint composition
+    is one. The guard: no composition picking function (`fingerprint_fields`),
+    no second composition (`OPERATION_FINGERPRINT_FIELDS`), no group fields
+    in it.
+    """
+    import app.services.slot_budget as budget
+
+    assert not hasattr(budget, "fingerprint_fields")
+    assert not hasattr(budget, "OPERATION_FINGERPRINT_FIELDS")
+    assert not hasattr(budget, "LEGACY_ONLY_FINGERPRINT_FIELDS")
+    # `slot_model()`/`operation_mode()` — the mode constants in `operations.py`
+    # (P1): the mode is one, no values are picked.
+    from app.services.operations import operation_mode, slot_model
+    from app.config import Settings
+
+    assert slot_model(Settings()) == "operation"
+    assert operation_mode(Settings()) is True

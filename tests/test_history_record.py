@@ -1,11 +1,11 @@
-"""Запись версий истории (№41, постановка no41-01): baseline, дельты, события.
+"""Version record of history (№41, task no41-01): baseline, deltas, events.
 
-Версия пишется ТОЛЬКО на соединении вызывающего, внутри его `transaction()`
-(FR-2.4, §13.5) — слой сам соединений и транзакций на пути записи не открывает.
-`version=1` — baseline (проекция целиком), дальше дельты от головной версии;
-пустая правка версии не создаёт; событие (удаление) — версия без дельты.
-Для навыка `skills.version` остаётся зеркалом головной версии (§13.7), источник
-и сессия версии приходят из contextvar (`bind_origin`, §13.4).
+A version is written ONLY on the caller's connection, inside its `transaction()`
+(FR-2.4, §13.5) — the layer itself does not open connections or transactions on the write path.
+`version=1` — baseline (the whole projection), then deltas from the head version;
+an empty edit creates no version; an event (deletion) — a version without a delta.
+For a skill `skills.version` remains a mirror of the head version (§13.7), the source
+and the session of a version come from contextvar (`bind_origin`, §13.4).
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def _fields(entity: str, entity_id: int, version: int) -> dict[str, Any] | None:
 
 
 def _note_projection(row: sqlite3.Row) -> dict[str, Any]:
-    """Проекция заметки по §5.3 (текст/название/узел/срок; авто-`summary` — нет)."""
+    """Note projection per §5.3 (text/title/node/due; no auto-`summary`)."""
     return {
         "text": row["text"],
         "title": row["title"],
@@ -84,7 +84,7 @@ def _note_projection(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def test_record_initial_baseline() -> None:
-    """Baseline: `version=1`, `event='baseline'`, snapshot заполнен, delta NULL."""
+    """Baseline: `version=1`, `event='baseline'`, snapshot filled, delta NULL."""
     settings = _settings()
 
     with session(settings) as conn, transaction(conn):
@@ -103,7 +103,7 @@ def test_record_initial_baseline() -> None:
 
 
 def test_record_change_increments_head() -> None:
-    """Правка: новая версия = head+1, дельта заполнена, snapshot пуст."""
+    """Edit: the new version = head+1, the delta is filled, the snapshot is empty."""
     settings = _settings()
     with session(settings) as conn, transaction(conn):
         record_initial(conn, ENTITY_NOTE, 1, NOTE_FIELDS)
@@ -123,7 +123,7 @@ def test_record_change_increments_head() -> None:
 
 
 def test_record_change_noop_returns_none() -> None:
-    """Без изменений версия не пишется: результат `None`, число версий прежнее."""
+    """Without changes no version is written: the result is `None`, the version count is the same."""
     settings = _settings()
     with session(settings) as conn, transaction(conn):
         record_initial(conn, ENTITY_NOTE, 1, NOTE_FIELDS)
@@ -136,7 +136,7 @@ def test_record_change_noop_returns_none() -> None:
 
 
 def test_record_event_delete_has_no_delta() -> None:
-    """Событие удаления: `changed='[]'`, дельта пуста (версия-событие, FR-6.1)."""
+    """Deletion event: `changed='[]'`, the delta is empty (an event version, FR-6.1)."""
     settings = _settings()
     with session(settings) as conn, transaction(conn):
         record_initial(conn, ENTITY_NOTE, 1, NOTE_FIELDS)
@@ -153,7 +153,7 @@ def test_record_event_delete_has_no_delta() -> None:
 
 
 def test_skill_version_mirror() -> None:
-    """Для навыка `skills.version` — зеркало головной версии истории."""
+    """For a skill `skills.version` — a mirror of the head history version."""
     settings = _settings()
     with session(settings) as conn, transaction(conn):
         conn.execute(
@@ -176,7 +176,7 @@ def test_skill_version_mirror() -> None:
 
 
 def test_reconstruct_equals_live_projection() -> None:
-    """Инвариант FR-1.3: `reconstruct(head)` = проекция живой строки (3 правки)."""
+    """Invariant FR-1.3: `reconstruct(head)` = the live row projection (3 edits)."""
     settings = _settings()
     with session(settings) as conn, transaction(conn):
         conn.execute(
@@ -209,7 +209,7 @@ def test_reconstruct_equals_live_projection() -> None:
 
 
 def test_origin_from_contextvar() -> None:
-    """Источник и сессия версии — из `bind_origin` (§13.4), вне него — дефолт."""
+    """The source and the session of a version — from `bind_origin` (§13.4), outside it — the default."""
     settings = _settings()
 
     assert current_origin() == (DEFAULT_SOURCE, None)
@@ -226,7 +226,7 @@ def test_origin_from_contextvar() -> None:
 
 
 def test_record_change_rollback_event() -> None:
-    """Откат: версия `event='rollback'` с `restore_from`, история не переписана."""
+    """Rollback: a version with `event='rollback'` and `restore_from`, the history is not rewritten."""
     settings = _settings()
     with session(settings) as conn, transaction(conn):
         record_initial(conn, ENTITY_NOTE, 3, NOTE_FIELDS)
@@ -243,6 +243,6 @@ def test_record_change_rollback_event() -> None:
     assert int(row["restore_from"]) == 1
     assert row["source"] == "rest"
     assert json.loads(row["changed"]) == ["text"]
-    # История не переписана: прежние версии на месте, восстановление совпадает.
+    # The history is not rewritten: the previous versions are in place, the reconstruction matches.
     assert [int(item["version"]) for item in _versions(ENTITY_NOTE, 3)] == [1, 2, 3]
     assert _fields(ENTITY_NOTE, 3, 3) == NOTE_FIELDS

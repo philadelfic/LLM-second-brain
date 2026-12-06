@@ -214,13 +214,13 @@ class TitleFailingSummarizer(ProbingSummarizer):
     `SLOT_PAUSE_AFTER=1`).
     """
 
-    def title(self, text: str):  # noqa: ANN201 — the fake's signature
+    def title(self, text: str, *, note_id=None):  # noqa: ANN201 — the fake's signature
         self.calls.append(text)
         self.last_attempt_ok = False
         raise SummaryError("the model returned not-a-title")
 
 
-def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
+def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The test settings: own database, the slot model, a one-failure pause."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("EMBEDDING_DIM", str(DIM))
@@ -231,10 +231,8 @@ def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
     # The decision slot: there, but unable to decide, and the fallback is
     # off — the state the decision rule is about (no39-05).
     monkeypatch.setenv("DECISION_FALLBACK", "false")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21: a single mode — there is no `SLOT_MODEL` flag in the configuration.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -243,15 +241,9 @@ def _settings(tmp_path, monkeypatch: pytest.MonkeyPatch, *, mode: str):
 
 
 @pytest.fixture
-def legacy_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """The `legacy` mode (the default): the contour is as before."""
-    return _settings(tmp_path, monkeypatch, mode="legacy")
-
-
-@pytest.fixture
 def operation_settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
     """The `operation` mode: the breakers are keyed by the operation."""
-    return _settings(tmp_path, monkeypatch, mode="operation")
+    return _settings(tmp_path, monkeypatch)
 
 
 def make_worker(
@@ -311,16 +303,6 @@ def test_unknown_operation_probe_is_check_ok(operation_settings) -> None:
     assert worker._probe_slot("split") == "probe:summarizer"
 
 
-def test_legacy_probe_still_knocks_on_the_slot(legacy_settings) -> None:
-    """The `legacy` mode keeps the slot map: the slot's own service."""
-    worker = make_worker(legacy_settings)
-    assert worker._probe_slot("summary") == "probe:summarizer"
-    assert worker._probe_slot("judge") == "probe:judge"
-    assert worker._probe_slot("embedding") == "probe:embedding"
-    assert worker._probe_slot("title") == CHECK_OK  # not a slot name
-
-
-# --- criterion 2: /health.slots does not fall over in the operation mode ----
 
 
 def test_slots_health_in_operation_mode_does_not_raise(operation_settings) -> None:
@@ -333,21 +315,19 @@ def test_slots_health_in_operation_mode_does_not_raise(operation_settings) -> No
     assert set(OPERATION_REGISTRY) <= set(health)
 
 
-def test_slots_health_in_operation_mode_has_the_deprecated_aggregates(
-    operation_settings,
-) -> None:
-    """The legacy slot keys are there — as the DEPRECATED aggregates.
+def test_slots_health_has_no_deprecated_aggregates(operation_settings) -> None:
+    """The legacy slot keys are GONE — the block carries the operations only.
 
-    Release 3.9.0 (LSBN-S-15; the design, B6): the old keys stay on a minor
-    (the consumers of the old form must not break) — each of them is the worst
-    operation of its group, marked `deprecated`.
+    LSBN-S-21 (3.10.0): the deprecated aggregates left with the slot groups
+    themselves (a change of the contract of health — the external monitors
+    that read `/health.slots.embedding`/`summary`/`judge` stop seeing them).
     """
     worker = make_worker(operation_settings)
     health = worker.slots_health()
-    for group in ("embedding", "summary", "judge", "decision"):
-        assert health[group]["deprecated"] is True
-        assert health[group]["operations"]
-        assert health[group]["slot"] == group
+    for group in ("embedding", "summary"):
+        assert group not in health
+    for name in health:
+        assert "deprecated" not in health[name]
 
 
 def test_slots_health_entries_carry_the_breaker_state(operation_settings) -> None:
@@ -515,23 +495,6 @@ def test_attention_reset_of_the_summary_family_is_per_operation(
     assert rows["merge"]["attention"] is True
 
 
-def test_legacy_attention_reset_is_per_slot(legacy_settings) -> None:
-    """The `legacy` mode: the reset is over the slot group (as before)."""
-    worker = make_worker(legacy_settings)
-    worker._create_job("summary", "title", 1)
-    worker._create_job("summary", "merge", 2)
-    worker._create_job("judge", "dedup", 3)
-    _set_attention(legacy_settings)
-
-    released = worker._reset_attention_for_slot("summary", "startup")
-    assert released == 2
-    rows = _rows(legacy_settings)
-    assert rows["title"]["attention"] is False
-    assert rows["merge"]["attention"] is False
-    assert rows["dedup"]["attention"] is True
-
-
-# --- criterion 5: the decision rule is per operation ------------------------
 
 
 def test_unavailable_decision_blocks_judge_and_classify(operation_settings) -> None:
@@ -546,12 +509,6 @@ def test_unavailable_decision_blocks_judge_and_classify(operation_settings) -> N
         assert worker._slot_blocked(operation) is False, operation
 
 
-def test_legacy_decision_rule_keeps_the_summary_family(legacy_settings) -> None:
-    """The `legacy` mode: the whole summary family waits (as before)."""
-    worker = make_worker(legacy_settings, decision=ProbingDecision(can_decide=False))
-    assert worker._slot_blocked("summary") is True
-    assert worker._slot_blocked("judge") is True
-    assert worker._slot_blocked("embedding") is False
 
 
 def test_available_decision_blocks_nothing(operation_settings) -> None:
@@ -565,28 +522,3 @@ def test_available_decision_blocks_nothing(operation_settings) -> None:
 # --- criterion 6: the legacy mode did not change ----------------------------
 
 
-def test_legacy_contour_snapshot_is_unchanged(legacy_settings) -> None:
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    worker = make_worker(
-        legacy_settings,
-        decision=ProbingDecision(can_decide=False),
-    )
-    health = worker.slots_health()
-    snapshot = {
-        "breakers": sorted(worker._breakers),
-        "slot_blocked": {
-            name: worker._slot_blocked(name)
-            for name in ("embedding", "summary", "judge")
-        },
-        "health_keys": sorted(health),
-        "health_entry_keys": {key: sorted(value) for key, value in health.items()},
-    }
-    worker._log_slot_failure(
-        "summary", "summary", SlotOutcome.OFF_CONTRACT, event="legacy_probe"
-    )
-    snapshot["paused_after_summary_failure"] = sorted(
-        name
-        for name, breaker in worker._breakers.items()
-        if breaker.is_paused()
-    )
-    assert snapshot == LEGACY_CONTOUR

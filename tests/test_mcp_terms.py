@@ -1,16 +1,16 @@
-"""Тесты MCP-поверхности области terms (lsb-0008-02): 3 инструмента, компактные
-выдачи, все каналы hint'ов; листинга нет, инъекции в инструкции нет.
+"""Tests of the MCP surface of the terms area (lsb-0008-02): 3 tools, compact
+outputs, all the hint channels; there is no listing, there is no injection into the instructions.
 
-ARCH lsb-0008 §3.4–3.5, §3.7: описания инструментов и hint'ы — дословный канон
-(сверяем литералами), выдачи компактны (белые списки; внутренние нормализованные
-колонки не просачиваются), `terms_search` отдаёт ВСЕ смыслы термина (`exact:
-true`), неточная ветка — ближайшие по смыслу `+term/score` и hint «не точное
-совпадение», `terms_save` по ключу (term + context) обновляет запись, новый
-контекст создаёт смысл без затирания старого, близкий контекст — мягкий отказ ДО
-записи с hint'ом на существующий контекст, лимиты/пустой контекст — дословные
-hint'ы. Инъекции при initialize нет (arch §2): блока «terms» в instructions не
-появляется; текст инструкций прежний (анонс навыков существовал и раньше).
-Поверхность — in-process MCP, эмбеддер подменён детерминированным фейком.
+ARCH lsb-0008 §3.4–3.5, §3.7: the tool descriptions and the hints are a verbatim canon
+(we check them against the literals), the outputs are compact (the allowlists; the internal normalized
+columns do not leak), `terms_search` returns ALL the senses of a term (`exact:
+true`), the inexact branch — the closest by meaning `+term/score` and the hint "not an exact
+match", `terms_save` by the key (term + context) updates the record, a new
+context creates a sense without erasing the old one, a close context — a soft refusal BEFORE
+the write with a hint at the existing context, the limits/the empty context — the verbatim
+hints. No injection at initialize (arch §2): the "terms" block does not appear in the
+instructions; the text of the instructions is the previous one (the skills announcement existed before too).
+The surface — in-process MCP, the embedder is replaced with a deterministic fake.
 """
 
 from __future__ import annotations
@@ -49,15 +49,15 @@ from app.transport.mcp import (
 from fakes import HashEmbedder
 
 
-# 3.4.1 (LSBN-T-26): тексты с числом лимита собираются функциями от
-# настроек — здесь сборка от значений тестового окружения (роль прежних
-# констант; число приходит из Settings, не литерал).
+# 3.4.1 (LSBN-T-26): the texts with a limit number are assembled by the functions from
+# the settings — here the assembly from the values of the test environment (the role of the former
+# constants; the number comes from Settings, not a literal).
 SERVER_INSTRUCTIONS = server_instructions(get_settings().max_note_chars)
 TOOL_DESCRIPTIONS = tool_descriptions(get_settings().max_note_chars)
 
 DIM = 64
 
-# --- Дословные литералы канона arch lsb-0008 §3.7 (править только в арх-доке) -
+# --- Verbatim literals of the canon arch lsb-0008 §3.7 (edit only in the arch doc) -
 
 CANON_TOOL_DESCRIPTIONS = {
     "terms_search": (
@@ -83,10 +83,10 @@ CANON_TOOL_DESCRIPTIONS = {
     ),
 }
 
-# Field-описания параметров (EN): канон §3.7 задаёт тексты инструментов и
-# hint'ы; описания полей собраны из той же канонической формулировки §3.1
-# (лимиты 100/40/350, «always filled in — even when the term has a single
-# sense») — как в пулах областей навыков и «user».
+# The field descriptions of the parameters (EN): the canon §3.7 defines the texts of the tools and
+# the hints; the field descriptions are assembled from the same canonical wording of §3.1
+# (the limits 100/40/350, «always filled in — even when the term has a single
+# sense») — as in the pools of the skills and "user" areas.
 CANON_FIELD_DESCRIPTIONS = {
     "terms_search": {
         "query": "Term or abbreviation to look up; all senses are returned",
@@ -102,7 +102,7 @@ CANON_FIELD_DESCRIPTIONS = {
     "terms_get": {"id": "Term record id"},
 }
 
-# Hint'ы мягких отказов канона §3.7 (дословно).
+# The hints of the canon §3.7 soft refusals (verbatim).
 CANON_HINT_NO_EXACT = (
     "no exact term — the senses above are the closest by meaning, not an "
     "exact match: check them against the context of the conversation"
@@ -126,8 +126,8 @@ CANON_HINT_CONTEXT_REQUIRED = (
     "is used (≤40 characters)"
 )
 
-# 8 ручек заметок/узлов, 5 навыков и 5 «user» (lsb-0006/lsb-0007-03/lsb-0009-02):
-# в этом пуле их имена и выдачи не меняются.
+# 8 handles of notes/nodes, 5 skills and 5 "user" (lsb-0006/lsb-0007-03/lsb-0009-02):
+# in this pool their names and outputs do not change.
 MEMORY_TOOL_NAMES = frozenset(
     {
         "memory_search",
@@ -147,11 +147,11 @@ SKILL_TOOL_NAMES = frozenset(
 USER_TOOL_NAMES = frozenset(
     {"user_search", "user_save", "user_update", "user_delete", "user_get"}
 )
-# №41 (3.2.0): пара общих инструментов чтения истории (§13.14).
+# №41 (3.2.0): a pair of common tools for reading the history (§13.14).
 HISTORY_TOOL_NAMES = frozenset({"history_list", "history_get"})
-# №12 (no12-02): одна точка чтения предупреждений — ядро поверхности.
+# №12 (no12-02): a single point of reading the warnings — the core of the surface.
 WARNINGS_TOOL_NAMES = frozenset({"warnings_list"})
-# LSBN-F-37: ручки тюнинга — ядро (от флагов области не зависят).
+# LSBN-F-37: the tuning handles — the core (they do not depend on the flags of the area).
 TUNING_TOOL_NAMES = frozenset({"tuning_list", "tuning_get"})
 
 TERM = "ГЗ"
@@ -160,7 +160,7 @@ CONTEXT_B = "бухгалтерия"
 
 
 def _services(settings, embedding) -> Services:
-    """Сервисы in-process MCP: область terms + DI-эмбеддер (прочее — None)."""
+    """In-process MCP services: the terms area + the DI embedder (the rest — None)."""
     return Services(
         notes=None,
         search=None,
@@ -189,18 +189,18 @@ def settings(tmp_path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture
 def mcp_terms(settings) -> object:
-    """In-process MCP области terms с детерминированным эмбеддером."""
+    """In-process MCP of the terms area with a deterministic embedder."""
     return build_mcp(settings, _services(settings, HashEmbedder(DIM)))
 
 
 @pytest.fixture
 def mcp_full(settings) -> object:
-    """In-process MCP на полной сборке: регресс выдач заметок/навыков/user."""
+    """In-process MCP on the full assembly: a regression of the outputs of notes/skills/user."""
     return build_mcp(settings, build_services(settings))
 
 
 def _active_count(settings) -> int:
-    """Число активных записей области (отказ записи проверять нечего)."""
+    """The number of the active records of the area (there is nothing to check on a refused write)."""
     with session(settings) as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM terms WHERE deleted_at IS NULL"
@@ -209,12 +209,12 @@ def _active_count(settings) -> int:
 
 
 async def _schemas(mcp) -> dict[str, dict]:
-    """Схемы аргументов всех инструментов поверхности (in-process MCP)."""
+    """The argument schemas of all the tools of the surface (in-process MCP)."""
     return {tool.name: tool.input_schema for tool in await mcp.list_tools()}
 
 
 async def _call(mcp, name: str, arguments: dict) -> dict:
-    """Вызвать инструмент и вернуть структурированную (компактную) выдачу."""
+    """Call a tool and return the structured (compact) output."""
     result = await mcp.call_tool(name, arguments)
     return result.structured_content
 
@@ -226,7 +226,7 @@ async def _save(mcp, term=TERM, context=CONTEXT_A, definition="госэкзам�
 
 
 class TestToolRegistry:
-    """Регистрация 3 ручек области terms: описания и Field-описания — канон."""
+    """The registration of the 3 handles of the terms area: the descriptions and the field descriptions — the canon."""
 
     @pytest.mark.asyncio
     async def test_three_terms_tools_added_without_touching_others(
@@ -238,8 +238,8 @@ class TestToolRegistry:
             MEMORY_TOOL_NAMES | SKILL_TOOL_NAMES | USER_TOOL_NAMES
             | HISTORY_TOOL_NAMES | WARNINGS_TOOL_NAMES | TUNING_TOOL_NAMES
         )
-        # Логи (f10-02/03) в этой DI-сборке не собраны (`services.logs is None`):
-        # их ручек в поверхности нет, остальное совпадает со словарём TOOL_NAMES.
+        # The logs (f10-02/03) are not assembled in this DI build (`services.logs is None`):
+        # their handles are not in the surface, the rest matches the TOOL_NAMES dict.
         assert set(TOOL_NAMES) - {
             "logs_save",
             "logs_get",
@@ -249,7 +249,7 @@ class TestToolRegistry:
             "logs_list",
             "logs_export",
         } == names
-        assert len(names) == 27  # листинга terms нет: только search/save/get
+        assert len(names) == 27  # there is no terms listing: only search/save/get
 
     @pytest.mark.asyncio
     async def test_tool_descriptions_are_canon_verbatim(self, mcp_terms) -> None:
@@ -271,10 +271,10 @@ class TestToolRegistry:
     async def test_required_params_bounds_and_no_schema_limits(
         self, mcp_terms
     ) -> None:
-        """Контракт формы: обязательные поля, границы top_k — как у поиска.
+        """The contract of the form: the required fields, the top_k bounds — as in the search.
 
-        Лимиты term/context/definition валидирует СЕРВИС (не схема) — иначе не
-        будет дословного hint'а канона §3.7.
+        The term/context/definition limits are validated by the SERVICE (not by the schema) —
+        otherwise there would be no verbatim hint of the canon §3.7.
         """
         schemas = await _schemas(mcp_terms)
         assert schemas["terms_save"]["required"] == ["term", "context", "definition"]
@@ -300,11 +300,11 @@ class TestToolRegistry:
         )
 
     def test_instructions_have_no_terms_block_and_unchanged(self, settings) -> None:
-        """Инъекции нет (arch §2): блока «terms» нет и текст не изменился.
+        """There is no injection (arch §2): the "terms" block is absent and the text is unchanged.
 
-        Хвост анонса навыков — существующий (lsb-0007-04), за ним — статический
-        раздел области логов (f10-04 §10); всё остальное — база + правило
-        неймспейсов + карта, как до этого пула.
+        The tail of the skills announcement — the existing one (lsb-0007-04), after it — the static
+        section of the logs area (f10-04 §10); everything else — the base + the rule of
+        namespaces + the map, as before this pool.
         """
         services = _services(settings, HashEmbedder(DIM))
         expected = (
@@ -323,7 +323,7 @@ class TestToolRegistry:
 
 
 class TestSearch:
-    """Поиск: все смыслы (exact), ближайшие (не exact), hint'ы §3.7."""
+    """The search: all the senses (exact), the closest ones (not exact), the hints of §3.7."""
 
     @pytest.mark.asyncio
     async def test_exact_search_returns_all_senses_without_internal_fields(
@@ -344,8 +344,8 @@ class TestSearch:
             "exact": True,
         }
         for sense in found["senses"]:
-            # Внутренние нормализованные колонки и term/score в точной ветке
-            # не выводятся: смысл опознан по термину.
+            # The internal normalized columns and term/score in the exact branch
+            # are not output: the sense is recognized by the term.
             assert set(sense) == {"id", "context", "definition"}
 
     @pytest.mark.asyncio
@@ -356,13 +356,13 @@ class TestSearch:
         found = await _call(mcp_terms, "terms_search", {"query": "госэкзамен"})
         assert found["exact"] is False
         assert found["hint"] == CANON_HINT_NO_EXACT
-        assert "warning" not in found  # деградация остаётся в REST/логе
+        assert "warning" not in found  # the degradation stays in REST/the log
         sense = found["senses"][0]
         assert sense["id"] == saved["id"]
         assert sense["term"] == TERM
         assert sense["context"] == CONTEXT_A
         assert sense["definition"] == "госэкзамен"
-        assert sense["score"] > 0  # RRF-слияние области
+        assert sense["score"] > 0  # the RRF merge of the area
         assert set(sense) == {"id", "term", "context", "definition", "score"}
 
     @pytest.mark.asyncio
@@ -373,7 +373,7 @@ class TestSearch:
 
 
 class TestSave:
-    """Запись по ключу (term + context): создание смысла, правка, отказы §3.5."""
+    """The write by the key (term + context): creating a sense, editing, the refusals of §3.5."""
 
     @pytest.mark.asyncio
     async def test_new_context_creates_sense_and_lists_senses_and_contexts(
@@ -388,7 +388,7 @@ class TestSave:
         }
         second = await _save(mcp_terms, context=CONTEXT_B, definition="годовой отчёт")
         assert second["created"] is True
-        assert second["id"] != first["id"]  # новый смысл, не перезапись
+        assert second["id"] != first["id"]  # a new sense, not an overwrite
         assert second["senses"] == [
             {"id": first["id"], "context": CONTEXT_A},
             {"id": second["id"], "context": CONTEXT_B},
@@ -409,7 +409,7 @@ class TestSave:
             "senses": [{"id": first["id"], "context": CONTEXT_A}],
             "contexts": [CONTEXT_A],
         }
-        assert _active_count(settings) == 1  # дубля ключа нет
+        assert _active_count(settings) == 1  # there is no duplicate of the key
         assert await _call(mcp_terms, "terms_get", {"id": first["id"]}) == {
             "id": first["id"],
             "term": TERM,
@@ -422,7 +422,7 @@ class TestSave:
         self, mcp_terms, settings
     ) -> None:
         first = await _save(mcp_terms)
-        # Триграммное сходство с CONTEXT_A = 1.0 (>= порога 0.75), ключи разные.
+        # The trigram similarity with CONTEXT_A = 1.0 (>= the threshold 0.75), the keys differ.
         given = "студенты МГУ в вузе"
         result = await _save(mcp_terms, context=given)
         assert result == {
@@ -431,7 +431,7 @@ class TestSave:
                 given=given, existing=CONTEXT_A, id=first["id"]
             ),
         }
-        assert _active_count(settings) == 1  # записи нет: подсказка ДО записи
+        assert _active_count(settings) == 1  # no record: the hint comes BEFORE the write
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -470,7 +470,7 @@ class TestSave:
 
 
 class TestGet:
-    """Чтение записи по id; не найдена — мягкий ответ с hint канона §3.7."""
+    """Reading a record by id; not found — a soft answer with the hint of the canon §3.7."""
 
     @pytest.mark.asyncio
     async def test_get_found_returns_record_and_missing_gives_hint(
@@ -489,7 +489,7 @@ class TestGet:
 
 
 class TestOtherOutputsRegression:
-    """Выдачи заметок, навыков и области «user» этим пулом не изменились."""
+    """The outputs of notes, skills and the "user" area did not change with this pool."""
 
     @pytest.mark.asyncio
     async def test_notes_skills_user_outputs_unchanged_and_areas_isolated(
@@ -502,7 +502,7 @@ class TestOtherOutputsRegression:
         )
         assert {"id", "stored", "summary_pending"} <= set(note)  # №28: + namespace_hint
         found = await _call(mcp_full, "memory_search", {"query": "regression"})
-        # F-13 (3.4.0): дефолт semantic-поиска — шапки с score.
+        # F-13 (3.4.0): the default semantic search — the headers with score.
         assert set(found["results"][0]) == {
             "id",
             "title",
@@ -525,7 +525,7 @@ class TestOtherOutputsRegression:
             mcp_full, "user_save", {"name": "Answer style", "body": "prefers brevity"}
         )
         assert set(fact) == {"id", "stored", "hint"}
-        # Изоляция в обе стороны: термин не виден в заметках, заметка — в terms.
+        # The isolation in both directions: the term is not visible in the notes, the note — in terms.
         await _save(mcp_full)
         assert (await _call(mcp_full, "memory_search", {"query": TERM}))[
             "results"

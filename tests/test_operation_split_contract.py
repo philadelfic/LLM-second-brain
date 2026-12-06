@@ -1,28 +1,26 @@
 """The `split` operation (release 3.9.0, LSBN-S-11) — the answer contract
 `parts-by-delimiter` and the defect LSBN-D-17 (the micro-parts).
 
-The split of a long note is the operation with the NEW answer contract: in the
-`operation` mode the model answers with free text, the parts are separated by
-a delimiter line (a code constant), and the code makes the structure — no
-JSON, no titles in the answer (the titles are a separate `title` call, the
-owner's decision Q1 of 15.11.2026). The `legacy` mode keeps the historical
-JSON contract unchanged: the rollback of the release is the flag
-(`SLOT_MODEL=legacy`).
+The split of a long note is the operation with the answer contract: the model
+answers with free text, the parts are separated by a delimiter line (a code
+constant), and the code makes the structure — no JSON, no titles in the answer
+(the titles are a separate `title` call, the owner's decision Q1 of 15.11.2026).
+
+Release 3.10.0 (LSBN-S-21): the mode of the slot layer is gone — the contract
+comes from the registry of the operations only, and the JSON contract (with its
+parser and its repairs) is gone with the mode that selected it.
 
 The criteria of the step:
-  1. the `operation` mode accepts the free text with the delimiter;
+  1. the free text with the delimiter is accepted;
   2. the delimiter is recognized only as a separate line, the empty segments
      are ignored, an answer without parts is off-contract;
-  3. the `legacy` contract did not change (the snapshot below was taken on the
-     base commit `1ce7303`, before this step);
-  4. the title of a part comes from the `title` operation;
-  5. D-17 is closed: a scrap (a part under the code's threshold) is not
+  3. the title of a part comes from the `title` operation;
+  4. D-17 is closed: a scrap (a part under the code's threshold) is not
      written — the follow-up call, and then `MergeIncompleteError`;
-  6. the completeness is not weakened: the lost facts are caught by the
+  5. the completeness is not weakened: the lost facts are caught by the
      coverage check and lead to a follow-up, not to a silent write;
-  7. the `migration` job is gated by the `split` operation and its refusals
-     go to the breaker of the `split` operation; the `legacy` mode keeps the
-     `summary` slot.
+  6. the `migration` job is gated by the `split` operation and its refusals
+     go to the breaker of the `split` operation.
 
 A unit without a network: the models are fakes, the split service is checked
 on the real `SummaryService` over `httpx.MockTransport`.
@@ -41,19 +39,22 @@ from app.config import get_settings
 from app.services.migration import MIGRATION_JOB, build_migration_job
 from app.services.notes import NoteService
 from app.services.operations import OPERATION_REGISTRY
-from app.services.prompts import PromptRegistry
+from app.services.parts_contract import (
+    SPLIT_FACTS_FLOOR,
+    SPLIT_PARTS_SLACK,
+    facts_coverage,
+)
+from app.services.prompts import (
+    SPLIT_PART_MIN_CHARS,
+    SPLIT_PARTS_DELIMITER,
+    PromptRegistry,
+)
 from app.services.slot_outcome import SlotOutcome
 from app.services.summary import (
-    SPLIT_FACTS_FLOOR,
-    SPLIT_FACTS_MIN,
-    SPLIT_PART_MIN_CHARS,
     SPLIT_CONTRACT_DELIMITER,
-    SPLIT_CONTRACT_JSON,
-    SPLIT_PARTS_DELIMITER,
     MergeIncompleteError,
     SummaryError,
     SummaryService,
-    facts_coverage,
     split_contract,
 )
 from app.services.worker import BackgroundWorker
@@ -124,42 +125,24 @@ JSON_ANSWER_SHORT = json.dumps(
     ensure_ascii=False,
 )
 
-#: The `legacy` contour snapshot — taken on the base commit `1ce7303` BEFORE
-#: this step (the `legacy` mode must not change in any respect): the contract
-#: of the operation, the parsed parts, the calls of the model, the system
-#: prompt, the follow-up payload and the refusal of a part without a title.
-LEGACY_SPLIT_CONTOUR: dict = {
-    'parts': [['Ретроспектива и релиз', 'Ретроспектива продукта назначена на 12 сентября 2026: обсуждали релизы и бюджет на кварталы, в фолоумапе обновление роадстрана до осени. Версия 2.1 выходит 15 октября 2026, миграция базы занимает 40 минут и идёт по шагам.'], ['Интервью и риски', 'Решили собрать 5 интервью и перенести демо на 20 ноября 2026, ответственные — Мария и Павел, сроки согласовать до 3 октября 2026. Риски: лимит 10 пользователей на демо и 2 недели на миграцию данных, бюджет 500 тысяч рублей, релиз 1.0 закрываем 30 ноября 2026. Отдельно обсудили безопасность: доступ к 6 окружениям, журнал изменений за 90 дней.']],
-    'calls': 1,
-    'system': 'You are given ONE long note. Break it into ATOMIC FACTS: one fact per note (part). A part is a complete self-contained STATEMENT of one fact — one to three sentences, never a bare heading, never a fragment, never a list of items, never a phrase cut in the middle. A part shorter than 100 characters is a fragment and is wrong.  Each part states exactly one self-contained fact and carries ITS OWN names, numbers, dates, statuses, configs and paths - readable on its own, without references to the source or to other parts. Do not copy whole paragraphs and do not put several facts into one part; do not add anything of your own; do not lose a single fact of the source. Every part must stay well under the 600-character note limit. Copy numbers, names, dates, versions, paths and commands EXACTLY as they are written in the source — do not round, do not reformat, do not split a number with a space, do not translate them; only the connecting prose may be tightened. Give each part its own `title`: a meaningful name of at most 5 words. Write coherently, no headings, intros, quotes, or explanations. Respond in the language of the note. Answer with exactly one JSON object — no markdown fences, no text before or after it, no trailing commas. Escape every double quote inside a value in JSON style. Schema: {"parts": [{"title": "...", "text": "..."}, ...]}',
-    'user': 'TEXT:\nРетроспектива продукта назначена на 12 сентября 2026, обсуждали 3 релиза и бюджет на 4 квартала. В фолоумапе обновление роадстрана до осени: версия 2.1 выходит 15 октября 2026, миграция базы занимает 40 минут. Решили собрать 5 интервью и перенести демо на 20 ноября 2026, ответственные — Мария и Павел, сроки согласовать до 3 октября 2026. Ещё риски: лимит 10 пользователей на демо и 2 недели на миграцию данных, бюджет 500 тысяч рублей на инфраструктуру, релиз 1.0 закрываем 30 ноября 2026. Отдельно обсудили безопасность: доступ к 6 окружениям, журнал изменений за 90 дней и обязательный отчёт по 2 инцидентам закрываем к 8 октября 2026.\n\nSIZE: the source is 639 characters; the note limit is 600. Return at least 2 part(s), each within 600 characters. Pack the facts DENSELY: a part well under the limit means wasted notes — merge related facts into one part unless a fact stands completely on its own. Keep every number, date, version, path and command verbatim; only the connecting prose may be tightened. Dropping, shortening or summarizing the content is a failure.',
-    'followup_user': 'TEXT:\nРетроспектива продукта назначена на 12 сентября 2026, обсуждали 3 релиза и бюджет на 4 квартала. В фолоумапе обновление роадстрана до осени: версия 2.1 выходит 15 октября 2026, миграция базы занимает 40 минут. Решили собрать 5 интервью и перенести демо на 20 ноября 2026, ответственные — Мария и Павел, сроки согласовать до 3 октября 2026. Ещё риски: лимит 10 пользователей на демо и 2 недели на миграцию данных, бюджет 500 тысяч рублей на инфраструктуру, релиз 1.0 закрываем 30 ноября 2026. Отдельно обсудили безопасность: доступ к 6 окружениям, журнал изменений за 90 дней и обязательный отчёт по 2 инцидентам закрываем к 8 октября 2026.\n\nSIZE: the source is 639 characters; the note limit is 600. Return at least 2 part(s), each within 600 characters. Pack the facts DENSELY: a part well under the limit means wasted notes — merge related facts into one part unless a fact stands completely on its own. Keep every number, date, version, path and command verbatim; only the connecting prose may be tightened. Dropping, shortening or summarizing the content is a failure.\n\nYOUR ANSWER:\n{"parts": [{"title": "T", "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]}\n\npart 1 exceeds the 600-character note limit — split it into several self-contained parts\nReturn the FULL corrected set of parts as one JSON object.',
-    'refusal': 'split: у части нет title или текста',
-}
-
-
 def _settings(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    mode: str = "operation",
     limit: int = LIMIT,
 ):
-    """The test settings: own database, the slot model, the note limit."""
+    """The test settings: own database, the operation env, the note limit."""
     monkeypatch.setenv("DB_PATH", str(tmp_path / "notes.db"))
     monkeypatch.setenv("MAX_NOTE_CHARS", str(limit))
     # The pause opens at the first failure (the breaker of the operation).
     monkeypatch.setenv("SLOT_PAUSE_AFTER", "1")
-    if mode == "operation":
-        monkeypatch.setenv("SLOT_MODEL", "operation")
-        # The `operation` mode: the slot layer does not take part in the chain
-        # (the design, B1) — the operations have their own env.
-        monkeypatch.setenv("SPLIT_MODEL", "test-split-model")
-        monkeypatch.setenv("SPLIT_BASE_URL", "http://127.0.0.1:1")
-        monkeypatch.setenv("TITLE_MODEL", "test-title-model")
-        monkeypatch.setenv("TITLE_BASE_URL", "http://127.0.0.1:1")
-    else:
-        monkeypatch.delenv("SLOT_MODEL", raising=False)
+    # LSBN-S-21 (3.10.0): the flag `SLOT_MODEL` is gone — the operations have
+    # their own env, and the contour must not carry the flag.
+    monkeypatch.delenv("SLOT_MODEL", raising=False)
+    monkeypatch.setenv("SPLIT_MODEL", "test-split-model")
+    monkeypatch.setenv("SPLIT_BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("TITLE_MODEL", "test-title-model")
+    monkeypatch.setenv("TITLE_BASE_URL", "http://127.0.0.1:1")
     get_settings.cache_clear()
     settings = get_settings()
     init_db(settings)
@@ -234,7 +217,7 @@ def _user(request: httpx.Request) -> str:
 
 def test_the_operation_mode_split_accepts_the_free_text(tmp_path, monkeypatch):
     """The answer of the new contract: the free text split by the delimiter."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     service, script = _service(
         settings, [FREE_TEXT_ANSWER, "Первый заголовок", "Второй заголовок"]
     )
@@ -249,8 +232,10 @@ def test_the_operation_mode_split_accepts_the_free_text(tmp_path, monkeypatch):
 
 def test_the_operation_mode_prompt_names_the_delimiter(tmp_path, monkeypatch):
     """The prompt of the new contract: the delimiter verbatim, no JSON."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
-    service, script = _service(settings, [FREE_TEXT_ANSWER])
+    settings = _settings(tmp_path, monkeypatch)
+    # The nested title calls go through the same repair loop (P-18) —
+    # the script must feed a VALID title answer (<= 5 words) after the split.
+    service, script = _service(settings, [FREE_TEXT_ANSWER, "Сводка"])
     service.split(SOURCE)
     system = _system(script.requests[0])
     assert SPLIT_PARTS_DELIMITER in system
@@ -263,8 +248,8 @@ def test_the_operation_mode_prompt_names_the_delimiter(tmp_path, monkeypatch):
 
 def test_the_json_answer_is_not_required_in_the_operation_mode(tmp_path, monkeypatch):
     """The factual behaviour of the parser: the JSON answer is plain text."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
-    service, _script = _service(settings, [JSON_ANSWER_SHORT])
+    settings = _settings(tmp_path, monkeypatch)
+    service, _script = _service(settings, [JSON_ANSWER_SHORT, "Сводка"])
     result = service.split(SOURCE)
     # The JSON is not parsed as JSON any more: it is one part of free text.
     assert len(result.parts) == 1
@@ -272,12 +257,10 @@ def test_the_json_answer_is_not_required_in_the_operation_mode(tmp_path, monkeyp
 
 
 def test_the_contract_of_the_operation_comes_from_the_registry(tmp_path, monkeypatch):
-    """The contract of the `operation` mode — the registry's one."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    """The contract of the operation — the registry's one (the one mode)."""
+    settings = _settings(tmp_path, monkeypatch)
     assert OPERATION_REGISTRY["split"].contract == SPLIT_CONTRACT_DELIMITER
     assert split_contract(settings) == SPLIT_CONTRACT_DELIMITER
-    legacy = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert split_contract(legacy) == SPLIT_CONTRACT_JSON
 
 
 # --- the prompt of the contract: the operator's file wins --------------------
@@ -287,8 +270,8 @@ def test_the_builtin_prompt_of_the_new_contract_is_used_without_a_file(
     tmp_path, monkeypatch
 ):
     """No prompts_dir — the built-in text of the new contract."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
-    service, script = _service(settings, [FREE_TEXT_ANSWER])
+    settings = _settings(tmp_path, monkeypatch)
+    service, script = _service(settings, [FREE_TEXT_ANSWER, "Сводка"])
     service.split(SOURCE)
     system = _system(script.requests[0])
     assert SPLIT_PARTS_DELIMITER in system
@@ -297,7 +280,7 @@ def test_the_builtin_prompt_of_the_new_contract_is_used_without_a_file(
 
 def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
     """The file of the new key has priority over the built-in text."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     prompts = tmp_path / "prompts"
     prompts.mkdir()
     custom = "Раздели части строкой === PART === и пиши плотно."
@@ -305,43 +288,23 @@ def test_the_operator_file_wins_over_the_builtin_prompt(tmp_path, monkeypatch):
         custom, encoding="utf-8"
     )
     registry = PromptRegistry(prompts_dir=prompts, max_note_chars=LIMIT)
-    service, script = _service(settings, [FREE_TEXT_ANSWER], registry=registry)
+    service, script = _service(
+        settings, [FREE_TEXT_ANSWER, "Сводка"], registry=registry
+    )
     service.split(SOURCE)
     assert _system(script.requests[0]) == custom
 
 
-def test_the_legacy_prompt_file_still_wins_and_the_new_key_does_not_leak(
-    tmp_path, monkeypatch
-):
-    """The `legacy` mode: the file `summary_split_system` still wins; the new
-    key does not touch the legacy contract."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    prompts = tmp_path / "prompts"
-    prompts.mkdir()
-    legacy_custom = "Возьми факты и раздели заметку на части."
-    (prompts / "summary_split_system.txt").write_text(
-        legacy_custom, encoding="utf-8"
-    )
-    (prompts / "summary_split_system_delimiter.txt").write_text(
-        "ПРОМПТ НОВОГО КОНТРАКТА", encoding="utf-8"
-    )
-    registry = PromptRegistry(prompts_dir=prompts, max_note_chars=LIMIT)
-    service, script = _service(settings, [JSON_ANSWER], registry=registry)
-    service.split(SOURCE)
-    assert _system(script.requests[0]) == legacy_custom
-
-
-# --- criterion 2: the delimiter is a line of its own --------------------------
 
 
 def test_the_delimiter_inside_a_line_is_not_a_separator(tmp_path, monkeypatch):
     """The delimiter as a part of a line does not split the answer."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     text = FACTS_LINE.replace(
         "миграция 40 минут",
         f"миграция 40 минут {SPLIT_PARTS_DELIMITER} внутри строки",
     )
-    service, _script = _service(settings, [text])
+    service, _script = _service(settings, [text, "Сводка"])
     result = service.split(SOURCE)
     assert len(result.parts) == 1
     assert result.parts[0].text == text
@@ -349,19 +312,19 @@ def test_the_delimiter_inside_a_line_is_not_a_separator(tmp_path, monkeypatch):
 
 def test_the_empty_segments_are_ignored(tmp_path, monkeypatch):
     """The empty segments between the delimiters are skipped."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     answer = (
         f"{SPLIT_PARTS_DELIMITER}\n{PART_ONE}\n{SPLIT_PARTS_DELIMITER}\n"
         f"{SPLIT_PARTS_DELIMITER}\n{PART_TWO}\n{SPLIT_PARTS_DELIMITER}"
     )
-    service, _script = _service(settings, [answer])
+    service, _script = _service(settings, [answer, "Сводка"])
     result = service.split(SOURCE)
     assert [part.text for part in result.parts] == [PART_ONE, PART_TWO]
 
 
 def test_the_answer_without_parts_is_off_contract(tmp_path, monkeypatch):
     """No part at all — the refusal of the contract (off-contract)."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     service, _script = _service(settings, [SPLIT_PARTS_DELIMITER])
     with pytest.raises(SummaryError) as excinfo:
         service.split(SOURCE)
@@ -371,84 +334,24 @@ def test_the_answer_without_parts_is_off_contract(tmp_path, monkeypatch):
 # --- criterion 3: the legacy contract did not change --------------------------
 
 
-def test_the_legacy_split_parses_the_json_and_requires_a_title(tmp_path, monkeypatch):
-    """The `legacy` mode: the JSON answer, the title of every part."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, script = _service(settings, [JSON_ANSWER])
-    result = service.split(SOURCE)
-    assert [part.text for part in result.parts] == [PART_ONE, PART_TWO]
-    assert [part.title for part in result.parts] == [
-        "Ретроспектива и релиз",
-        "Интервью и риски",
-    ]
-    assert script.calls == 1  # no title call: the title is in the answer
-
-
-def test_the_legacy_split_refuses_a_part_without_a_title(tmp_path, monkeypatch):
-    """The `legacy` mode: a part without a title — the refusal."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    answer = json.dumps({"parts": [{"text": PART_ONE}]}, ensure_ascii=False)
-    service, _script = _service(settings, [answer])
-    with pytest.raises(SummaryError) as excinfo:
-        service.split(SOURCE)
-    assert excinfo.value.outcome is SlotOutcome.OFF_CONTRACT
-
-
-def _legacy_contour(settings, monkeypatch) -> dict:
-    """The `legacy` contour: the snapshot of the behaviour (the base commit)."""
-    service, script = _service(settings, [JSON_ANSWER])
-    result = service.split(SOURCE)
-    contour = {
-        "parts": [[part.title, part.text] for part in result.parts],
-        "calls": script.calls,
-        "system": _system(script.requests[0]),
-        "user": _user(script.requests[0]),
-    }
-    # The follow-up of the `legacy` contract: the payload of the second call.
-    long_part = "x" * (LIMIT + 10)
-    long_answer = json.dumps(
-        {"parts": [{"title": "T", "text": long_part}]}, ensure_ascii=False
-    )
-    followup, followup_script = _service(settings, [long_answer, long_answer])
-    with pytest.raises(MergeIncompleteError):
-        followup.split(SOURCE)
-    contour["followup_user"] = _user(followup_script.requests[1])
-    # The refusal of a part without a title.
-    broken, _broken_script = _service(
-        settings, [json.dumps({"parts": [{"text": PART_ONE}]}, ensure_ascii=False)]
-    )
-    try:
-        broken.split(SOURCE)
-        refusal = "no refusal"
-    except SummaryError as exc:
-        refusal = str(exc)
-    contour["refusal"] = refusal
-    return contour
-
-
-def test_the_legacy_split_contour_snapshot_is_unchanged(tmp_path, monkeypatch):
-    """The `legacy` contour is exactly the snapshot of the base commit."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    assert _legacy_contour(settings, monkeypatch) == LEGACY_SPLIT_CONTOUR
-
-
-# --- criterion 4: the title of a part is a `title` call -----------------------
 
 
 def test_the_title_of_every_part_comes_from_the_title_operation(tmp_path, monkeypatch):
     """The new contract: one `title` call per part."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     service, script = _service(
         settings,
         [
             FREE_TEXT_ANSWER,
-            "Ретроспектива продукта назначена на 12 сентября",
+            "Ретроспектива продукта",
             "Интервью и риски",
         ],
     )
     result = service.split(SOURCE)
     assert [part.title for part in result.parts] == [
-        "Ретроспектива продукта назначена на 12",  # trimmed to TITLE_MAX_WORDS
+        # 3.10.0 (P-16/P-18): a VALID title verbatim — the shape (<= 5 words)
+        # is the validator's business, there is no mechanical trimming.
+        "Ретроспектива продукта",
         "Интервью и риски",
     ]
     assert script.calls == 3  # the split + two titles
@@ -457,18 +360,11 @@ def test_the_title_of_every_part_comes_from_the_title_operation(tmp_path, monkey
     assert PART_TWO in _user(script.requests[2])
 
 
-def test_the_legacy_title_comes_from_the_model_answer(tmp_path, monkeypatch):
-    """The `legacy` mode: the title is in the answer, no extra call."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    service, script = _service(settings, [JSON_ANSWER])
-    result = service.split(SOURCE)
-    assert result.parts[0].title == "Ретроспектива и релиз"
-    assert script.calls == 1
 
 
 def test_the_title_failure_is_a_failure_of_the_split(tmp_path, monkeypatch):
     """The refusal of the title generator — the refusal of the split."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     service, _script = _service(
         settings, [FREE_TEXT_ANSWER, httpx.Response(500, json={"error": "down"})]
     )
@@ -478,7 +374,7 @@ def test_the_title_failure_is_a_failure_of_the_split(tmp_path, monkeypatch):
 
 def test_the_part_without_a_title_goes_to_the_title_queue(tmp_path, monkeypatch):
     """The empty title of a part — NULL: the note waits for the title job."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     notes = NoteService(settings)
     saved = notes.save_migration_parts(999, "default", [("", PART_ONE)])
     with session(settings) as conn:
@@ -494,7 +390,7 @@ def test_the_part_without_a_title_goes_to_the_title_queue(tmp_path, monkeypatch)
 
 def test_the_short_part_triggers_the_followup(tmp_path, monkeypatch):
     """A part under the code's threshold — the follow-up call."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     scrap = "Короткий обрывок."
     service, script = _service(settings, [f"{scrap}\n{SPLIT_PARTS_DELIMITER}\n{PART_TWO}"])
     with pytest.raises(MergeIncompleteError):
@@ -504,7 +400,7 @@ def test_the_short_part_triggers_the_followup(tmp_path, monkeypatch):
 
 def test_the_scrap_is_not_written(tmp_path, monkeypatch):
     """The scrap never reaches the notes: the split does not converge."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     scrap = "Короткий обрывок."
     service, _script = _service(
         settings,
@@ -529,7 +425,7 @@ def test_the_median_length_of_the_parts_is_not_below_the_threshold():
 
 def test_the_lost_facts_lead_to_the_followup(tmp_path, monkeypatch):
     """The loss of the facts — the follow-up call, not a silent write."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     thin = (
         "Ретроспектива продукта назначена на 12 сентября 2026, обсуждали релизы "
         "и бюджет на кварталы, в фолоумапе обновление роадстрана до осени, а "
@@ -544,8 +440,8 @@ def test_the_lost_facts_lead_to_the_followup(tmp_path, monkeypatch):
 
 def test_the_coverage_thresholds_are_not_lowered():
     """The thresholds of the completeness checks are as they were."""
-    assert SPLIT_FACTS_MIN == 0.0
     assert SPLIT_FACTS_FLOOR == 0.3
+    assert SPLIT_PARTS_SLACK == 2
 
 
 # --- criterion 7: the `migration` job works the `split` operation -------------
@@ -598,7 +494,7 @@ def _failing_summarizer() -> FixedSummarizer:
 
 def test_the_migration_job_is_gated_by_the_split_operation(tmp_path, monkeypatch):
     """The `operation` mode: the job's key is the `split` operation."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     worker = _worker(settings)
     spec = build_migration_job(worker, settings)
     assert spec is not None
@@ -613,7 +509,7 @@ def test_the_migration_job_is_gated_by_the_split_operation(tmp_path, monkeypatch
 
 def test_the_refusal_of_the_migration_job_goes_to_the_split_breaker(tmp_path, monkeypatch):
     """The `operation` mode: the refusal of the splitting — the `split` breaker."""
-    settings = _settings(tmp_path, monkeypatch, mode="operation")
+    settings = _settings(tmp_path, monkeypatch)
     _migration_state(settings, tmp_path)
     worker = _worker(settings, _failing_summarizer())
     spec = build_migration_job(worker, settings)
@@ -627,15 +523,3 @@ def test_the_refusal_of_the_migration_job_goes_to_the_split_breaker(tmp_path, mo
         assert worker._breakers[name].snapshot()["last_outcome"] is None
 
 
-def test_the_legacy_migration_job_keeps_the_summary_slot(tmp_path, monkeypatch):
-    """The `legacy` mode: the `summary` slot and the previous behaviour."""
-    settings = _settings(tmp_path, monkeypatch, mode="legacy")
-    _migration_state(settings, tmp_path)
-    worker = _worker(settings, _failing_summarizer())
-    spec = build_migration_job(worker, settings)
-    assert spec is not None
-    assert spec.slot == "summary"
-    asyncio.run(spec.process())
-    # The `legacy` mode: the job never touched the breaker.
-    for breaker in worker._breakers.values():
-        assert breaker.snapshot()["last_outcome"] is None

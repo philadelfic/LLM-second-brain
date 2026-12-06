@@ -21,8 +21,9 @@
     `message.content` is marked bold — `**DUPLICATE**` / `**NOT DUPLICATE**`
     (markdown `**` is stripped, then a substring search; "NOT DUPLICATE" first —
     otherwise it would match "DUPLICATE"). Answers without a verdict — a failure
-    (safer "not to merge"): the worker keeps both notes and retries on back-off
-    (NFR-3).
+    (safer "not to merge"): release 3.10.0 (P-19) the judge runs on the shared
+    `repair()` cycle - a repair-loop quarantine stop freezes the PAIR row for
+    attention (no back-off retry).
 
     `think` in the request — a history of decisions: at Stage 3.1 the judge did not
     think (fast); after the Phase 8 end-to-end test (2026-08-30) reasoning was
@@ -62,16 +63,64 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
 
 from app.config import Settings
 from app.services.decision import DecisionService, DecisionUnavailable
+from app.services.dedup_actions import (
+    JUDGE_ACTIONS_GROUP,
+    MERGE,
+    NOTHING,
+    derive,
+    labels_of,
+    rank,
+)
 from app.services.llm_client import ChatMeta, LLMClient, LLMError, SlotSpec
+from app.services.operations import OPERATION_REGISTRY
 from app.services.prompts import PromptRegistry
+from app.services.repair import (
+    QUARANTINE_STOPS,
+    STATUS_OK,
+    RepairError,
+    RepairOutcome,
+    outcome_for,
+    repair,
+)
 from app.services.slot_outcome import SlotOutcome, classify_llm_error
+from app.services.validators import VALIDATORS, ValidationContext, Violation
+
+
+def _rounds_word(count: int) -> str:
+    """The Russian plural of the word for a round (unambiguous for 1/2/5)."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "раунд"
+    if count % 10 in (2, 3, 4) and count % 100 not in (12, 13, 14):
+        return "раунда"
+    return "раундов"
+
+
+def _quarantine_message(outcome: RepairOutcome) -> str:
+    """The text of a quarantine (P-19): the stop reason, the rounds, the claim."""
+    parts = [
+        f"judge: ответ не принят за {outcome.rounds} {_rounds_word(outcome.rounds)}",
+        f"stop_reason={outcome.stop_reason}",
+    ]
+    violation = outcome.violations[0] if outcome.violations else None
+    if violation is not None:
+        parts.append(f"violation={violation.kind}")
+        numbers = [
+            f"{name}={getattr(violation, name)}"
+            for name in ("need", "got")
+            if getattr(violation, name) is not None
+        ]
+        if numbers:
+            parts.append(" ".join(numbers))
+        if violation.detail:
+            parts.append(f"detail={violation.detail}")
+    return ", ".join(parts)
 
 
 class JudgeError(RuntimeError):
@@ -81,6 +130,11 @@ class JudgeError(RuntimeError):
             client failure is classified by `classify_llm_error`, and "the verdict is
             not recognized" — explicitly `OFF_CONTRACT` (the default). The worker
             writes the outcome to the journal.
+
+            Release 3.10.0 (P-19): a quarantine carries the `repair()` outcome —
+            `repair` (the whole `RepairOutcome`), plus the flat fields `rounds`,
+            `stop_reason` and `violation` for the worker's journal record
+            (the same shape as the promotion services, P-21).
     """
 
     def __init__(
@@ -89,6 +143,10 @@ class JudgeError(RuntimeError):
         *,
         outcome: SlotOutcome = SlotOutcome.OFF_CONTRACT,
         meta: ChatMeta | None = None,
+        repair_outcome: RepairOutcome | None = None,
+        rounds: int | None = None,
+        stop_reason: str | None = None,
+        violation: Violation | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome = outcome
@@ -96,14 +154,35 @@ class JudgeError(RuntimeError):
         # (the verdict not recognized) carries them to the worker — the failure is visible in the journal
         # with the same call fields as success (§7.2).
         self.meta = meta
+        self.repair = repair_outcome
+        self.rounds = rounds
+        self.stop_reason = stop_reason
+        self.violation = violation
 
 
 @dataclass(frozen=True)
 class JudgeResult:
-    """The judge's result together with the call metadata (#49, §6.3)."""
+    """The judge's result together with the call metadata (#49, §6.3).
+
+        LSBN-F-31: the multilabel fields carry the pair's ACTION (merge/link/
+        nothing) derived by the CODE rules from the four answers of the
+        `judge_actions` group; `answers` - per question `{label, probability}`
+        (journal-only data, never written to the DB); `rank` - the pair's
+        ordering score (never a gate); `uncertain` - an inconsistent label
+        set (action is always `nothing` then); `fallback` - the generative
+        path answered instead of the decision slot (the #39 contract). The
+        binary path and the old fakes leave the defaults: the worker reads
+        `verdict` there, the behavior is bit-in-bit.
+    """
 
     verdict: bool
     meta: ChatMeta
+    action: str = "nothing"
+    link_kind: str | None = None
+    answers: dict[str, dict] = field(default_factory=dict)
+    uncertain: bool = False
+    rank: float = 0.0
+    fallback: bool = False
 
 
 class Judge(Protocol):
@@ -117,8 +196,9 @@ class Judge(Protocol):
     def judge(self, text_new: str, text_candidate: str) -> JudgeResult:
         """A verdict on a pair of texts: True — duplicate, False — not duplicate.
 
-                    Inability to give a verdict — a failure (safer "not to merge"): the
-                    worker keeps both notes and retries on back-off (NFR-3).
+                    Inability to give a verdict — a failure (safer "not to merge"):
+                    release 3.10.0 (P-19) — a repair-loop quarantine stop freezes
+                    the PAIR row for attention (no back-off retry).
         """
         ...
 
@@ -240,10 +320,10 @@ class JudgeService:
         self._prompts = registry if registry is not None else PromptRegistry()
         # LSBN-F-12: the decision slot (None — disabled, v3.1.0 behavior).
         self._decider = decider
-        # DI builds (the shared judge slot client) or a dedicated client with
+        # DI builds (the shared judge operation client) or a dedicated client with
         # a transport injection for unit tests (MockTransport). The `judge`
-        # operation (LSBN-F-34): its env is the slot's env — the chain adds no
-        # layer, the spec equals for_judge; the operation override acts
+        # operation (LSBN-F-34): its env is the env of the operation itself —
+        # the chain adds no layer; the operation override acts
         # only on this generative path (the fallback decision slot has
         # its own DECISION_*).
         self._llm = (
@@ -262,8 +342,9 @@ class JudgeService:
     def judge(self, text_new: str, text_candidate: str) -> JudgeResult:
         """A verdict on a pair of texts: True — duplicate, False — not duplicate.
 
-                    Inability to give a verdict — a failure (safer "not to merge"): the
-                    worker keeps both notes and retries on back-off (NFR-3).
+                    Inability to give a verdict — a failure (safer "not to merge"):
+                    release 3.10.0 (P-19) — a repair-loop quarantine stop freezes
+                    the PAIR row for attention (no back-off retry).
         """
         if not text_new or not text_new.strip():
             raise ValueError("judge: пустая заметка недопустима")
@@ -289,8 +370,15 @@ class JudgeService:
                     The journal (`decision_answer`/`decision_fallback`) lives inside
                     `DecisionService` (arch §7.2/§13.6): the consumer does not know by which
                     slot type the decision was obtained (FR-5.3).
+
+                    LSBN-F-31: in the `multilabel` mode the four questions of the
+                    `judge_actions` group go in ONE call and the action is derived by
+                    the code rules (`_judge_multilabel`); the binary mode keeps the
+                    single question.
         """
         assert self._decider is not None
+        if self._settings.dedup_action_mode == "multilabel":
+            return self._judge_multilabel(text_new, text_candidate)
         questions = self._decider.questions_for("judge")
         if not questions:
             raise DecisionUnavailable(
@@ -310,18 +398,102 @@ class JudgeService:
         self.last_meta = result.meta
         return JudgeResult(verdict=answer.label == "true", meta=result.meta)
 
+    def _judge_multilabel(
+        self, text_new: str, text_candidate: str
+    ) -> JudgeResult:
+        """The multilabel verdict (LSBN-F-31): four answers → the pair action.
+
+                    The questions of the `judge_actions` group go in ONE `decide()`
+                    call (one state - all four answers); a missing group is
+                    `unsupported` (the binary precedent). The labels feed the code
+                    rules (`dedup_actions`): the conflict has priority over the
+                    duplicate, an inconsistent set is `nothing` + uncertain, the
+                    probabilities NEVER gate - they only rank (`rank`). The pair-level
+                    `dedup_action` journal event is the worker's.
+        """
+        assert self._decider is not None
+        questions = self._decider.questions_for(JUDGE_ACTIONS_GROUP)
+        if not questions:
+            raise DecisionUnavailable(
+                "the registry has no judge_actions question group",
+                reason="unsupported",
+            )
+        state = self._prompts.judge_user.format(
+            text_new=text_new, text_candidate=text_candidate
+        )
+        result = self._decider.decide(state, questions, operation="judge")
+        probabilities = {
+            name: float(answer.probability or 0.0)
+            for name, answer in result.answers.items()
+        }
+        labels = labels_of(result.answers)
+        action = derive(labels, probabilities)
+        pair_rank = rank(action, probabilities)
+        answers_payload = {
+            name: {"label": answer.label, "probability": answer.probability}
+            for name, answer in result.answers.items()
+        }
+        self.last_attempt_ok = True
+        self.last_meta = result.meta
+        return JudgeResult(
+            # `verdict` stays the merge flag: the binary readers (and the
+            # merge-job path of the worker) keep one contract.
+            verdict=(action.kind == MERGE),
+            meta=result.meta,
+            action=action.kind,
+            link_kind=action.link_kind,
+            answers=answers_payload,
+            uncertain=action.uncertain,
+            rank=pair_rank,
+        )
+
     def _judge_generative(
         self, text_new: str, text_candidate: str
     ) -> JudgeResult:
-        """The old generative path (the `**DUPLICATE**`/`**NOT DUPLICATE**` markers)."""
-        try:
-            result = self._llm.chat_result(
-                self._prompts.judge_system,
-                self._prompts.judge_user.format(
-                    text_new=text_new, text_candidate=text_candidate
-                ),
+        """The generative path through the shared `repair()` cycle (P-19).
+
+        The validator of the `judge` operation (`validators.validate_judge`)
+        checks AND parses the answer; an invalid one becomes a claim of the
+        next round (spec 6.2/6.4). The service raises `JudgeError` with the
+        outcome on a quarantine; the worker freezes the PAIR row
+        (`_quarantine_job`, carrier `attention` — P-19 stage 2).
+        """
+        system = self._prompts.judge_system
+        user_text = self._prompts.judge_user.format(
+            text_new=text_new, text_candidate=text_candidate
+        )
+        spec = OPERATION_REGISTRY["judge"]
+        slot = self._llm.spec
+        sources = (text_new, text_candidate)
+
+        def call(pairs: tuple[tuple[str, str], ...]):
+            return self._llm.chat_result(
+                system,
+                user_text,
                 # The budget — the operation chain (JUDGE_NUM_PREDICT; 0 = auto, #49).
                 operation="judge",
+                followups=pairs,
+            )
+
+        try:
+            outcome = repair(
+                call,
+                system,
+                user_text,
+                VALIDATORS["judge"],
+                ValidationContext(
+                    operation="judge", contract=spec.contract, sources=sources
+                ),
+                operation="judge",
+                job="judge:pair",
+                max_rounds=slot.max_rounds,
+                carrier="attention",
+                sources=sources,
+                model=slot.model,
+                provider=slot.provider,
+                model_type=slot.model_type,
+                budget_mode=slot.budget_mode,
+                budget_mode_reason=slot.budget_mode_reason,
             )
         except LLMError as exc:
             # The client text is preserved: HTTP status, the slot address, the
@@ -332,16 +504,52 @@ class JudgeService:
             raise JudgeError(
                 str(exc), outcome=classify_llm_error(exc), meta=exc.meta
             ) from exc
-        try:
-            verdict = self._verdict(result.content)
-        except JudgeError as exc:
-            self.last_attempt_ok = False  # an unrecognized verdict is also a failure
-            self.last_meta = result.meta
-            # The call happened — the metadata goes to the worker along with the failure.
-            raise JudgeError(str(exc), outcome=exc.outcome, meta=result.meta) from exc
+        except RepairError as exc:
+            # A validator wiring bug (NFR-11): the job is already journaled with
+            # its traceback; the pair behaves as after any failure.
+            self.last_attempt_ok = False
+            repaired = exc.outcome
+            self.last_meta = repaired.meta if repaired is not None else None
+            raise JudgeError(
+                str(exc),
+                outcome=outcome_for(exc.stop_reason),
+                meta=self.last_meta,
+                repair_outcome=repaired,
+                rounds=repaired.rounds if repaired is not None else None,
+                stop_reason=exc.stop_reason,
+            ) from exc
+        if outcome.status != STATUS_OK:
+            # Quarantine: the cycle stopped without a valid verdict. The worker
+            # freezes the pair row on this error (`_quarantine_job`, attention).
+            self.last_attempt_ok = False
+            self.last_meta = outcome.meta
+            violation = outcome.violations[0] if outcome.violations else None
+            raise JudgeError(
+                _quarantine_message(outcome),
+                outcome=outcome_for(outcome.stop_reason),
+                meta=outcome.meta,
+                repair_outcome=outcome,
+                rounds=outcome.rounds,
+                stop_reason=outcome.stop_reason,
+                violation=violation,
+            )
         self.last_attempt_ok = True
-        self.last_meta = result.meta
-        return JudgeResult(verdict=verdict, meta=result.meta)
+        self.last_meta = outcome.meta
+        verdict = bool(outcome.value)
+        if self._settings.dedup_action_mode == "multilabel":
+            # LSBN-F-31 (FR-31.12): the fallback answers BINARY - the action
+            # is only `merge` (a duplicate verdict) or `nothing`; a `link`
+            # is never derived here (no four answers to derive it from).
+            # `fallback` marks the pair's `dedup_action` record: the decision
+            # slot did not answer (unavailable/unsupported or the slot is
+            # disabled) - the #39 contract.
+            return JudgeResult(
+                verdict=verdict,
+                meta=outcome.meta,
+                action=MERGE if verdict else NOTHING,
+                fallback=True,
+            )
+        return JudgeResult(verdict=verdict, meta=outcome.meta)
 
     def verify_split(self, source: str, parts: list[str]) -> str | None:
         """The split verdict: None — nothing is lost, else the judge's reason.
@@ -397,6 +605,21 @@ class JudgeService:
                 str(exc), outcome=classify_llm_error(exc), meta=exc.meta
             ) from exc
         self.last_meta = result.meta
+        # V-5 (release 3.10.0, P-23): a quarantined response is NOT parsed. A
+        # runaway (`done_reason="length"` without a sent limit) cuts the answer
+        # anywhere: a truncated text that merely CONTAINS "COMPLETE" would pass
+        # as "nothing is lost" — a silent data loss. The stop reason is checked
+        # first, by the same rule and the same constant set as `_judge_generative`
+        # (`repair.QUARANTINE_STOPS`); the journal stays the carrier.
+        stop_reason = result.meta.stop_reason
+        if stop_reason in QUARANTINE_STOPS:
+            self.last_attempt_ok = False
+            raise JudgeError(
+                f"verify_split: ответ не принят, stop_reason={stop_reason}",
+                outcome=outcome_for(stop_reason),
+                meta=result.meta,
+                stop_reason=stop_reason,
+            )
         text = (result.content or "").strip()
         upper = text.upper()
         if "MISSING" in upper:
@@ -422,21 +645,3 @@ class JudgeService:
 
     # --- internal -------------------------------------------------------------
 
-    @staticmethod
-    def _verdict(content: str) -> bool:
-        """Parse the verdict from content (the brief's format: `**DUPLICATE**/…`).
-
-                    Markdown-bold is stripped, case does not matter; search "NOT DUPLICATE"
-                    first (the substring contains "DUPLICATE"), then "DUPLICATE". An answer
-                    without a verdict — a failure: uncertainty is never turned into
-                    "not duplicate".
-        """
-        normalized = " ".join(content.replace("*", " ").upper().split())
-        if "NOT DUPLICATE" in normalized:
-            return False
-        if "DUPLICATE" in normalized:
-            return True
-        raise JudgeError(
-            f"judge gave no verdict DUPLICATE/NOT DUPLICATE: {content[:120]}",
-            outcome=SlotOutcome.OFF_CONTRACT,
-        )
