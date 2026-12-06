@@ -63,6 +63,22 @@ ladder behind a healthy channel.
   to attention after exhausted repair rounds shows up in its queue as `attention`
   instead of vanishing from the counters while it waits for a human.
 
+* **The merge-conflict surface (`LSBN-F-28`)** — a merge that would not fit the
+  facts keeps them apart instead of smoothing: the pair gets a sticky `conflict`
+  link (survives note edits, released only by an actual merge), one
+  `dedup_conflict` journal event per pair, and a `note_conflict` warning that
+  survives edits and is released by the merge; the map fallback degrades to
+  `auto` when only conflict pairs remain.
+* **Storage hygiene (`LSBN-F-29`)** — trash retention (`TRASH_RETENTION_DAYS`,
+  0..3650; the recheck predicate prevents deleting notes edited after the
+  window opened), a second cleanup pass in the expiration job, trash and backup
+  counters in `/health`, the merge journal written inside the merge
+  transaction, and a `find_merge_entry` hint for merge lookups.
+* **The reasoning runaway on split/merge is classified (`LSBN-D-27`)** — an empty
+  `content` with `done_reason = length` and a huge reasoning block lands in its
+  own `budget_eaten_by_reasoning` quarantine counter instead of polluting the
+  contract counters (regression-tested for merge and split).
+
 ### Changed
 
 * **The legacy slot mode is removed (`LSBN-S-21`)** — `operation` is the only mode
@@ -82,6 +98,14 @@ ladder behind a healthy channel.
   `FR-40.16`)** — `summarize`, `title` and `classify`; the edit baseline is the
   note text (for `classify` not the model input `title` + `summary`, otherwise
   the release would fire without an edit). Previously only `summarize` had it.
+
+* **The judge schema is multi-label and ships binary (`LSBN-F-31`)** — the dedup
+  judge can return `conflict`/`related` alongside `duplicate`/`unique`, judged
+  pairs are sticky (not inherited by merge parts, no false conflicts on
+  parts), and `DEDUP_ACTION_MODE` defaults to `binary`: the prod behavior is
+  unchanged until the owner flips it after the kappa reference and the A/B
+  polygon. A daily quota of auto-actions (20/day, floor 0.80) gates the
+  non-binary modes.
 
 ### Fixed
 
